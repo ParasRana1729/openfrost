@@ -2,7 +2,8 @@
 
 OpenFrost stores tasks, runs, saved reports, and approval history in SQLite at
 `%USERPROFILE%\.openfrost\db\openfrost.db`. The four detail views cover all 18 application
-tables and their columns through migration `0006_indexes`.
+tables and their columns through migration `0006_indexes`, which adds eight
+non-unique query indexes.
 See the [Drizzle schema](../packages/db/src/schema.ts) and [SQL migrations](../packages/db/drizzle/).
 
 ## Database overview
@@ -35,7 +36,8 @@ In the detail views, solid lines are SQLite foreign keys. Dashed lines show how
 the application follows IDs. Their labels name the column on the referencing
 table, and their cardinalities describe application usage. `PK` marks a primary
 key, `FK` a foreign key, and `UK` a unique key. A column marked `nullable` can
-hold SQL `NULL`. Other columns are required.
+hold SQL `NULL`. Other columns are required. Repeated tables may show a subset
+of their columns after their first full definition.
 
 ## Tasks, runs, and exports
 
@@ -205,7 +207,8 @@ erDiagram
 
 ## Memory
 
-Approved text lives in `memory/owner.md` or `projects/<project-id>/memory.md`.
+Under the OpenFrost home directory (by default `%USERPROFILE%\.openfrost`),
+approved text lives in `memory/owner.md` or `projects/<project-id>/memory.md`.
 SQLite holds proposals, provenance, and a rebuildable index. After a decision,
 the proposal’s text is cleared. Each indexed entry's `file_key` identifies its
 file, and `memory_files.sha256` records the version last indexed.
@@ -267,7 +270,8 @@ A conversation may carry a project ID. Each message must belong to one
 conversation. The retained `users` and `sessions` tables describe the former
 login flow. The current API uses loopback binding and browser Origin checks.
 `app_state` holds non-secret settings and runtime flags. Provider keys live
-separately in DPAPI-protected files.
+in DPAPI-protected files at `secrets/provider-<provider>-key.bin` under the
+OpenFrost home directory.
 
 ```mermaid
 erDiagram

@@ -87,6 +87,9 @@ Add domain entities incrementally, only when the assigned slice needs them.
   memory and comparing SQLite's `table_info`, `foreign_key_list`, and index
   metadata verified all 18 tables, 133 columns, and six foreign keys shown.
   Mermaid CLI rendered all five views. The local documentation links resolved.
+  An independent Hydrogen High audit confirmed the schema, cardinalities,
+  and application-managed references. [PR #67](https://github.com/ParasRana1729/openfrost/pull/67)
+  includes the follow-up clarifications about repeated tables and storage paths.
   The TypeScript and Rust suites were skipped for this documentation change.
 - Implemented: pnpm workspace (Node 24 LTS in `.nvmrc`, engines 24–26, pnpm
   10.34.7 via `packageManager`); `packages/domain` Zod contracts with enforced
