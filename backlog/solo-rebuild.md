@@ -82,6 +82,12 @@ Add domain entities incrementally, only when the assigned slice needs them.
 
 ### Handoff
 
+- Persistence documentation (2026-12-02): the [database ER diagram](../docs/database-erd.md)
+  covers the schema through `0006_indexes`. Applying the seven migrations in
+  memory and comparing SQLite's `table_info`, `foreign_key_list`, and index
+  metadata verified all 18 tables, 133 columns, and six foreign keys shown.
+  Mermaid CLI rendered all five views. The local documentation links resolved.
+  The TypeScript and Rust suites were skipped for this documentation change.
 - Implemented: pnpm workspace (Node 24 LTS in `.nvmrc`, engines 24–26, pnpm
   10.34.7 via `packageManager`); `packages/domain` Zod contracts with enforced
   task/run transition maps; `packages/db` SQLite + Drizzle migrations,

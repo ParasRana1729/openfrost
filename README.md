@@ -271,5 +271,6 @@ backlog/                  S00–S09 plan, acceptance criteria, and handoffs
 - [Product specification](docs/ai-os-project-spec.md)
 - [S00–S09 backlog](backlog/solo-rebuild.md)
 - [Developer guide](docs/AI_DEVELOPER_GUIDE.md)
+- [Database entity–relationship diagram](docs/database-erd.md)
 - [Contributing](CONTRIBUTING.md)
 - [Engineering and security guidance](AGENTS.md)
