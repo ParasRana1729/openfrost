@@ -4,7 +4,7 @@
 
 Founder review draft · 3 December 2026 · Owned by the OpenFrost founder
 
-This PRD covers the Pi successor on `openfrost/pi-base`. The Classic implementation currently on `main` has its own [specification](docs/ai-os-project-spec.md) and backlog.
+This PRD covers OpenFrost's Pi implementation. See [progress.md](progress.md) for repository and release status.
 
 ## 1. Product decision
 
@@ -28,7 +28,7 @@ With the learning layer enabled, Frost can find that outcome in a fresh session 
 | Learning preview | Recall a verified solution in a fresh session. Automatically draft a skill when a completed outcome has a reusable procedure. Review it once, then reuse the approved version in its project. | Keep retrieval scoped and bounded. Skills run through the same tool permissions as ordinary turns. Provide version history and controls to edit, disable and forget. |
 | Later candidates | Cross-project skill promotion, broader tools, voice, scheduled work, more providers and other interfaces. | Expand when a real user job needs the capability. |
 
-The shipped entry point defines the supported capabilities and resource discovery rules. The preview uses an isolated OpenFrost data home. Supported platforms follow actual package and terminal tests. Carrying over classic workflows or data is a separate product decision.
+The shipped entry point defines the supported capabilities and resource discovery rules. The preview uses an isolated OpenFrost data home. Supported platforms follow actual package and terminal tests.
 
 ## 4. Requirements for the core
 
@@ -84,13 +84,13 @@ A **session** records what happened. A **verified outcome** identifies what work
 
 | Milestone | Deliverable and exit decision |
 | --- | --- |
-| 0 · Establish the fork | Create the successor fork under its own development identity. Validate the pinned Pi build and capture baseline terminal timings and the reference journey. Record exactly how the upstream build and unchanged session path behave. Choose the pilot OS/terminal, one provider/model and consenting testers. OpenFrost can run alongside classic OpenFrost and stock Pi using a distinct preview command, data home and release channel. |
+| 0 · Establish the fork | Create the successor fork under its own development identity. Validate the pinned Pi build and capture baseline terminal timings and the reference journey. Record exactly how the upstream build and unchanged session path behave. Choose the pilot OS/terminal, one provider/model and consenting testers. OpenFrost uses a distinct preview command, data home and release channel so it can run alongside stock Pi. |
 | 1 · Prove the core | Deliver C1–C6 for the triage scenario. Establish stable project, session and turn IDs and write one verified outcome. Run the interruption, persistence and denial cases through the shipped entry point. |
 | 2 · Core release candidate | Distribute a packaged preview, exercise upgrade and rollback, run the terminal matrix and complete the return-visit pilot. Publish observed results and limitations. The founder makes a go/hold decision against section 6. |
 | 3 · Add the learning layer | After core acceptance, deliver L1, then L2–L4. Prove recall before automatic drafting. Run the paired trials and repeat core regressions with learning enabled and disabled. |
-| 4 · Switch the public default | Choose the supported target matrix, publish the release and switching instructions, and retain a known-good installer. Inventory any classic data people need. Restore access through a tested explicit import or a documented way to reopen classic data. Change the default command/channel only after that decision and a rollback rehearsal. |
+| 4 · Switch the public default | Choose the supported target matrix, publish the release and switching instructions, and retain a known-good installer. Change the default command and release channel after a rollback rehearsal. |
 
-Classic code is available for reference. Its continued use requires a current user need and a simpler implementation than the fork provides. A preview starts with a fresh home. Any later importer should act on a copy, report what was imported or skipped, survive retries and retain the originals. A release rollback preserves sessions created by the newer build separately if their format moved forward. Retiring the Classic implementation is a separate owner decision.
+A preview starts with a fresh home. A release rollback preserves sessions created by the newer build separately if their format moved forward.
 
 ## 9. First implementation tickets
 

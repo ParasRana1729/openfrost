@@ -1,6 +1,0 @@
-# Cursor Rules for OpenFrost
-
-Start with `AGENTS.md` for branch selection and repository instructions.
-For the Pi successor, read `PRD.md` and `progress.md`, then work from
-`openfrost/pi-base` and follow that checkout's engineering instructions.
-For Classic maintenance on `main`, follow the Classic guidance in `AGENTS.md`.

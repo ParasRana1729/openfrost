@@ -1,48 +1,48 @@
-# Dependencies
-node_modules/
-.pnpm-store/
-
-# Build outputs
+node_modules
 dist/
-build/
-.next/
-out/
-.turbo/
-*.tsbuildinfo
-
-# Test output
-coverage/
-playwright-report/
-test-results/
-
-# Local databases, state, and logs
-*.db
-*.db-journal
-*.db-wal
-*.db-shm
-.openfrost/
+.artifacts/
 *.log
-
-# Environment & Secrets (NEVER commit secrets)
-.env
-.env.*
-*.pem
-*.key
-
-# IDE & OS files
 .DS_Store
-Thumbs.db
+*.tsbuildinfo
+# packages/*/node_modules/
+packages/*/dist/
+packages/*/dist-chrome/
+packages/*/dist-firefox/
+packages/ai/src/providers/data/
+packages/ai/src/providers/.model-generation-*/
+*.cpuprofile
+
+# Environment
+.env
+
+# Editor files
+.vscode/
+.zed/
+.idea/
+.claude/
 *.swp
 *.swo
-.vscode/
-.idea/
+*~
 
-assets/snow-crystal.jpg
-apps/landing/public/images/snow-crystals-2.jpg
-
-# Rust TUI build output
-target/
-
-# Local agent tooling
-.agents/
-.zcode/
+# Package specific
+.npm/
+coverage/
+.nyc_output/
+.pi_config/
+tui-debug.log
+compaction-results/
+.opencode/
+syntax.jsonl
+out.jsonl
+pi-*.html
+out.html
+packages/coding-agent/binaries/
+packages/env/bin/
+packages/env/daemon/target/
+todo.md
+plans/
+.pi/hf-sessions/
+.pi/hf-sessions-backup/
+.pi/settings.json
+collect.sh
+packages/agent/docs/extensions/pi-server-artifact/index.md
