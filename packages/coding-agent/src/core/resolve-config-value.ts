@@ -131,7 +131,15 @@ export function isCommandConfigValue(config: string): boolean {
 	return parseConfigValueReference(config).type === "command";
 }
 
+let configCommandsEnabled = true;
+
+/** Prevent a host's credential configuration from spawning a shell. */
+export function disableConfigCommands(): void {
+	configCommandsEnabled = false;
+}
+
 export function isConfigValueConfigured(config: string, env?: Record<string, string>): boolean {
+	if (!configCommandsEnabled && isCommandConfigValue(config)) return false;
 	return getMissingConfigValueEnvVarNames(config, env).length === 0;
 }
 
@@ -196,6 +204,7 @@ function executeWithDefaultShell(command: string): string | undefined {
 }
 
 function executeCommandUncached(commandConfig: string): string | undefined {
+	if (!configCommandsEnabled) return undefined;
 	const command = commandConfig.slice(1);
 	return process.platform === "win32"
 		? (() => {
@@ -234,6 +243,7 @@ export function resolveConfigValueOrThrow(config: string, description: string, e
 
 	const reference = parseConfigValueReference(config);
 	if (reference.type === "command") {
+		if (!configCommandsEnabled) throw new Error("Shell-backed configuration is disabled.");
 		throw new Error(`Failed to resolve ${description} from shell command: ${reference.config.slice(1)}`);
 	}
 

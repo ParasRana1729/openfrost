@@ -488,6 +488,10 @@ export interface InteractiveModeOptions {
 	initialThemeSetting?: string;
 	/** Terminal implementation. Defaults to the current process terminal. */
 	terminal?: Terminal;
+	/** Limit the host's command surface for a packaged interactive application. */
+	allowedSlashCommands?: ReadonlySet<string>;
+	/** Override the restart instruction for a host with its own command-line flags. */
+	resumeCommand?: (manager: SessionManager) => string | undefined;
 	/**
 	 * Token the terminal set in `OSC7577_TOKEN`, taken out of the environment before any child process starts.
 	 * When set, pi tells the terminal how to resume the session after the terminal restarts.
@@ -850,7 +854,10 @@ export class InteractiveMode {
 
 	private createBaseAutocompleteProvider(): AutocompleteProvider {
 		// Define commands for autocomplete
-		const slashCommands: SlashCommand[] = BUILTIN_SLASH_COMMANDS.map((command) => ({
+		const allowed = this.options.allowedSlashCommands;
+		const slashCommands: SlashCommand[] = BUILTIN_SLASH_COMMANDS.filter(
+			(command) => !allowed || allowed.has(command.name),
+		).map((command) => ({
 			name: command.name,
 			description: command.description,
 			...(command.argumentHint && { argumentHint: command.argumentHint }),
@@ -1228,11 +1235,13 @@ export class InteractiveMode {
 		// Ensure fd and rg are available after mounting the TUI (downloads if missing, adds to PATH via getBinDir)
 		// so slow downloads do not make startup appear frozen.
 		// Both are needed: fd for autocomplete, rg for grep tool and bash commands.
-		const [fdPath] = await Promise.all([
-			ensureTool("fd", (status) => this.showManagedToolStatus(status)),
-			ensureTool("rg", (status) => this.showManagedToolStatus(status)),
-		]);
-		this.fdPath = fdPath;
+		if (!this.options.allowedSlashCommands) {
+			const [fdPath] = await Promise.all([
+				ensureTool("fd", (status) => this.showManagedToolStatus(status)),
+				ensureTool("rg", (status) => this.showManagedToolStatus(status)),
+			]);
+			this.fdPath = fdPath;
+		}
 
 		// Enable the remaining input handlers only after managed-tool setup completes.
 		this.setupKeyHandlers();
@@ -2409,7 +2418,7 @@ export class InteractiveMode {
 			change.kind === "updated"
 				? `${APP_NAME} was updated to ${change.version} while this session was running (${VERSION})`
 				: `The ${APP_NAME} installation this session runs from was removed or replaced`;
-		const resumeCommand = formatResumeCommand(this.sessionManager);
+		const resumeCommand = (this.options.resumeCommand ?? formatResumeCommand)(this.sessionManager);
 		const restart = resumeCommand
 			? `Restart with \`${resumeCommand}\` to continue this session.`
 			: `Restart ${APP_NAME}.`;
@@ -3054,7 +3063,7 @@ export class InteractiveMode {
 				(value) => finish(value),
 				() => finish(undefined),
 				undefined,
-				this.settingsManager.getExternalEditorCommand(),
+				this.options.allowedSlashCommands ? false : this.settingsManager.getExternalEditorCommand(),
 			);
 			this.pushExtensionDialog(editor, dialogBlockedStatus("question", title));
 		});
@@ -3321,7 +3330,11 @@ export class InteractiveMode {
 		this.defaultEditor.onAction("app.model.select", () => this.showModelSelector());
 		this.defaultEditor.onAction("app.tools.expand", () => this.toggleToolOutputExpansion());
 		this.defaultEditor.onAction("app.thinking.toggle", () => this.toggleThinkingBlockVisibility());
-		this.defaultEditor.onAction("app.editor.external", () => void this.handleOpenExternalEditor());
+		if (!this.options.allowedSlashCommands) {
+			this.defaultEditor.onAction("app.editor.external", () => void this.handleOpenExternalEditor());
+			this.defaultEditor.onAction("app.session.tree", () => this.showTreeSelector());
+			this.defaultEditor.onAction("app.session.fork", () => this.showUserMessageSelector());
+		}
 		this.defaultEditor.onAction(
 			"app.message.copy",
 			() => void this.handleCopyCommand({ flashConfirmation: true, preferSelection: true }),
@@ -3329,13 +3342,11 @@ export class InteractiveMode {
 		this.defaultEditor.onAction("app.message.followUp", () => this.handleFollowUp());
 		this.defaultEditor.onAction("app.message.dequeue", () => this.handleDequeue());
 		this.defaultEditor.onAction("app.session.new", () => this.handleClearCommand());
-		this.defaultEditor.onAction("app.session.tree", () => this.showTreeSelector());
-		this.defaultEditor.onAction("app.session.fork", () => this.showUserMessageSelector());
 		this.defaultEditor.onAction("app.session.resume", () => this.showSessionSelector());
 
 		this.defaultEditor.onChange = (text: string) => {
 			const wasBashMode = this.isBashMode;
-			this.isBashMode = text.trimStart().startsWith("!");
+			this.isBashMode = !this.options.allowedSlashCommands && text.trimStart().startsWith("!");
 			if (wasBashMode !== this.isBashMode) {
 				this.updateEditorBorderColor();
 			}
@@ -3364,6 +3375,12 @@ export class InteractiveMode {
 
 	private async handleClipboardPaste(): Promise<void> {
 		try {
+			if (this.options.allowedSlashCommands) {
+				const text = await readClipboardText();
+				if (text) this.editor.insertTextAtCursor?.(text);
+				this.ui.requestRender();
+				return;
+			}
 			const filePaths = await readClipboardFilePaths();
 			if (filePaths) {
 				if (filePaths.some((filePath) => /\p{Cc}/u.test(filePath))) {
@@ -3413,6 +3430,13 @@ export class InteractiveMode {
 		this.defaultEditor.onSubmit = async (text: string) => {
 			text = text.trim();
 			if (!text) return;
+
+			const allowed = this.options.allowedSlashCommands;
+			const command = text.startsWith("/") ? text.slice(1).split(/\s/u, 1)[0] : undefined;
+			if (allowed && (text.startsWith("!") || (command && !allowed.has(command)))) {
+				this.showWarning("This command is unavailable in the preview.");
+				return;
+			}
 
 			// Handle commands
 			if (text === "/settings") {
@@ -4488,6 +4512,7 @@ export class InteractiveMode {
 	}
 
 	private renderProjectTrustWarningIfNeeded(): void {
+		if (this.options.allowedSlashCommands) return;
 		if (this.settingsManager.isProjectTrusted() || !hasTrustRequiringProjectResources(this.sessionManager.getCwd())) {
 			return;
 		}
@@ -4590,7 +4615,7 @@ export class InteractiveMode {
 		this.stop();
 		await this.runtimeHost.dispose();
 
-		const resumeCommand = formatResumeCommand(this.sessionManager);
+		const resumeCommand = (this.options.resumeCommand ?? formatResumeCommand)(this.sessionManager);
 		if (resumeCommand) {
 			// Own line so the command can be selected with a triple-click (#12237).
 			process.stdout.write(`${chalk.dim("To resume this session:")}\n${resumeCommand}\n`);
