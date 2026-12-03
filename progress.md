@@ -2,7 +2,7 @@
 
 **Current checkpoint** — Core preview `0.1.0-preview.3` is merged on `openfrost/pi-base`. Core promotion still depends on release-candidate verification and the real-work pilot. Project learning follows core acceptance.
 
-This tracker uses the requirement IDs and milestones from the [OpenFrost Pi Fork PRD](PRD.md) (founder review draft, 3 December 2026). The Pi successor is developed on `openfrost/pi-base`. Preview.3 merged there at `581034539`. The preview guide records build instructions and test evidence for that checkpoint. [Core preview guide](https://github.com/ParasRana1729/openfrost/blob/5810345390c9f639766196d1f90c84895c1e6277/docs/openfrost-core-preview.md) · [PR #68](https://github.com/ParasRana1729/openfrost/pull/68)
+This tracker uses the requirement IDs and milestones from the [OpenFrost Pi Fork PRD](PRD.md) (founder review draft, 3 December 2026). Preview.3 merged at `581034539`. The preview guide records build instructions and test evidence for that checkpoint. [Core preview guide](docs/openfrost-core-preview.md) · [PR #68](https://github.com/ParasRana1729/openfrost/pull/68)
 
 ## Milestones
 
@@ -12,7 +12,7 @@ This tracker uses the requirement IDs and milestones from the [OpenFrost Pi Fork
 | 1 · Prove the core | Implemented, verification ongoing | The packaged app supports project sessions, selected evidence, verified outcomes, cancellation, and recovery. The C1–C6 matrix below tracks the remaining acceptance evidence. |
 | 2 · Core release candidate | In progress | A packaged preview is installed. Complete the candidate checks, run the real-work pilot, and record the founder’s decision to promote or hold. |
 | 3 · Add the learning layer | Planned after core acceptance | L1 scoped recall in a fresh session, L2 automatic skill drafts from verified outcomes, L3 approved version reuse, and L4 edit, disable, revert, and forget controls. Prove recall first, then compare recurring tasks with learning enabled and disabled. |
-| 4 · Switch the public default | Planned | Publish supported combinations and switching instructions, retain a rollback artifact, and decide how users will reopen or explicitly import classic data. |
+| 4 · Switch the public default | Planned | Publish supported combinations and switching instructions, retain a rollback artifact, and rehearse the rollback. |
 
 ## Core requirements
 

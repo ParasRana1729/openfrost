@@ -1,56 +1,45 @@
 name: CI
 
 on:
+  pull_request:
   push:
     branches: [main]
-  pull_request:
+
+permissions:
+  contents: read
 
 jobs:
   checks:
-    # Windows-first project: DPAPI and better-sqlite3 prebuilds are exercised
-    # on the same platform the owner runs.
     runs-on: windows-latest
-    timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v4
-      - uses: pnpm/action-setup@v4
-        # Reads the pinned pnpm version from package.json `packageManager`.
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
         with:
-          node-version-file: '.nvmrc'
-          cache: 'pnpm'
-      - name: Install dependencies
-        run: pnpm install --frozen-lockfile
-      - name: Lint
-        run: pnpm lint
-      # Domain Vitest validates the checked-in fixtures against real Zod schemas.
-      - name: Test (including Zod contract parity)
-        run: pnpm test
-      - name: Build
-        run: pnpm build
-
-  tui:
-    # S09: the Rust Control Center crate lives outside the pnpm workspace and
-    # carries its own checks.
-    runs-on: windows-latest
-    timeout-minutes: 45
-    defaults:
-      run:
-        working-directory: apps/tui
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: rustfmt, clippy
-      - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: apps/tui
-      - name: Format
-        run: cargo fmt --all -- --check
-      - name: Clippy
-        run: cargo clippy --all-targets -- -D warnings
-      # Cargo loads the exact same packages/domain/test/fixtures/contracts files.
-      - name: Test (including Rust contract parity)
-        run: cargo test
-      - name: Build
-        run: cargo build
+          node-version: "26"
+          cache: npm
+      - run: npm ci --ignore-scripts
+      - name: Hydrate pinned model data
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force .artifacts, packages/ai/src/providers/data | Out-Null
+          npm pack @earendil-works/pi-ai@1.7.0 --ignore-scripts --pack-destination .artifacts
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          tar -xzf .artifacts/earendil-works-pi-ai-1.7.0.tgz -C packages/ai/src/providers/data --strip-components 4 package/dist/providers/data
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          npm run check:model-data
+      - run: npm run build:offline
+      - run: npm run check
+      - name: Verify preview and session behavior
+        working-directory: packages/coding-agent
+        run: node ../../node_modules/vitest/vitest.mjs run test/openfrost-experience.test.ts test/openfrost-posix-fsync.test.ts test/openfrost-storage.test.ts test/interactive-mode-suspend.test.ts test/disabled-config-commands.test.ts
+      - name: Pack and verify the OpenFrost preview
+        shell: pwsh
+        run: |
+          $stage = node scripts/stage-openfrost-preview.mjs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $archive = npm pack $stage --pack-destination .artifacts --ignore-scripts --quiet
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $prefix = Join-Path $env:RUNNER_TEMP 'openfrost-preview'
+          npm install --prefix $prefix --ignore-scripts --no-audit "./.artifacts/$archive"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          node (Join-Path $prefix 'node_modules/openfrost-preview/dist/bundle/openfrost-preview.js') --version

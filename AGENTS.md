@@ -1,194 +1,166 @@
-# AGENTS.md — OpenFrost agent guidance
+# OpenFrost agent guidance
 
-Read this routing section before changing the repository.
+Start with [PRD.md](PRD.md) and [progress.md](progress.md). The
+[core preview guide](docs/openfrost-core-preview.md) describes the packaged
+command, build, and verification. The preview is based on Pi v1.7.0 and uses
+the engineering rules below.
 
-## 0. Track selection and routing
+## Conversational Style
 
-- **Pi successor work:** Start with [PRD.md](PRD.md) and [progress.md](progress.md). The active Pi implementation lives on branch `openfrost/pi-base` ([PR #68](https://github.com/ParasRana1729/openfrost/pull/68) merged at `581034539`), where `docs/openfrost-core-preview.md` and that branch's checkout contain the build and engineering instructions.
-- **Classic OpenFrost maintenance:** Current `main` holds the Classic codebase (`apps/tui`, `apps/api`, `apps/landing`, `packages/*`). Sections 1–6 below, [the Classic specification](docs/ai-os-project-spec.md), and [the Classic backlog](backlog/solo-rebuild.md) remain in effect and are scoped to Classic OpenFrost maintenance on `main`.
+- Keep answers short and concise
+- No emojis in commits, issues, PR comments, or code
+- No fluff or cheerful filler text (e.g., "Thanks @user" not "Thanks so much @user!")
+- Technical prose only, be direct
+- Use concise, clear, simple language. Define unavoidable jargon before using it.
+- Explain non-trivial designs and problems as: problem, concrete example or short trace, then solution. State why the solution is necessary and distinguish it from optional complexity.
+- Prefer concrete behavior and small illustrations over abstract summaries, dense terminology, or unexplained lists of changes.
+- When the user asks a question, answer it first before making edits or running implementation commands.
+- When responding to user feedback or an analysis, explicitly say whether you agree or disagree before saying what you changed.
 
-## 1. Current direction and authority (Classic on `main`)
+## Code Quality
 
-**Current state: S00–S06 are implemented on `main`. S07 release hardening is in
-progress; pre-week validation was performed 2026-10-26, and the one-working-week
-owner-use gate remains open. S08 Phase 1 quick wins are merged; the unfinished
-Phase 2 web work is checkpointed on `feat/ui-phase2-task-lifecycle` and
-superseded. S09 replaces the web Control Center with a Rust Ratatui + Crossterm
-TUI (`apps/tui`) client of the same loopback API and is merged on `main`;
-it does not close S07.** The pnpm workspace,
-shared Zod contracts, SQLite persistence, DPAPI secret storage, loopback
-API/TUI (with local auth removed in favor of loopback binding and strict Origin
-guards), the bounded single-run executor, the research-brief workflow
-(OpenAI, Gemini, OpenRouter, and AMD Token Factory adapters with hosted web search on supported providers and an
-SSRF-hardened fetch tool), the project-update workflow (project CRUD with
-explicitly granted folder roots, canonical-path checks, bounded text/Markdown
-reads, evidence-backed saved updates), the approval-bound export workflow
-(granted destinations, exact-proposal review with expiry and audit events,
-create-only guarded writes), owner-approved memory (canonical Markdown
-files, inspectable proposals, scope-isolated retrieval, external-edit
-detection), and owner-confirmed weekly planning routines (project-scoped
-templates with IANA time zones and weekly/daily schedules, deduplicated
-local-date occurrences across ticks/restarts/clock changes/DST, one missed
-occurrence per routine for review with run-once-now/skip) exist and are
-covered by `pnpm lint && pnpm test && pnpm build` and CI. S07 validation and
-remaining release work are recorded in the active backlog; do not claim S07 is
-complete until its owner-use gate is met. Draft
-[PR #28](https://github.com/ParasRana1729/openfrost/pull/28) contains provider-key
-redaction and NAT64 hardening; its implementation checkpoint passed CI but is
-part of the S07 follow-up, not completion of S07. Do not invent APIs,
-scripts, migrations, tools, or passing checks beyond what the repository
-actually contains.
+- Read files in full before wide-ranging changes, before editing files you have not fully inspected, and when asked to investigate or audit. Do not rely on search snippets for broad changes.
+- Before recommending a fix design, check how sibling implementations (other adapters, providers, commands) handle the same concern, and follow that pattern. If you deviate, say why.
+- No `any` unless absolutely necessary.
+- Never tell the members of a typed union apart with `in` (`"report" in entry`): make it a tagged union (a `kind` field) and switch on the tag. `in` is only for values of unknown type at a trust boundary (wire input, files, Node errors), for feature detection, and for stored or frozen wire formats that a version bump would have to change (say so in a comment).
+- No runtime checks of values whose types TypeScript already guarantees (no `typeof`/`instanceof`/`Array.isArray`/shape guards on typed parameters, typed callback results or typed declarations). Validate only at decided trust boundaries (wire input, schema-checked arguments and params).
+- Never compare values by serializing them (`JSON.stringify`, canonical JSON, a joined text key): it allocates on every comparison, also when nothing changed. Compare by identity where the value is shared, else field by field (a set of names: same size and each name in the other). Where a text key is unavoidable (a `Map` key), build it once and keep it.
+- Inline single-line helpers that have only one call site.
+- Check node_modules for external API types; don't guess.
+- **No inline imports** (`await import()`, `import("pkg").Type`, dynamic type imports). Top-level imports only.
+- In `packages/coding-agent`, resolve package assets through helpers in `src/config.ts`. Do not use `__dirname` directly; the helpers account for source checkouts, npm installations, and standalone binaries.
+- Never remove or downgrade code to fix type errors from outdated deps; upgrade the dep instead.
+- Use only erasable TypeScript syntax (Node strip-only mode) in code checked by the root config (`packages/*/src`, `packages/*/test`, `packages/coding-agent/examples`): no parameter properties, `enum`, `namespace`/`module`, `import =`, `export =`, or other constructs needing JS emit. Use explicit fields with constructor assignments.
+- Always ask before removing functionality or code that appears intentional.
+- Do not preserve backward compatibility unless the user asks for it.
+- Never hardcode key checks (e.g. `matchesKey(keyData, "ctrl+x")`). Add defaults to `TUI_KEYBINDINGS` (`packages/tui`) or `APP_KEYBINDINGS` (`packages/coding-agent`) so they stay configurable.
+- Never modify `packages/ai/src/models.generated.ts` directly; update the catalog definitions in `packages/ai/catalog/` instead (see its README), then regenerate. Including the resulting `models.generated.ts` diff is always OK, even if regeneration includes unrelated upstream model metadata changes. The generated model data in `packages/ai/src/providers/data/` is gitignored: never stage it, and don't look for it in git history.
 
-OpenFrost is a Windows-first personal **AI OS**. One assistant completes
-research briefs, project updates, and weekly planning through a local
-terminal UI (TUI) Control Center. Projects scope context; they are not
-separate assistant personalities.
+## Chord v2 Code Style
 
-- Product authority: [`docs/ai-os-project-spec.md`](docs/ai-os-project-spec.md).
-- Current work: [`backlog/solo-rebuild.md`](backlog/solo-rebuild.md), S00–S09.
-- Planned behavior and checked documentation tasks are not proof that a product
-  feature is implemented. Inspect actual files and verify dependencies before
-  claiming anything works.
-- Start assigned work from the current clean `origin/main`. Fetching current
-  progress is expected; restoring removed code or earlier history is not, unless
-  the owner explicitly asks. The current spec is the source of truth.
-- Implement only assigned work. Further deletion, database resets, or history
-  changes require explicit authorization.
+Binding for Chord v2 (`packages/chord/src/`) and its tests, when writing and when reviewing. The model is pi-durable's source.
 
-## 2. Target architecture
+- Files: one concept per file, named after it; no one-helper files, no grab-bag files. First line: a comment saying what the file is for. Order: imports, exported types, then the public entry point first and its helpers below it in the order they are used; constants right above their first user. A blank line between top-level declarations. Split files by concept, never by size: one concept may take a long file (up to about 1,000 lines is fine); a second concept in a file is the reason to split.
+- Functions: every export has a one-line doc comment saying what it does or guarantees. Inline comments explain a non-obvious why (cost, race, decided rule), never what the next line does. Short functions with one job (about 40 lines needs a reason; one `switch` over a tagged union is fine). No boolean flag parameters that switch behaviour: two functions or a tagged value. Never write the same lines twice. Context last: required args, then `context`/`ctx` (always required, as in Durable; optional only on error-reporting paths), then optional args.
+- Types and checks: tagged unions for every state and result. Casts only where TypeScript cannot express a decided invariant, each with a short why. Every remaining runtime check names the trust boundary it serves (wire input, schema-checked params and arguments, declaration policy the types cannot express). Same-host values are plain data, immutable by convention: never copied, frozen or walked to enforce it; freeze only Chord-owned metadata when a decision says so. No defensive code against broken adapters, callers or our own modules.
+- Cost and memory: no hot-path work a decision did not ask for (walks, copies, compilations, per-call allocations). The function doing counted work counts it through its context; call sites never count for others. Caches are `WeakMap`s keyed by their owner, each with a GC test; no module-level strong caches.
+- Names and API: the design's vocabulary (`params`, `binding`, `principal key`), no invented synonyms; decided `ChordError` codes and reasons. Export only what a later layer or app needs. No dev or test modes, no unrequested options.
+- Tests: one test file per source file, one `describe` per mechanism, the layer spec's test list case by case; cost guards through the in-memory telemetry adapter; GC tests for every cache and binding. Every slice also adds one or more runnable examples in `packages/chord/test/examples/NN-topic.ts`, one topic each, numbered across slices, written as references for Chord's users (Durable's `test/examples/` format: header with what it shows and how to run it, commented steps, printed results).
+- Slices: Chord v2 is built in vertical slices (`packages/chord/docs/slices.md`). Implementers and reviewers read the slice spec, the feature map in `slices.md` and the whole of `packages/chord/docs/design.md` in full, and check the work against all three; slice specs cite design sections for orientation, not as a reading limit.
+- Deferred work: anything left to a later slice goes into the section "Carry-over" of `packages/chord/docs/slices.md` under that slice, in the same change; a slice's spec and build include every entry of its section.
+- Before reporting: re-read every changed file top to bottom as a stranger would; each file must be understandable without jumping around. Then `npm run check` and the layer's tests.
 
-These paths are planned; create only what the assigned slice needs:
+## Reviews
 
-```text
-apps/tui          Rust / Ratatui + Crossterm local assistant terminal UI (Control Center)
-apps/landing      Next.js static product landing page (no API dependency)
-apps/api          Fastify loopback API, SSE, task worker, routine tick
-packages/domain   Shared Zod schemas and inferred TypeScript contracts
-packages/db       SQLite + Drizzle, migrations, DPAPI-backed secret storage
-packages/agent    Provider adapters (OpenAI, Gemini, OpenRouter, AMD Token Factory), bounded tools, execution policy
-```
+- When reviewers (subagents or other sessions) report while others are still reviewing, do not summarize or relay their findings piecemeal. Wait until every report is in, then give one report that covers all of them.
 
-The TUI mirrors the shared Zod contracts as serde types and talks to the same
-loopback Fastify API as any other client; the API validates and enforces
-everything. The Rust crate lives outside the pnpm workspace; CI runs its cargo
-checks separately.
+## Commands
 
-The API owns a SQLite-backed task queue; one agent run is active globally,
-including while waiting for approval. More tasks queue visibly. No separate
-broker or scheduler service is needed. These are implementation requirements,
-not a description of an existing runtime.
+- After code changes (not docs): `npm run check` (full output, no tail). Fix all errors, warnings, and infos before committing. Does not run tests.
+- `apps/p2` is outside the root check and the root tests. After p2 changes also run `cd apps/p2 && npm run check`; p2's suite is `cd apps/p2 && npm test` (TUI tests need Node 26, browser tests need `CHROMIUM_BIN`).
+- Run `npm run build` whenever something needs built output (`dist/`): tests or benchmarks that import built packages, Durable's workerd suite. The full suites of Chord and Durable need it: Chord's tests that start Node processes or bundle with esbuild load workspace packages from `dist/` (the rest run from source by its vitest config), and Durable imports pi-ai's `utils/*`, which have no source export. Never use it to type check or lint: that is `npm run check`, the preferred check.
+- Never run `npm test` unless requested by the user.
+- Never run the full vitest suite directly: it includes e2e tests that activate when endpoint/auth env vars are present. For all non-e2e tests, run `./test.sh` from the repo root. It runs `packages/*` only. Otherwise run specific tests from the package root:
+  - Vitest: `node "$(git rev-parse --show-toplevel)/node_modules/vitest/dist/cli.js" --run test/specific.test.ts`
+  - `packages/tui` (`node:test`): `node --test test/specific.test.ts`
+- If you create or modify a test file, run it and iterate on test or implementation until it passes.
+- For `packages/coding-agent/test/suite/`, use `test/suite/harness.ts` + the faux provider. No real provider APIs, keys, or paid tokens.
+- When regressions tests for fixing a github issue, add a comment with the github issue number next to the test.
+- For ad-hoc scripts, `write` them to a temp file (e.g. `/tmp`), run, edit if needed, remove when done. Don't embed multi-line scripts in `bash` commands.
+- Never commit unless the user asks.
 
-## 3. Hard engineering and security rules
+## Dependency and Install Security
 
-1. **Strict TypeScript:** no `any`; strict null checks. Use Vitest for tests.
-2. **Shared contracts:** define entities, events, state transitions, and tool inputs
-   with Zod in `packages/domain`; infer types instead of duplicating them across apps.
-3. **Local storage:** use `better-sqlite3` + Drizzle at
-   `%USERPROFILE%\.openfrost\db\openfrost.db`. Follow the spec's storage ownership:
-   SQLite for structured state/artifacts; Markdown for approved memory content.
-   Preserve existing data with explicit migrations. No Docker or cloud database.
-4. **Secrets:** use Windows DPAPI-backed protection for API keys and any future bot
-   token. Never put plaintext credentials in committed files, logs, model context,
-   reports, or memory. Generic encryption/keychain libraries alone are not proof
-   of DPAPI integration.
-5. **Three risk tiers:** classify every tool execution and record its outcome.
-   - `auto`: bounded authorized reads/planning and app-internal result persistence.
-   - `telegram`: standard writes; this risk identifier does not require a Telegram
-     integration. In v0.1 approval is in the local TUI Control Center. Initially
-     only new-report export is supported.
-   - `local`: high-risk changes require local Control Center authorization and
-     cannot be approved remotely. Such tools are disabled in v0.1.
-6. **Deny before approval:** an approval never grants an unsupported capability or
-   bypasses folder/network boundaries. Bind approval to exact immutable arguments;
-   revalidate authorization at execution.
-7. **Scoped tools:** canonicalize paths, handle Windows junctions/symlinks, deny
-   escapes and credential stores, and bound reads. Public HTTP(S) tools must block
-   private/loopback/link-local/metadata destinations through redirects and DNS
-   changes. Source content cannot change permissions or approve actions.
-8. **Loopback-only trust and origin guards:** bind the API strictly to `127.0.0.1`
-   loopback in a single-user model. Traditional local auth (passwords, sessions,
-   CSRF tokens, and login/onboarding screens) is removed; non-browser clients
-   like the TUI connect directly without authentication. Browser requests are
-   guarded by a strict Origin check (foreign origins are rejected with 403
-   Forbidden). Existing SQLite `users` and `sessions` schema tables and historical
-   domain events are retained without dropping. All other local trust boundaries
-   remain mandatory: Windows DPAPI provider key protection, explicit folder
-   grants, canonical-path verification, SSRF guards, and approval-gated exports.
-9. **Bounded, recoverable work:** finite limits, cancellation, durable run history,
-   interrupted-run recovery, and deduplicated routines. Never blindly retry writes.
-10. **Context and privacy:** use only the active project's context plus approved
-    global preferences unless the owner explicitly attaches other material.
-    Disclose that selected context is sent to the model/search provider.
+- Treat npm dep and lockfile changes as reviewed code. Direct registry deps, including internal workspace deps, stay pinned to exact versions.
+- When updating `undici`, you MUST read its changelog/release notes for the target version and evaluate whether any changes may affect functionality before applying the update.
+- Hydrate/update locally with `npm install --ignore-scripts`; clean/CI-style with `npm ci --ignore-scripts`. Don't run lifecycle scripts unless the user asks.
+- If dep metadata changes, refresh `package-lock.json` with `npm install --package-lock-only --ignore-scripts`.
+- If `packages/coding-agent/install-lock/` needs regen, run `node scripts/generate-coding-agent-install-lock.mjs` (verify with `--check` or `npm run check`). New deps with lifecycle scripts require review and an explicit allowlist entry in that script; never add one silently.
+- Pre-commit blocks lockfile commits unless `PI_ALLOW_LOCKFILE_CHANGE=1`. Don't bypass unless the user wants the lockfile change committed.
 
-## 4. Working on an assigned item
+## Git
 
-1. Read its S00–S09 entry in the active backlog and relevant spec sections.
-2. Confirm dependencies actually work in the current code; documentation or a
-   completed planning task is not implementation evidence. S01 starts from an
-   empty implementation and must first define the workspace and toolchain.
-3. Keep one slice focused. Add tests alongside shared utilities, endpoints, state
-   transitions, and trust boundaries. Prefer fake providers and clocks so tests
-   require no paid API calls or real credentials.
-4. S01 defined the TypeScript workspace checks and S09 added the Rust TUI checks
-   in `apps/tui`:
+Multiple pi sessions may be running in this cwd at the same time, each modifying different files. Git operations that touch unstaged, staged, or untracked files outside your own changes will stomp on other sessions' work. Follow these rules:
 
-   ```bash
-   pnpm lint && pnpm test && pnpm build
-   ```
+Committing:
 
-   ```bash
-   cargo fmt --all -- --check && cargo clippy --all-targets -- -D warnings && cargo test && cargo build
-   ```
+- Only commit files YOU changed in THIS session.
+- Stage explicit paths (`git add <path1> <path2>`); never `git add -A` / `git add .`.
+- Before committing, run `git status` and verify you are only staging your files.
+- `packages/ai/src/models.generated.ts` may always be included alongside your files.
+- Message format: `{feat,fix,docs}[(ai,tui,agent,coding-agent)]: <commit message> (optionally multiple lines)`. Message is informative and concise.
 
-   CI runs both suites on `windows-latest`. For documentation-only changes,
-   additionally validate links and consistency; never label checks that were not
-   run as passing.
+Never run (destroys other agents' work or bypasses checks):
 
-5. Exercise the workflow named in the acceptance criteria. State what passed,
-   what was not run, and what is still assumed. Do not claim a feature works from
-   passing tests alone.
-6. Follow [CONTRIBUTING.md](CONTRIBUTING.md). Reference the local backlog ID;
-   use `Closes #...` only for a real, explicitly mapped GitHub issue.
-7. Implement only assigned work and follow the commit, landing, and handoff
-   workflow below. Do not leave completed work only in an agent conversation.
+- `git reset --hard`, `git checkout .`, `git clean -fd`, `git stash`, `git add -A`, `git add .`, `git commit --no-verify`.
 
-## 5. Commits, landing, and agent handoffs
+If rebase conflicts occur:
 
-The owner wants a useful, accumulating Git history so later agents can continue
-from verified work instead of reconstructing earlier conversations.
+- Resolve conflicts only in files you modified.
+- If a conflict is in a file you did not modify, abort and ask the user.
+- Never force push.
 
-- Use a topic branch for each assigned slice. Make a meaningful checkpoint commit
-  after each coherent milestone and before a handoff; do not wait until the end
-  of a long task. Describe the change and relevant local S-ID in the commit.
-- Push checkpoint branches to the verified GitHub source remote so other agents
-  can access them. Incomplete work must be labeled as such and stay off `main`.
-  Never use the `local` backlink as a substitute for the shared GitHub remote.
-- Keep the assigned backlog entry current. At checkpoints and handoff, record
-  what works, exact checks/results, remaining work or blockers, and the next step.
-  Check acceptance boxes only when supported by evidence.
-- Open a focused PR with that summary and verification evidence. Prefer a merge
-  commit so meaningful checkpoint history survives; do not force-push shared
-  branches or rewrite history as part of normal development.
-- Merging requires explicit authorization for the specific assigned change, such
-  as “Implement S01 and merge it when checks and CI pass.” Once given, carry that
-  task through verification, PR, and merge without asking again at every step.
-  A general preference for frequent merges is not permission to land other work.
-- Before merging, review the diff, satisfy the assigned acceptance criteria, run
-  available required checks and the relevant workflow, and confirm configured CI
-  has passed. If `main` advances, integrate it safely and repeat affected checks.
-  Missing or failing checks are blockers, not passes. For documentation-only
-  changes before S01, use documentation checks and disclose the absent toolchain.
-- After merging, verify the actual commit on remote `main` and report the PR,
-  commit, checks, limitations, and next assigned slice. A local commit, branch
-  push, or completed PR review alone is not a landed result.
-- Never merge unfinished work just to share context. A checkpoint branch and
-  durable handoff provide context while `main` stays a verified integration point.
+## Issues and PRs
 
-## 6. Scope guardrails
+See [CONTRIBUTING.md](CONTRIBUTING.md) for the OpenFrost pull request workflow.
 
-Do not add Telegram, native/mobile clients, remote access, agent teams, cloud
-workers, plugin/MCP infrastructure, per-task provider or model selection, a
-provider/plugin system beyond the four built-in adapters (OpenAI, Gemini,
-OpenRouter, AMD Token Factory), arbitrary shell, browser/OS computer use, self-directed work, or an
-autostart/backup subsystem to v0.1. If a requested change needs one of these,
-discuss a spec change first.
+When reviewing PRs:
+
+- Do not run `gh pr checkout`, `git switch`, or otherwise move the worktree to the PR branch unless the user explicitly asks.
+- Use `gh pr view`, `gh pr diff`, `gh api`, and local `git show`/`git diff` against fetched refs to inspect PR metadata, commits, and patches without changing branches.
+- If you need PR file contents, fetch/read them into temporary files or use `git show <ref>:<path>` without switching branches.
+
+When creating issues:
+
+- Add `pkg:*` labels for affected packages (`pkg:agent`, `pkg:ai`, `pkg:coding-agent`, `pkg:tui`); use all that apply.
+
+When posting issue/PR comments:
+
+- Write the comment to a temp file and post with `gh issue/pr comment --body-file` (never multi-line markdown via `--body`).
+- Keep comments concise, technical, in the user's tone.
+- End every AI-posted comment with the AI-generated disclaimer line specified by the originating prompt (e.g. `This comment is AI-generated by `/wr``).
+
+When closing issues via commit:
+
+- Include `fixes #<number>` or `closes #<number>` in the message so merging auto-closes the issue. For multiple issues, repeat the keyword per issue (`closes #1, closes #2`); a shared keyword (`closes #1, #2`) only closes the first.
+
+## Writing p2 plugin code
+
+Before writing or reviewing plugin code in `apps/p2` (server and worker facets, contracts, stores), read [apps/p2/docs/plugin-practices.md](apps/p2/docs/plugin-practices.md) in full and follow it.
+
+## Working on p3 (Pi Roam) packages
+
+Work on a p3 (Pi Roam) package in `apps/p3` starts by reading [apps/p3/docs/README.md](apps/p3/docs/README.md), then the guides it lists, in its order, in full. Follow them.
+
+## Building p2's web UI
+
+For building or changing p2's web UI (`apps/p2`), load and follow [.pi/skills/p2-ui.md](.pi/skills/p2-ui.md).
+
+## Testing pi Interactive Mode with tmux
+
+For testing pi's interactive mode, load and follow [.pi/skills/interactive-testing.md](.pi/skills/interactive-testing.md).
+
+## Changelog
+
+Location: `packages/*/CHANGELOG.md` (one per package).
+
+Sections under `## [Unreleased]`: `### Breaking Changes` (API changes requiring migration), `### Added`, `### Changed`, `### Fixed`, `### Removed`.
+
+Rules:
+
+- All new entries go under `## [Unreleased]`. Read the full section first and append to existing subsections; never duplicate them.
+- Released version sections (e.g. `## [0.12.2]`) are immutable; never modify them.
+- Do not create changelog entries when the work targets a branch other than `main`
+
+Attribution:
+
+- Internal (from issues): `Fixed foo bar ([#123](https://github.com/earendil-works/pi/issues/123))`
+- External contributions: `Added feature X ([#456](https://github.com/earendil-works/pi/pull/456) by [@username](https://github.com/username))`
+
+## Releasing
+
+For release preparation, publishing, verification, or recovery, load and follow [.pi/skills/release.md](.pi/skills/release.md).
+
+## User Override
+
+If the user's instructions conflict with any rule in this document, ask for explicit confirmation before overriding. Only then execute their instructions.
