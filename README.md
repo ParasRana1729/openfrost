@@ -1,25 +1,32 @@
 # OpenFrost
 
-## Repository tracks
+OpenFrost is a personal terminal agent for work across your projects. The active
+implementation is built on Pi and lives on the `openfrost/pi-base` branch.
 
-- **Pi successor (active product direction):** See [PRD.md](PRD.md) and
-  [progress.md](progress.md). The Pi implementation lives on branch
-  `openfrost/pi-base`
-  ([PR #68](https://github.com/ParasRana1729/openfrost/pull/68) merged at
-  `581034539`).
-- **Classic OpenFrost (on `main`):** The sections below cover the Classic
-  TypeScript API and Rust TUI implementation currently checked out on `main`.
+## Pi core preview
+
+Core preview `0.1.0-preview.3` supports project-scoped sessions, streaming
+responses, cancellation, and resuming saved work. You can attach a text file
+with `/attach` and record a verified result with `/outcome`.
+
+Follow the [build and install guide](https://github.com/ParasRana1729/openfrost/blob/5810345390c9f639766196d1f90c84895c1e6277/docs/openfrost-core-preview.md#build-and-pack-on-windows).
+Once installed, run `openfrost-preview` from your project directory and
+select a configured model with `/model`. To reopen the latest session for
+that project, run `openfrost-preview --continue`.
+
+Release-candidate verification and the real-work pilot are in progress.
+Project learning, including recall across sessions and reusable skills, follows
+core acceptance. [Product requirements](PRD.md) · [Implementation progress](progress.md)
 
 ## Classic OpenFrost
 
-Classic OpenFrost is a Windows-first local AI assistant for research, project
+Classic OpenFrost lives on `main` and launches with `openfrost`. It is a
+Windows-first local AI assistant for research, project
 updates, and weekly planning. It turns requests and confirmed schedules into
 saved, reviewable work. Projects scope source folders and approved context.
 The terminal UI shows tasks, progress, results, memory, and approval requests.
 
-Visit the [product site](https://parasrana1729.github.io/openfrost/).
-
-## What it does
+### What it does
 
 - **Research briefs:** search the public web and save a Markdown brief with
   sources, a recommendation, retrieval details, and open questions.
@@ -36,7 +43,7 @@ Visit the [product site](https://parasrana1729.github.io/openfrost/).
 - **Recoverable tasks:** tasks queue durably; one agent run executes at a time,
   with cancellation, bounded limits, and review after interrupted work.
 
-## What’s new & Control Center screenshots
+### What’s new & Control Center screenshots
 
 Recent updates on `main` moved the Control Center to a native Rust terminal UI
 (`apps/tui`, Ratatui + Crossterm) over the loopback API:
@@ -64,7 +71,7 @@ Recent updates on `main` moved the Control Center to a native Rust terminal UI
 | --- | --- |
 | ![OpenFrost Tasks tab and pending export approval](docs/screenshots/tui-tasks.png) | ![OpenFrost Settings tab with Windows DPAPI key status](docs/screenshots/tui-settings.png) |
 
-## Project status
+### Project status
 
 The core workflows are implemented. Release hardening and validation are in
 progress, and the one-working-week real-use evaluation remains open. The current
@@ -76,7 +83,7 @@ OpenFrost is an actively developed v0.1 project. Research quality depends on
 the configured model and search provider. Remaining release gates are tracked
 in the [backlog](backlog/solo-rebuild.md).
 
-## Security and privacy
+### Security and privacy
 
 - The API binds strictly to `127.0.0.1` loopback for single-user local access.
   Local auth (passwords, sessions, CSRF, and login screens) is removed: non-browser
@@ -96,9 +103,9 @@ in the [backlog](backlog/solo-rebuild.md).
 The v0.1 scope excludes arbitrary shell access, browser or operating-system
 control, remote access, and a plugin marketplace.
 
-## Quick start
+### Quick start
 
-### Requirements
+#### Requirements
 
 - Windows with Node.js 24 (the workspace accepts Node.js 24–26)
 - pnpm 10.34.7
@@ -110,7 +117,7 @@ Install pnpm if needed:
 npm install --global pnpm@10.34.7
 ```
 
-### Quick install (PowerShell, recommended)
+#### Quick install (PowerShell, recommended)
 
 With Git, Node.js 24–26, pnpm 10.34.7, and Rust installed, run one command from
 any Windows PowerShell terminal:
@@ -125,7 +132,7 @@ irm https://raw.githubusercontent.com/ParasRana1729/openfrost/main/scripts/boots
 `%USERPROFILE%\.openfrost\runtime.json`, and installs `openfrost.exe` to your
 Cargo `bin` directory.
 
-### Install from an existing checkout
+#### Install from an existing checkout
 
 From the repository root, install dependencies once and install the `openfrost` CLI:
 
@@ -159,7 +166,7 @@ openfrost logs -n 100   # print recent background API logs
 openfrost --no-spawn    # attach to an already-running API (e.g. `pnpm dev`)
 ```
 
-### Updating
+#### Updating
 
 ```sh
 openfrost update --check   # report whether a newer version is available
@@ -184,7 +191,7 @@ committed local changes are installed too. Notes:
 - If the CLI can't find the checkout (stale or missing `runtime.json`), run
   `.\scripts\install.ps1` once from your repo, then retry.
 
-### Run from source (development)
+#### Run from source (development)
 
 If you want hot-reload while developing the API or landing page:
 
@@ -209,7 +216,7 @@ OpenRouter's hosted web search can incur charges separately from model tokens,
 including when a free model is selected. Check provider pricing and account
 limits before running research briefs.
 
-## Data and configuration
+### Data and configuration
 
 By default, application data is stored in `%USERPROFILE%\.openfrost`:
 
@@ -224,7 +231,7 @@ By default, application data is stored in `%USERPROFILE%\.openfrost`:
 Set `OPENFROST_HOME` to use another data directory. Database upgrades use
 additive migrations and preserve existing data.
 
-## Development checks
+### Development checks
 
 Run the same checks used by CI:
 
@@ -240,7 +247,7 @@ its own Rust test suite (`cargo test` in `apps/tui` or workspace-wide), also
 free of paid calls. GitHub Actions runs the TypeScript and Rust checks on
 `windows-latest`.
 
-## Current limitations
+### Current limitations
 
 - The one-working-week real-use evaluation remains open.
 - Other locally configured NAT64 prefixes are not discovered automatically.
@@ -249,7 +256,7 @@ free of paid calls. GitHub Actions runs the TypeScript and Rust checks on
   does not rank entries by relevance.
 - There are no automated browser-based UI tests yet.
 
-## Product site
+### Product site
 
 The static marketing and source page lives in `apps/landing` and is published at
 [https://parasrana1729.github.io/openfrost/](https://parasrana1729.github.io/openfrost/)
@@ -261,7 +268,7 @@ bootstrap command (`scripts/bootstrap.ps1`). Set `NEXT_PUBLIC_SITE_URL` (and
 `NEXT_PUBLIC_BASE_PATH` when hosting under a subpath) before deployment so
 Open Graph links, `robots.txt`, `sitemap.xml`, and image paths resolve cleanly.
 
-## Repository map
+### Repository map
 
 ```text
 apps/tui                 Rust / Ratatui + Crossterm terminal Control Center
