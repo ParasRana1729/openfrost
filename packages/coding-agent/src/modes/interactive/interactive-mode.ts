@@ -4737,6 +4737,10 @@ export class InteractiveMode {
 	}
 
 	private handleCtrlZ(): void {
+		if (this.options.allowedSlashCommands) {
+			this.showStatus("Suspend is unavailable in OpenFrost. Use /quit to release the project lock.");
+			return;
+		}
 		if (process.platform === "win32") {
 			this.showStatus("Suspend to background is not supported on Windows");
 			return;
@@ -6039,13 +6043,15 @@ export class InteractiveMode {
 				},
 				() => this.ui.requestRender(),
 				{
-					renameSession: async (sessionFilePath: string, nextName: string | undefined) => {
-						const next = (nextName ?? "").trim();
-						if (!next) return;
-						const mgr = SessionManager.open(sessionFilePath);
-						mgr.appendSessionInfo(next);
-					},
-					showRenameHint: true,
+					renameSession: this.options.allowedSlashCommands
+						? undefined
+						: async (sessionFilePath: string, nextName: string | undefined) => {
+								const next = (nextName ?? "").trim();
+								if (!next) return;
+								const mgr = SessionManager.open(sessionFilePath);
+								mgr.appendSessionInfo(next);
+							},
+					showRenameHint: !this.options.allowedSlashCommands,
 					keybindings: this.keybindings,
 				},
 

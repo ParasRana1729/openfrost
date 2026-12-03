@@ -33,6 +33,7 @@ import {
 	clearConfigValueCache,
 	getConfigValueEnvVarNames,
 	isCommandConfigValue,
+	isConfigCommandsEnabled,
 	isConfigValueConfigured,
 	resolveConfigValueOrThrow,
 	resolveHeadersOrThrow,
@@ -407,6 +408,11 @@ function configuredHeaders(
 	return { ...config?.headers, ...extension?.headers };
 }
 
+function hasDisabledCommandConfigValues(values: Record<string, string> | undefined): boolean {
+	if (!values || isConfigCommandsEnabled()) return false;
+	return Object.values(values).some(isCommandConfigValue);
+}
+
 async function configContextEnv(
 	values: readonly string[],
 	ctx: AuthContext,
@@ -443,6 +449,7 @@ function composeApiKeyAuth(
 				key: await interaction.prompt({ type: "secret", message: "Enter API key" }),
 			})),
 		check: async (input) => {
+			if (hasDisabledCommandConfigValues(rawHeaders)) return undefined;
 			if (input.credential) {
 				if (inherited?.check) return inherited.check(input);
 				if (input.credential.key) return { type: "api_key", source: "stored credential" };
@@ -450,7 +457,9 @@ function composeApiKeyAuth(
 				return resolved ? { type: "api_key", source: resolved.source } : undefined;
 			}
 			if (rawKey !== undefined) {
-				if (isCommandConfigValue(rawKey)) return { type: "api_key", source: "configured API key" };
+				if (isCommandConfigValue(rawKey)) {
+					return isConfigCommandsEnabled() ? { type: "api_key", source: "configured API key" } : undefined;
+				}
 				const envNames = getConfigValueEnvVarNames(rawKey);
 				for (const name of envNames) {
 					if ((await input.ctx.env(name)) === undefined) return undefined;
@@ -496,6 +505,7 @@ function composeOAuthAuth(
 	const oauth = extension?.oauth ? adaptOAuth(extension.oauth) : base?.auth.oauth;
 	if (!oauth) return undefined;
 	const rawHeaders = configuredHeaders(config, extension);
+	if (hasDisabledCommandConfigValues(rawHeaders)) return undefined;
 	const authHeader = extension?.authHeader ?? config?.authHeader ?? false;
 	return {
 		...oauth,
@@ -582,9 +592,30 @@ export function composeModelProvider(
 	};
 	// Validate eagerly so registration/reload reports structural errors immediately.
 	getAllModels();
-	const apiKey = composeApiKeyAuth(providerId, base, config, extension);
+	const rawHeaders = configuredHeaders(config, extension);
+	const apiKey =
+		composeApiKeyAuth(providerId, base, config, extension) ??
+		(hasDisabledCommandConfigValues(rawHeaders) && (extension?.oauth || base?.auth.oauth)
+			? {
+					name: "API key",
+					check: async () => undefined,
+					resolve: async () => {
+						throw new Error("Shell-backed configuration is disabled.");
+					},
+				}
+			: undefined);
 	const oauth = composeOAuthAuth(providerId, base, config, extension);
 	if (!apiKey && !oauth) throw new Error(`Provider ${providerId}: no authentication method configured.`);
+	const isModelSupported = (model: AnyModel): boolean =>
+		isConfigCommandsEnabled() || !hasDisabledCommandConfigValues(rawModelHeaders(model, config, currentExtension()));
+	const needsModelHeaderFilter =
+		!isConfigCommandsEnabled() ||
+		Boolean(
+			extension?.refreshModels ||
+				config?.models?.some((model) => model.headers !== undefined) ||
+				Object.values(config?.modelOverrides ?? {}).some((override) => override.headers !== undefined) ||
+				extension?.models?.some((model) => model.headers !== undefined),
+		);
 
 	const supportsBaseApi = (model: Model<Api>) => base?.getModels().some((entry) => entry.api === model.api) ?? false;
 	const streamWith = (
@@ -648,12 +679,37 @@ export function composeModelProvider(
 						});
 					}
 				: undefined,
-		filterModels: base?.filterModels
-			? (models, credential: Credential | undefined) => base.filterModels!(models, credential)
-			: undefined,
-		filterAllModels: base?.filterAllModels
-			? (models, credential: Credential | undefined) => base.filterAllModels!(models, credential)
-			: undefined,
+		filterModels:
+			base?.filterModels || needsModelHeaderFilter
+				? (models, credential: Credential | undefined) => {
+						const baseFiltered = base?.filterModels ? base.filterModels(models, credential) : models;
+						return isConfigCommandsEnabled() ? baseFiltered : baseFiltered.filter(isModelSupported);
+					}
+				: undefined,
+		filterAllModels:
+			base?.filterAllModels || needsModelHeaderFilter
+				? (models, credential: Credential | undefined) => {
+						let baseFiltered: readonly AnyModel[];
+						if (base?.filterAllModels) {
+							baseFiltered = base.filterAllModels(models, credential);
+						} else if (base?.filterModels) {
+							const availableChatIds = new Set(
+								base
+									.filterModels(
+										models.filter((model) => isModelType(model, "chat")),
+										credential,
+									)
+									.map((model) => model.id),
+							);
+							baseFiltered = models.filter(
+								(model) => !isModelType(model, "chat") || availableChatIds.has(model.id),
+							);
+						} else {
+							baseFiltered = models;
+						}
+						return isConfigCommandsEnabled() ? baseFiltered : baseFiltered.filter(isModelSupported);
+					}
+				: undefined,
 		stream: (model, context, options) => streamWith(model, context, options, false),
 		streamSimple: (model, context, options) => streamWith(model, context, options, true),
 	};
@@ -734,9 +790,14 @@ export function configuredRequestAuthStatus(
 	config: ModelsJsonProvider | undefined,
 	extension: ProviderConfigInput | undefined,
 ): AuthStatus | undefined {
+	if (hasDisabledCommandConfigValues(configuredHeaders(config, extension))) {
+		return { configured: false };
+	}
 	const value = configuredApiKey(config, extension);
 	if (value === undefined) return undefined;
-	if (isCommandConfigValue(value)) return { configured: true, source: "models_json_command" };
+	if (isCommandConfigValue(value)) {
+		return isConfigCommandsEnabled() ? { configured: true, source: "models_json_command" } : { configured: false };
+	}
 	const names = getConfigValueEnvVarNames(value);
 	if (names.length > 0) {
 		return isConfigValueConfigured(value)

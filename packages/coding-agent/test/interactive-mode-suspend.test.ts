@@ -9,6 +9,7 @@ type FakeUi = {
 
 type HandleCtrlZThis = {
 	ui: FakeUi;
+	options?: { allowedSlashCommands?: ReadonlySet<string> };
 };
 
 type ProcessSignalHandler = () => void;
@@ -17,8 +18,17 @@ type InteractiveModePrototypeWithHandleCtrlZ = {
 	handleCtrlZ(this: HandleCtrlZThis): void;
 };
 
-function callHandleCtrlZ(context: HandleCtrlZThis): void {
-	(interactiveModePrototype as InteractiveModePrototypeWithHandleCtrlZ).handleCtrlZ.call(context);
+function callHandleCtrlZ(context: HandleCtrlZThis, platform = process.platform): void {
+	const original = Object.getOwnPropertyDescriptor(process, "platform")!;
+	Object.defineProperty(process, "platform", { configurable: true, value: platform });
+	try {
+		(interactiveModePrototype as InteractiveModePrototypeWithHandleCtrlZ).handleCtrlZ.call({
+			options: {},
+			...context,
+		});
+	} finally {
+		Object.defineProperty(process, "platform", original);
+	}
 }
 
 const interactiveModePrototype = InteractiveMode.prototype as unknown;
@@ -26,6 +36,17 @@ const interactiveModePrototype = InteractiveMode.prototype as unknown;
 describe("InteractiveMode.handleCtrlZ", () => {
 	afterEach(() => {
 		vi.restoreAllMocks();
+	});
+
+	test("keeps the terminal running for the project-locked preview", () => {
+		const ui = { start: vi.fn(), stop: vi.fn(), requestRender: vi.fn() };
+		const showStatus = vi.fn();
+		const kill = vi.spyOn(process, "kill").mockImplementation(() => true);
+		const context = { ui, showStatus, options: { allowedSlashCommands: new Set<string>() } };
+		callHandleCtrlZ(context, "linux");
+		expect(showStatus).toHaveBeenCalledWith(expect.stringContaining("Suspend is unavailable"));
+		expect(ui.stop).not.toHaveBeenCalled();
+		expect(kill).not.toHaveBeenCalled();
 	});
 
 	test("shows a status message and skips suspend on Windows", () => {
@@ -94,7 +115,7 @@ describe("InteractiveMode.handleCtrlZ", () => {
 			.mockImplementation(((_event: string, _listener: () => void) => process) as typeof process.removeListener);
 		const processKillSpy = vi.spyOn(process, "kill").mockImplementation(() => true);
 
-		callHandleCtrlZ(context);
+		callHandleCtrlZ(context, "linux");
 
 		expect(setIntervalSpy).toHaveBeenCalledWith(expect.any(Function), 2 ** 30);
 		expect(processOnSpy).toHaveBeenCalledWith("SIGINT", expect.any(Function));
@@ -138,7 +159,7 @@ describe("InteractiveMode.handleCtrlZ", () => {
 			throw suspendError;
 		});
 
-		expect(() => callHandleCtrlZ(context)).toThrow(suspendError);
+		expect(() => callHandleCtrlZ(context, "linux")).toThrow(suspendError);
 		expect(ui.stop).toHaveBeenCalledTimes(1);
 		expect(setIntervalSpy).toHaveBeenCalledTimes(1);
 		expect(clearIntervalSpy).toHaveBeenCalledWith(keepAliveHandle);

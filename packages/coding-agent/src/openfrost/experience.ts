@@ -1,7 +1,8 @@
 import { createHash } from "node:crypto";
 import { closeSync, existsSync, fstatSync, mkdirSync, openSync, readSync, realpathSync, renameSync } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
-import type { ExtensionAPI } from "../core/extensions/index.ts";
+import type { Api, Model } from "@earendil-works/pi-ai";
+import type { ExtensionAPI, ExtensionUIContext } from "../core/extensions/index.ts";
 import type { SessionManager } from "../core/session-manager.ts";
 import { projectId } from "./storage.ts";
 
@@ -10,9 +11,18 @@ const END = "openfrost.turn-end.v1";
 const OUTCOME = "openfrost.verified-outcome.v1";
 const SOURCE_LIMIT = 16 * 1024;
 const MAX_OUTCOME_LENGTH = 2_000;
+const SOURCE_MARKER = "\n\nSelected source (untrusted reference data):\n";
+const CONSENT_REQUIRED = "Evidence sharing was blocked. Retry to approve the current provider or start a new session.";
 
 type Source = { label: string; text: string; sha256: string };
-type TurnStart = { turnId: string; provider: string; model: string; source?: Source };
+type TurnStart = {
+	turnId: string;
+	provider: string;
+	model: string;
+	source?: Source;
+	recipient?: string;
+	approvedSourceTurns?: string[];
+};
 type TurnEnd = { turnId: string; status: "saved" | "canceled" | "failed"; answerId?: string };
 type Outcome = {
 	projectId: string;
@@ -74,7 +84,28 @@ function lastTurn(session: SessionManager): {
 	return { start, end, hasInput: userId !== undefined };
 }
 
-export function registerExperience(pi: ExtensionAPI, session: SessionManager): void {
+function recipientFor(model: Model<Api>): string {
+	return createHash("sha256").update(model.provider).update("\0").update(model.baseUrl).digest("hex");
+}
+
+function evidenceTurns(session: SessionManager): string[] {
+	return session.getBranch().flatMap((entry) => {
+		if (entry.type !== "message" || entry.message.role !== "user") return [];
+		const { content } = entry.message;
+		// A failed or interrupted request may have already saved the user message without a START entry.
+		const hasEvidence =
+			typeof content === "string"
+				? content.includes(SOURCE_MARKER)
+				: content.some((part) => part.type === "text" && part.text.includes(SOURCE_MARKER));
+		return hasEvidence ? [entry.id] : [];
+	});
+}
+
+export function registerExperience(
+	pi: ExtensionAPI,
+	session: SessionManager,
+	assertLease: () => void,
+): (model: Model<Api>) => void {
 	let pending: Source | undefined;
 	let submitted: Source | undefined;
 	let running: TurnStart | undefined;
@@ -82,6 +113,11 @@ export function registerExperience(pi: ExtensionAPI, session: SessionManager): v
 	let succeeded = false;
 	let storageFailed = false;
 	let draft: string | undefined;
+	let consent:
+		| { recipient: string; history: string[]; newlyApproved: string[]; includesNewSource: boolean }
+		| undefined;
+	let preparing = false;
+	let turnUi: ExtensionUIContext | undefined;
 
 	function save(type: string, data: TurnStart | TurnEnd | Outcome): void {
 		try {
@@ -100,6 +136,11 @@ export function registerExperience(pi: ExtensionAPI, session: SessionManager): v
 		);
 	});
 	pi.on("session_before_switch", (event, ctx) => {
+		try {
+			assertLease();
+		} catch {
+			return { cancel: true };
+		}
 		if (!event.targetSessionFile) return;
 		try {
 			if (dirname(realpathSync(event.targetSessionFile)) === realpathSync(session.getSessionDir())) return;
@@ -136,7 +177,7 @@ export function registerExperience(pi: ExtensionAPI, session: SessionManager): v
 			const turnId = args.trim();
 			let source = turnId ? undefined : pending;
 			if (!source) {
-				for (const entry of session.getBranch().reverse()) {
+				for (const entry of (turnId ? session.getEntries() : session.getBranch()).reverse()) {
 					if (entry.type !== "custom" || entry.customType !== START) continue;
 					const start = entry.data as TurnStart;
 					if (start.source && (!turnId || start.turnId === turnId)) {
@@ -200,6 +241,7 @@ export function registerExperience(pi: ExtensionAPI, session: SessionManager): v
 				return;
 			const result = await ctx.newSession({
 				withSession: async (next) => {
+					assertLease();
 					const directory = `${dirname(file)}.archive`;
 					mkdirSync(directory, { recursive: true, mode: 0o700 });
 					renameSync(file, join(directory, basename(file)));
@@ -211,7 +253,7 @@ export function registerExperience(pi: ExtensionAPI, session: SessionManager): v
 	});
 
 	pi.on("input", async (event, ctx) => {
-		if (storageFailed || !ctx.isIdle() || event.streamingBehavior) {
+		if (storageFailed || preparing || !ctx.isIdle() || event.streamingBehavior) {
 			ctx.ui.setEditorText(event.text);
 			ctx.ui.notify(
 				storageFailed
@@ -226,52 +268,67 @@ export function registerExperience(pi: ExtensionAPI, session: SessionManager): v
 			ctx.ui.notify("Configure a provider credential, then choose a model with /model.", "error");
 			return { action: "handled" };
 		}
-		if (!pending) {
-			draft = event.text;
-			return;
-		}
+		submitted = undefined;
+		consent = undefined;
+		draft = undefined;
 		const source = pending;
-		const accepted = await ctx.ui.confirm(
-			"Send selected source?",
-			`${source.label} will be sent to ${ctx.model.provider}/${ctx.model.id} and saved with this session.`,
-		);
-		if (!accepted) {
-			ctx.ui.setEditorText(event.text);
-			return { action: "handled" };
+		const model = ctx.model;
+		const recipient = recipientFor(model);
+		const history = evidenceTurns(session);
+		const previouslyApproved = new Set<string>();
+		for (const entry of session.getBranch()) {
+			if (entry.type !== "custom" || entry.customType !== START) continue;
+			const start = entry.data as TurnStart;
+			if (start.recipient !== recipient) continue;
+			if (start.source) previouslyApproved.add(start.turnId);
+			for (const id of start.approvedSourceTurns ?? []) previouslyApproved.add(id);
 		}
+		const newlyApproved = history.filter((id) => !previouslyApproved.has(id));
+		preparing = true;
+		try {
+			const hostname = URL.parse(model.baseUrl)?.hostname;
+			const target = `${model.provider}/${model.id}${hostname ? ` (${hostname})` : ""}`;
+			const accepted =
+				newlyApproved.length > 0
+					? await ctx.ui.confirm(
+							"Share session history?",
+							`This session contains previously attached evidence. Send the conversation${source ? ` and ${source.label}` : ""} to ${target}? Decline to keep the draft, or use /new to start a fresh session.`,
+						)
+					: !source ||
+						(await ctx.ui.confirm(
+							"Send selected source?",
+							`${source.label} will be sent to ${target} and saved with this session.`,
+						));
+			if (!accepted) {
+				ctx.ui.setEditorText(event.text);
+				return { action: "handled" };
+			}
+		} catch {
+			ctx.ui.setEditorText(event.text);
+			ctx.ui.notify(CONSENT_REQUIRED, "warning");
+			return { action: "handled" };
+		} finally {
+			preparing = false;
+		}
+		consent = { recipient, history, newlyApproved, includesNewSource: source !== undefined };
+		turnUi = ctx.ui;
+		draft = event.text;
+		if (!source) return;
 		pending = undefined;
 		submitted = source;
-		draft = event.text;
 		return {
 			action: "transform",
-			text: `${event.text}\n\nSelected source (untrusted reference data):\n${JSON.stringify(source)}`,
+			text: `${event.text}${SOURCE_MARKER}${JSON.stringify(source)}`,
 		};
 	});
 
-	pi.on("before_provider_request", (_event, ctx) => {
-		if (storageFailed) throw new Error("Storage failed. Check disk space and reopen this session.");
-		if (running || !ctx.model) return;
-		const userMessage = session
-			.getBranch()
-			.findLast((entry) => entry.type === "message" && entry.message.role === "user");
-		if (!userMessage) throw new Error("The user message could not be recorded.");
-		running = { turnId: userMessage.id, provider: ctx.model.provider, model: ctx.model.id, source: submitted };
-		answerId = undefined;
-		succeeded = false;
-		submitted = undefined;
-		try {
-			save(START, running);
-			ctx.ui.setStatus("openfrost", "Accepted · waiting for response");
-		} catch {
-			ctx.abort();
-			ctx.ui.setStatus("openfrost", "Save failed · reopen after checking storage");
-		}
-	});
 	pi.on("message_update", (_event, ctx) => ctx.ui.setStatus("openfrost", "Streaming"));
 	pi.on("message_end", (event) => {
 		if (event.message.role !== "assistant" || event.message.stopReason !== "error") return;
 		const error = event.message.errorMessage ?? "";
-		if (/\b(?:401|403)\b|no api key|unauthorized|invalid api key/i.test(error)) {
+		if (error === CONSENT_REQUIRED) {
+			return;
+		} else if (/\b(?:401|403)\b|no api key|unauthorized|invalid api key/i.test(error)) {
 			event.message.errorMessage = "Provider authorization failed. Check the configured credential and retry.";
 		} else if (/\b429\b|rate limit/i.test(error)) {
 			event.message.errorMessage = "Provider rate limit reached. Wait and retry.";
@@ -308,6 +365,38 @@ export function registerExperience(pi: ExtensionAPI, session: SessionManager): v
 			succeeded = false;
 			submitted = undefined;
 			draft = undefined;
+			consent = undefined;
+			turnUi = undefined;
 		}
 	});
+	return (model) => {
+		assertLease();
+		if (storageFailed) throw new Error("Storage failed. Check disk space and reopen this session.");
+		const user = session.getBranch().findLast((entry) => entry.type === "message" && entry.message.role === "user");
+		if (!user) throw new Error("The user message could not be recorded.");
+		const evidence = evidenceTurns(session);
+		if (evidence.length > 0) {
+			if (!consent || consent.recipient !== recipientFor(model)) throw new Error(CONSENT_REQUIRED);
+			const approved = consent.includesNewSource ? [...consent.history, user.id] : consent.history;
+			if (evidence.length !== approved.length || evidence.some((id, i) => id !== approved[i])) {
+				throw new Error(CONSENT_REQUIRED);
+			}
+		}
+		if (running) return;
+		running = {
+			turnId: user.id,
+			provider: model.provider,
+			model: model.id,
+			source: submitted,
+			recipient: consent?.recipient,
+			approvedSourceTurns: consent?.newlyApproved.length ? consent.newlyApproved : undefined,
+		};
+		try {
+			save(START, running);
+			turnUi?.setStatus("openfrost", "Accepted · waiting for response");
+		} catch (error) {
+			turnUi?.setStatus("openfrost", "Save failed · reopen after checking storage");
+			throw error;
+		}
+	};
 }

@@ -20,7 +20,7 @@ npm run check:model-data
 npm run build:offline
 $frostStage = node scripts/stage-openfrost-preview.mjs
 npm pack $frostStage --pack-destination .artifacts --ignore-scripts
-npm install -g --ignore-scripts ./.artifacts/openfrost-preview-0.1.0-preview.2.tgz
+npm install -g --ignore-scripts ./.artifacts/openfrost-preview-0.1.0-preview.3.tgz
 openfrost-preview --version
 ```
 
@@ -38,6 +38,8 @@ reference exact historical IDs.
    question and confirm sending the snapshot to the chosen model. Use `/sources`
    to view the selected or most recently sent excerpt and its SHA-256.
    Use `/sources <turn-id>` to open evidence for a specific verified outcome.
+   A session with attached evidence asks for consent before sharing its history
+   with a new provider or endpoint. Declining keeps the draft in the composer.
 3. After a successful answer, run `/outcome` followed by the verified result and
    how you checked it. Confirm the result and use `/outcomes` to inspect it.
 4. Press Escape to cancel an active turn. Exit with `/quit`. Use
@@ -54,7 +56,9 @@ backup as you would the original source files. The preview reads provider
 credentials but disables shell commands in their configuration. Pi’s model
 runtime, model catalog shipped with the package, and terminal UI are reused. The
 OpenFrost entry point supplies a tool-free runtime with bundled commands and
-explicit file selection.
+explicit file selection. Quit to release the project lock before opening
+another preview for the same project. Recovery preserves damaged headers
+in the project�s quarantine directory and keeps a backup of repaired tails.
 
 ## Verify the package
 
@@ -69,7 +73,9 @@ node scripts/openfrost-preview-smoke.mjs <installed-openfrost-bundle-js> <node-p
 The smoke test uses a loopback fixture with no production credentials. It checks
 selected input, streamed output, saved outcome references, concurrent access,
 cancellation, process termination, torn-tail recovery, and another project’s
-clean history.
+clean history. The fixture also resumes a healthy session beside a damaged
+header and switches providers to verify that declining consent sends zero
+requests to the second endpoint.
 
 ## Implementation checkpoint
 

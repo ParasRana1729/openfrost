@@ -136,6 +136,12 @@ let configCommandsEnabled = true;
 /** Prevent a host's credential configuration from spawning a shell. */
 export function disableConfigCommands(): void {
 	configCommandsEnabled = false;
+	clearConfigValueCache();
+}
+
+/** Whether shell-backed configuration commands are currently enabled. */
+export function isConfigCommandsEnabled(): boolean {
+	return configCommandsEnabled;
 }
 
 export function isConfigValueConfigured(config: string, env?: Record<string, string>): boolean {
@@ -215,6 +221,7 @@ function executeCommandUncached(commandConfig: string): string | undefined {
 }
 
 function executeCommand(commandConfig: string): string | undefined {
+	if (!configCommandsEnabled) return undefined;
 	if (commandResultCache.has(commandConfig)) {
 		return commandResultCache.get(commandConfig);
 	}

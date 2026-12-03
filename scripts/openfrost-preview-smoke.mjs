@@ -23,7 +23,7 @@ let canceled = false;
 const server = createServer(async (req, res) => {
 	const chunks = [];
 	for await (const chunk of req) chunks.push(chunk);
-	assert.equal(req.url, "/v1/chat/completions");
+	assert(["/v1/chat/completions", "/other/chat/completions"].includes(req.url));
 	requests.push(JSON.parse(Buffer.concat(chunks)));
 	const turn = requests.length;
 	if (turn === 4) {
@@ -51,11 +51,15 @@ const server = createServer(async (req, res) => {
 	res.end("data: [DONE]\n\n");
 });
 await new Promise((done) => server.listen(0, "127.0.0.1", done));
-writeFileSync(join(home, "models.json"), JSON.stringify({ providers: { fixture: {
+const fixtureProvider = {
 	api: "openai-completions", baseUrl: `http://127.0.0.1:${server.address().port}/v1`,
 	apiKey: "fixture-secret-never-in-transcript",
 	models: [{ id: "fixture-model", name: "Fixture Model", reasoning: false, input: ["text"], contextWindow: 16384, maxTokens: 2048 }],
-} } }));
+};
+writeFileSync(join(home, "models.json"), JSON.stringify({ providers: {
+	fixture: fixtureProvider,
+	other: { ...fixtureProvider, baseUrl: `http://127.0.0.1:${server.address().port}/other` },
+} }));
 
 const children = [];
 function launch(label, cwd = project, args = []) {
@@ -115,6 +119,10 @@ try {
 	await send(first, "! preview-shell-probe");
 	await watch(first, "This command is unavailable");
 	clear(first);
+	if (process.platform !== "win32") {
+		first.pty.write("\x1a");
+		await watch(first, "Suspend is unavailable in OpenFrost");
+	}
 	await send(first, "/attach build.log");
 	await watch(first, "Selected build.log");
 	await send(first, "Explain the build failure");
@@ -157,11 +165,17 @@ try {
 	const [path] = sessionFiles();
 	appendFileSync(path, '{"type":"custom","torn":');
 	const original = readFileSync(path);
+	const damagedHeader = Buffer.from('{"type":"session","id":');
+	writeFileSync(join(resolve(path, ".."), "damaged.jsonl"), damagedHeader);
 	await delay(10500);
 
-	const recovery = launch("recovery", project, ["--continue"]);
+	const recovery = launch("recovery", project, ["--session", outcome.data.sessionId]);
 	await watch(recovery, "Last turn: interrupted");
 	await watch(recovery, "Recovered a torn session tail");
+	await watch(recovery, "Quarantined a damaged session header");
+	const quarantine = join(resolve(path, ".."), "quarantine");
+	const [quarantined] = readdirSync(quarantine);
+	assert.deepEqual(readFileSync(join(quarantine, quarantined)), damagedHeader);
 	const backup = readdirSync(resolve(path, "..")).find((name) => name.endsWith(".bak"));
 	assert.deepEqual(readFileSync(join(resolve(path, ".."), backup)), original);
 	assert.equal(entries().find((e) => e.id === outcome.id).data.text, outcome.data.text);
@@ -182,12 +196,30 @@ try {
 	await quit(other);
 
 	clear(recovery);
-	await send(recovery, "/archive");
-	await watch(recovery, "Archive this session?");
-	recovery.pty.write("\r");
-	await watch(recovery, "Session archived.");
-	assert(!existsSync(path));
 	await quit(recovery);
+	const switched = launch("new provider", project, ["--continue", "--model", "other/fixture-model"]);
+	await watch(switched, "Last turn: failed");
+	await send(switched, "Retry with a different provider");
+	await watch(switched, "Share session history?");
+	switched.pty.write("\x1b");
+	await delay(200);
+	assert.equal(requests.length, 4, "Declining must make zero requests to the newly selected provider");
+	const retryOffset = switched.raw.length;
+	switched.pty.write("\r");
+	await until(() => switched.raw.slice(retryOffset).includes("Share session history?"), "Recovered draft prompts again", switched);
+	switched.pty.write("\r");
+	await watch(switched, "Last turn: saved");
+	assert.equal(requests.length, 5);
+	assert(JSON.stringify(requests[4]).includes("EVIDENCE_MARKER"));
+	await send(switched, "Follow up with the approved provider");
+	await watch(switched, "STREAM_6");
+	await until(() => entries().filter((e) => e.customType === "openfrost.turn-end.v1" && e.data.status === "saved").length === 3, "Approved recipient reused", switched);
+	await send(switched, "/archive");
+	await watch(switched, "Archive this session?");
+	switched.pty.write("\r");
+	await watch(switched, "Session archived.");
+	assert(!existsSync(path));
+	await quit(switched);
 
 	assert(requests.every((body) => !body.tools?.length));
 	assert(JSON.stringify(requests[0]).includes("EVIDENCE_MARKER"));

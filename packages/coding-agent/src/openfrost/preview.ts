@@ -2,6 +2,7 @@ import { existsSync, realpathSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { parseArgs } from "node:util";
+import type { Api, Model } from "@earendil-works/pi-ai";
 import { ENV_AGENT_DIR, ENV_SESSION_DIR } from "../config.ts";
 import { type CreateAgentSessionRuntimeFactory, createAgentSessionRuntime } from "../core/agent-session-runtime.ts";
 import { createEventBus } from "../core/event-bus.ts";
@@ -16,11 +17,11 @@ import { SettingsManager } from "../core/settings-manager.ts";
 import { InteractiveMode } from "../modes/interactive/interactive-mode.ts";
 import { initTheme, stopThemeWatcher } from "../modes/interactive/theme/theme.ts";
 import { registerExperience } from "./experience.ts";
-import { openProjectStorage, repairSessionTails } from "./storage.ts";
+import { openProjectStorage, recoverProjectSessions } from "./storage.ts";
 
 const PI_BASE = "fb0fe823539f6d04850f6e34748c01f01f212e1f";
 
-const HELP = `OpenFrost Core Preview 0.1.0-preview.2
+const HELP = `OpenFrost Core Preview 0.1.0-preview.3
 
 Usage: openfrost-preview [--continue | --session ID] [--model provider/model]
 
@@ -48,7 +49,7 @@ export async function startOpenFrost(args: string[]): Promise<void> {
 		},
 	});
 	if (values.help) return void console.log(HELP);
-	if (values.version) return void console.log(`OpenFrost 0.1.0-preview.2 · Pi ${PI_BASE}`);
+	if (values.version) return void console.log(`OpenFrost 0.1.0-preview.3 · Pi ${PI_BASE}`);
 	if (!process.stdin.isTTY || !process.stdout.isTTY)
 		throw new Error("Launch the preview from an interactive terminal.");
 	if (values.continue && values.session !== undefined) throw new Error("Choose --continue or --session.");
@@ -65,13 +66,15 @@ export async function startOpenFrost(args: string[]): Promise<void> {
 
 	const storage = openProjectStorage(agentDir, cwd);
 	try {
-		const repaired = repairSessionTails(storage.directory);
-		const diagnostics = repaired.map((backup) => ({
-			type: "warning" as const,
-			message: `Recovered a torn session tail. Original bytes are in ${backup}.`,
-		}));
+		const diagnostics = recoverProjectSessions(storage.directory, { assertLease: storage.assertActive });
 		const settingsManager = SettingsManager.inMemory(
-			{ retry: { enabled: false }, compaction: { enabled: false }, cacheWarming: "off", quietStartup: true },
+			{
+				retry: { enabled: false },
+				compaction: { enabled: false },
+				cacheWarming: "off",
+				doubleEscapeAction: "none",
+				quietStartup: true,
+			},
 			{ projectTrusted: false },
 		);
 		const modelRuntime = await ModelRuntime.create({
@@ -83,15 +86,16 @@ export async function startOpenFrost(args: string[]): Promise<void> {
 		const modelRef = values.model?.split("/");
 		const model = modelRef && modelRuntime.getModel(modelRef[0], modelRef.slice(1).join("/"));
 		if (values.model && !model) throw new Error("Unknown model. Use --model provider/model or choose with /model.");
+		const persistence = { durableWrites: true, writeGuard: storage.assertActive };
 		let sessionManager: SessionManager;
 		if (values.session !== undefined) {
 			const file = SessionManager.findById(cwd, values.session, storage.directory);
 			if (!file) throw new Error("Session not found in this project.");
-			sessionManager = SessionManager.open(file, storage.directory);
+			sessionManager = SessionManager.open(file, storage.directory, undefined, persistence);
 		} else {
 			sessionManager = values.continue
-				? SessionManager.continueRecent(cwd, storage.directory)
-				: SessionManager.create(cwd, storage.directory);
+				? SessionManager.continueRecent(cwd, storage.directory, persistence)
+				: SessionManager.create(cwd, storage.directory, persistence);
 		}
 		const createRuntime: CreateAgentSessionRuntimeFactory = async ({
 			sessionManager,
@@ -102,19 +106,24 @@ export async function startOpenFrost(args: string[]): Promise<void> {
 			if (target !== cwd || !sessionFile || dirname(sessionFile) !== storage.directory) {
 				throw new Error("Select a session from the current project.");
 			}
-			sessionManager.requireDurableWrites();
-			const resources = await createResources(cwd, sessionManager);
+			const { resources, assertDispatchAllowed } = await createResources(cwd, sessionManager, storage.assertActive);
 			const services = { cwd, agentDir, modelRuntime, settingsManager, resourceLoader: resources, diagnostics: [] };
 			const created = await createAgentSession({
 				...services,
 				sessionManager,
 				sessionStartEvent,
 				noTools: "all",
+				assertDispatchAllowed,
 				model,
 			});
 			return { ...created, services, diagnostics: [] };
 		};
-		const runtime = await createAgentSessionRuntime(createRuntime, { cwd, agentDir, sessionManager });
+		const runtime = await createAgentSessionRuntime(createRuntime, {
+			cwd,
+			agentDir,
+			sessionManager,
+			sessionDurability: persistence,
+		});
 		initTheme("dark", false);
 		const tui = new InteractiveMode(runtime, {
 			startupDiagnostics: diagnostics,
@@ -141,13 +150,34 @@ export async function startOpenFrost(args: string[]): Promise<void> {
 				"quit",
 			]),
 		});
+		const lostLease = Promise.withResolvers<never>();
+		const unsubscribe = storage.onCompromised(() => {
+			lostLease.reject(new Error("Project access was lost. Reopen OpenFrost before continuing."));
+		});
+		const onResume = () => {
+			// A process paused by the OS may have missed the lock heartbeat.
+			storage.isActive();
+		};
+		process.on("SIGCONT", onResume);
 		try {
-			await tui.run();
+			await Promise.race([
+				lostLease.promise,
+				Promise.resolve().then(() => {
+					storage.assertActive();
+					return tui.run();
+				}),
+			]);
 		} catch (error) {
 			tui.stop();
-			await runtime.dispose();
+			try {
+				await runtime.dispose();
+			} catch (disposeError) {
+				if (storage.isActive()) throw disposeError;
+			}
 			throw error;
 		} finally {
+			process.off("SIGCONT", onResume);
+			unsubscribe();
 			stopThemeWatcher();
 		}
 	} finally {
@@ -155,16 +185,28 @@ export async function startOpenFrost(args: string[]): Promise<void> {
 	}
 }
 
-async function createResources(cwd: string, session: SessionManager): Promise<ResourceLoader> {
+async function createResources(
+	cwd: string,
+	session: SessionManager,
+	assertLease: () => void,
+): Promise<{
+	resources: ResourceLoader;
+	assertDispatchAllowed: (model: Model<Api>) => void;
+}> {
 	const runtime = createExtensionRuntime();
+	let assertDispatchAllowed = (_model: Model<Api>): void => {
+		throw new Error("The OpenFrost request policy was not initialized.");
+	};
 	const extension = await loadExtensionFromFactory(
-		(pi) => registerExperience(pi, session),
+		(pi) => {
+			assertDispatchAllowed = registerExperience(pi, session, assertLease);
+		},
 		cwd,
 		createEventBus(),
 		runtime,
 		"<openfrost>",
 	);
-	return {
+	const resources: ResourceLoader = {
 		getExtensions: () => ({ extensions: [extension], runtime, errors: [] }),
 		getSkills: () => ({ skills: [], diagnostics: [] }),
 		getPrompts: () => ({ prompts: [], diagnostics: [] }),
@@ -178,4 +220,5 @@ async function createResources(cwd: string, session: SessionManager): Promise<Re
 		extendResources: () => {},
 		reload: async () => {},
 	};
+	return { resources, assertDispatchAllowed };
 }
