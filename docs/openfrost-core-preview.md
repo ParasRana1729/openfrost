@@ -58,7 +58,7 @@ runtime, model catalog shipped with the package, and terminal UI are reused. The
 OpenFrost entry point supplies a tool-free runtime with bundled commands and
 explicit file selection. Quit to release the project lock before opening
 another preview for the same project. Recovery preserves damaged headers
-in the project’s quarantine directory and keeps a backup of repaired tails.
+in the projectâ€™s quarantine directory and keeps a backup of repaired tails.
 
 ## Verify the package
 
@@ -151,6 +151,15 @@ timing and repeated fault tests were run on Windows.
 
 The local `openfrost-preview-0.1.0-preview.2.tgz` has SHA-256
 `eb532f7702720e2df6f35f714b8057c7e7cf5344604eebddad843af37f35bbec`.
+
+Preview.3 passed `npm run check` and 189 focused tests covering session
+persistence, request consent, credentials, and the terminal. The installed
+package passed the Windows ConPTY smoke, including resume by ID beside a
+damaged header and the provider switch. On Arch Linux under WSL, a Linux PTY
+probe verified that Ctrl+Z keeps the preview active, a stopped process retains
+its project lock beyond the stale threshold, and resuming with an expired
+lease exits with a diagnostic. The POSIX directory flush and error propagation
+were verified with filesystem fault injection.
 
 The owner and invited-user pilot on real project work remains open. The
 learning preview follows acceptance of the core.
