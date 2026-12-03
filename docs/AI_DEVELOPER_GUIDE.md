@@ -1,5 +1,7 @@
 # OpenFrost — Building solo with AI tools
 
+> **Classic OpenFrost scope:** This document applies to Classic OpenFrost on `main`. For the active Pi successor direction, see [AGENTS.md](../AGENTS.md), [PRD.md](../PRD.md), [progress.md](../progress.md), and branch `openfrost/pi-base` ([PR #68](https://github.com/ParasRana1729/openfrost/pull/68) merged).
+
 The goal is useful personal workflows, not building a team platform. AI tools can
 help implement and verify a slice; the maintainer remains responsible for scope
 and release decisions.

@@ -1,14 +1,23 @@
 # OpenFrost
 
-**A Windows-first local AI assistant for research, project updates, and weekly
-planning.**
+## Repository tracks
 
-OpenFrost turns requests and confirmed schedules into saved, reviewable work.
-One assistant handles the workflows; projects scope source folders and approved
-context. The local terminal UI (TUI) shows tasks, progress, results, memory,
-and approval requests.
+- **Pi successor (active product direction):** See [PRD.md](PRD.md) and
+  [progress.md](progress.md). The Pi implementation lives on branch
+  `openfrost/pi-base`
+  ([PR #68](https://github.com/ParasRana1729/openfrost/pull/68) merged at
+  `581034539`).
+- **Classic OpenFrost (on `main`):** The sections below cover the Classic
+  TypeScript API and Rust TUI implementation currently checked out on `main`.
 
-**Product site:** [parasrana1729.github.io/openfrost](https://parasrana1729.github.io/openfrost/)
+## Classic OpenFrost
+
+Classic OpenFrost is a Windows-first local AI assistant for research, project
+updates, and weekly planning. It turns requests and confirmed schedules into
+saved, reviewable work. Projects scope source folders and approved context.
+The terminal UI shows tasks, progress, results, memory, and approval requests.
+
+Visit the [product site](https://parasrana1729.github.io/openfrost/).
 
 ## What it does
 
@@ -267,9 +276,11 @@ backlog/                  S00–S09 plan, acceptance criteria, and handoffs
 
 ## Project docs
 
-- [Product one-pager](docs/product-one-pager.md)
-- [Product specification](docs/ai-os-project-spec.md)
-- [S00–S09 backlog](backlog/solo-rebuild.md)
-- [Developer guide](docs/AI_DEVELOPER_GUIDE.md)
+- [Pi successor PRD](PRD.md)
+- [Pi successor progress](progress.md)
+- [Agent guidance and track routing](AGENTS.md)
+- [Classic product one-pager](docs/product-one-pager.md)
+- [Classic product specification](docs/ai-os-project-spec.md)
+- [Classic S00–S09 backlog](backlog/solo-rebuild.md)
+- [Classic developer guide](docs/AI_DEVELOPER_GUIDE.md)
 - [Contributing](CONTRIBUTING.md)
-- [Engineering and security guidance](AGENTS.md)

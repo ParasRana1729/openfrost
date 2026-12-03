@@ -1,5 +1,7 @@
 # OpenFrost — Product one-pager
 
+> **Classic OpenFrost scope:** This document applies to Classic OpenFrost on `main`. For the active Pi successor direction, see [AGENTS.md](../AGENTS.md), [PRD.md](../PRD.md), [progress.md](../progress.md), and branch `openfrost/pi-base` ([PR #68](https://github.com/ParasRana1729/openfrost/pull/68) merged).
+
 - **Direction:** Accepted; core workflows and TUI Control Center implemented on `main`
 - **Release:** v0.1, Windows-first local runtime and Rust terminal UI (TUI) Control Center
 - **Source of truth:** [Full specification](./ai-os-project-spec.md)

@@ -1,10 +1,19 @@
 # Contributing to OpenFrost
 
-OpenFrost is a Windows-first personal AI OS project. Human and AI
-contributors follow the same scope, security, and verification rules.
+The **Pi successor** is the active product direction. **Classic OpenFrost**
+lives on `main`. Human and AI contributors follow the same scope, security,
+and verification rules within each implementation.
 
-Read [AGENTS.md](AGENTS.md), the [specification](docs/ai-os-project-spec.md), and the
-assigned entry in the [solo backlog](backlog/solo-rebuild.md) before starting.
+## Track routing
+
+- **Pi successor work:** Read [AGENTS.md](AGENTS.md), [PRD.md](PRD.md), and
+  [progress.md](progress.md), then work from branch `openfrost/pi-base`
+  ([PR #68](https://github.com/ParasRana1729/openfrost/pull/68) merged at
+  `581034539`) and follow that checkout's guide.
+- **Classic OpenFrost maintenance (`main`):** Read [AGENTS.md](AGENTS.md), the
+  [Classic specification](docs/ai-os-project-spec.md), and the assigned entry in
+  the [Classic solo backlog](backlog/solo-rebuild.md). Sections 1–4 below apply
+  to Classic slices on `main`.
 
 ## 1. Scope and branches
 

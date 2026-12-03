@@ -1,5 +1,7 @@
 # OpenFrost — Backlog
 
+> **Classic OpenFrost scope:** This document applies to Classic OpenFrost on `main`. For the active Pi successor direction, see [AGENTS.md](../AGENTS.md), [PRD.md](../PRD.md), [progress.md](../progress.md), and branch `openfrost/pi-base` ([PR #68](https://github.com/ParasRana1729/openfrost/pull/68) merged).
+
 ## Delivery plan
 
 Use **[solo-rebuild.md](solo-rebuild.md)** with the
@@ -24,7 +26,7 @@ are no team role assignments or fixed iteration dates.
 
 **Current state:** S00–S06, S08 Phase 1, and S09 are complete on `main`. This
 includes the pnpm workspace, shared Zod contracts, SQLite persistence, DPAPI
-secrets, authenticated loopback API, Rust Ratatui + Crossterm TUI Control Center
+secrets, loopback API with browser Origin validation, Rust Ratatui + Crossterm TUI Control Center
 (`apps/tui`, replacing `apps/web`), static product landing page (`apps/landing`),
 bounded executor, research briefs, project updates, approval-bound export,
 owner-approved Markdown memory, and weekly planning. S07 pre-week validation was
