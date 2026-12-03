@@ -12,7 +12,12 @@ import { getAgentDir } from "../config.ts";
 import { raceWithAbortSignal } from "../utils/abort.ts";
 import { getFileRevision, normalizePath } from "../utils/paths.ts";
 import { stripBom } from "../utils/text.ts";
-import { clearConfigValueCacheEntry, isCommandConfigValue, resolveConfigValue } from "./resolve-config-value.ts";
+import {
+	clearConfigValueCacheEntry,
+	isCommandConfigValue,
+	isConfigCommandsEnabled,
+	resolveConfigValue,
+} from "./resolve-config-value.ts";
 
 type AuthStorageData = Record<string, Credential>;
 
@@ -262,7 +267,11 @@ export class ReadOnlyAuthStorage implements CredentialStore {
 		const credential = this.load()[providerId];
 		options?.signal?.throwIfAborted();
 		if (!credential) return undefined;
-		if (credential.type !== "api_key" || !credential.key || isCommandConfigValue(credential.key)) {
+		if (
+			credential.type !== "api_key" ||
+			!credential.key ||
+			(isConfigCommandsEnabled() && isCommandConfigValue(credential.key))
+		) {
 			return structuredClone(credential);
 		}
 		return { ...credential, key: resolveConfigValue(credential.key, credential.env) };

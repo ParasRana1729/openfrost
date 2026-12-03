@@ -29,7 +29,7 @@ export class ExtensionEditorComponent extends Container implements Focusable {
 	private onCancelCallback: () => void;
 	private tui: TUI;
 	private keybindings: KeybindingsManager;
-	private externalEditorCommand: string;
+	private externalEditorCommand: string | false;
 	/** Shows external editor failures; renders nothing while empty. */
 	private externalEditorStatus = new Text("", 1, 0);
 
@@ -50,17 +50,19 @@ export class ExtensionEditorComponent extends Container implements Focusable {
 		onSubmit: (value: string) => void,
 		onCancel: () => void,
 		options?: ExtensionEditorOptions,
-		externalEditorCommand?: string,
+		externalEditorCommand?: string | false,
 	) {
 		super();
 
 		this.tui = tui;
 		this.keybindings = keybindings;
 		this.externalEditorCommand =
-			externalEditorCommand ||
-			process.env.VISUAL ||
-			process.env.EDITOR ||
-			(process.platform === "win32" ? "notepad" : "nano");
+			externalEditorCommand === false
+				? false
+				: externalEditorCommand ||
+					process.env.VISUAL ||
+					process.env.EDITOR ||
+					(process.platform === "win32" ? "notepad" : "nano");
 		this.onSubmitCallback = onSubmit;
 		this.onCancelCallback = onCancel;
 		const { description, ...editorOptions } = options ?? {};
@@ -98,7 +100,7 @@ export class ExtensionEditorComponent extends Container implements Focusable {
 			keyHint("tui.input.newLine", "newline") +
 			"  " +
 			keyHint("tui.select.cancel", "cancel") +
-			`  ${keyHint("app.editor.external", "external editor")}`;
+			(this.externalEditorCommand ? `  ${keyHint("app.editor.external", "external editor")}` : "");
 		this.addChild(new Text(hint, 1, 0));
 
 		this.addChild(new Spacer(1));
@@ -116,8 +118,8 @@ export class ExtensionEditorComponent extends Container implements Focusable {
 		}
 
 		// External editor (app keybinding)
-		if (this.keybindings.matches(keyData, "app.editor.external")) {
-			void this.handleOpenExternalEditor();
+		if (this.externalEditorCommand && this.keybindings.matches(keyData, "app.editor.external")) {
+			void this.handleOpenExternalEditor(this.externalEditorCommand);
 			return;
 		}
 
@@ -125,12 +127,12 @@ export class ExtensionEditorComponent extends Container implements Focusable {
 		this.editor.handleInput(keyData);
 	}
 
-	private async handleOpenExternalEditor(): Promise<void> {
+	private async handleOpenExternalEditor(command: string): Promise<void> {
 		const content = this.editor.getText();
 		this.tui.stop();
 		try {
 			const result = await editInExternalEditor({
-				command: this.externalEditorCommand,
+				command,
 				content,
 			});
 			this.externalEditorStatus.setText(result.status === "failed" ? theme.fg("warning", result.message) : "");

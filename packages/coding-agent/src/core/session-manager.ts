@@ -17,16 +17,18 @@ import {
 	closeSync,
 	createReadStream,
 	existsSync,
+	fsyncSync,
 	mkdirSync,
 	openSync,
 	readdirSync,
 	readSync,
 	type Stats,
 	statSync,
+	unlinkSync,
 	writeFileSync,
 } from "fs";
 import { readdir, stat } from "fs/promises";
-import { basename, join, resolve } from "path";
+import { basename, dirname, join, resolve } from "path";
 import { createInterface } from "readline";
 import { StringDecoder } from "string_decoder";
 import { APP_NAME, getAgentDir as getDefaultAgentDir, getSessionsDir } from "../config.ts";
@@ -49,7 +51,14 @@ export interface SessionHeader {
 	parentSession?: string;
 }
 
-export interface NewSessionOptions {
+export interface SessionDurabilityOptions {
+	/** Flush file data and POSIX parent directories on durable session writes. */
+	durableWrites?: boolean;
+	/** Host-owned precondition checked before mutating disk (e.g., active storage lease). */
+	writeGuard?: () => void;
+}
+
+export interface NewSessionOptions extends SessionDurabilityOptions {
 	id?: string;
 	parentSession?: string;
 }
@@ -626,8 +635,36 @@ function parseSessionEntryLine(line: string): FileEntry | null {
 	}
 }
 
+function collectCreatedDirectoriesToFsync(firstCreated: string, targetDir: string): string[] {
+	const dirs: string[] = [];
+	const stopAt = resolve(firstCreated);
+	let current = resolve(targetDir);
+	while (true) {
+		dirs.push(current);
+		if (current === stopAt) {
+			const parent = dirname(current);
+			if (parent !== current) dirs.push(parent);
+			break;
+		}
+		const parent = dirname(current);
+		if (parent === current) break;
+		current = parent;
+	}
+	return dirs.reverse();
+}
+
+function fsyncDirectory(dirPath: string): void {
+	if (process.platform === "win32") return;
+	const fd = openSync(dirPath, "r");
+	try {
+		fsyncSync(fd);
+	} finally {
+		closeSync(fd);
+	}
+}
+
 /** Exported for testing */
-export function loadEntriesFromFile(filePath: string): FileEntry[] {
+export function loadEntriesFromFile(filePath: string, options?: SessionDurabilityOptions): FileEntry[] {
 	const resolvedFilePath = normalizePath(filePath);
 	if (!existsSync(resolvedFilePath)) return [];
 
@@ -670,7 +707,10 @@ export function loadEntriesFromFile(filePath: string): FileEntry[] {
 		return [];
 	}
 
-	if (pending) appendFileSync(resolvedFilePath, "\n");
+	if (pending) {
+		options?.writeGuard?.();
+		appendFileSync(resolvedFilePath, "\n", { flush: options?.durableWrites });
+	}
 	return entries;
 }
 
@@ -1003,6 +1043,9 @@ export class SessionManager {
 	private cwd: string;
 	private persist: boolean;
 	private flushed: boolean = false;
+	private durableWrites = false;
+	private writeGuard: (() => void) | undefined;
+	private pendingDirFsyncs: string[] = [];
 	private fileEntries: FileEntry[] = [];
 	private byId: Map<string, SessionEntry> = new Map();
 	private labelsById: Map<string, string> = new Map();
@@ -1020,8 +1063,14 @@ export class SessionManager {
 		this.cwd = resolvePath(cwd);
 		this.sessionDir = normalizePath(sessionDir);
 		this.persist = persist;
+		this.durableWrites = newSessionOptions?.durableWrites ?? false;
+		this.writeGuard = newSessionOptions?.writeGuard;
 		if (persist && this.sessionDir && !existsSync(this.sessionDir)) {
-			mkdirSync(this.sessionDir, { recursive: true });
+			this.writeGuard?.();
+			const firstCreated = mkdirSync(this.sessionDir, { recursive: true });
+			if (firstCreated) {
+				this.pendingDirFsyncs.push(...collectCreatedDirectoriesToFsync(firstCreated, this.sessionDir));
+			}
 		}
 
 		if (sessionFile) {
@@ -1041,7 +1090,12 @@ export class SessionManager {
 	private _setSessionFile(sessionFile: string, preloadedFileEntries?: FileEntry[]): void {
 		this.sessionFile = resolvePath(sessionFile);
 		if (existsSync(this.sessionFile)) {
-			const entries = preloadedFileEntries ?? loadEntriesFromFile(this.sessionFile);
+			const entries =
+				preloadedFileEntries ??
+				loadEntriesFromFile(this.sessionFile, {
+					durableWrites: this.durableWrites,
+					writeGuard: this.writeGuard,
+				});
 
 			// If file was empty, initialize it with a valid session header. If it was
 			// non-empty but did not parse as a pi session, fail without modifying it.
@@ -1133,16 +1187,34 @@ export class SessionManager {
 		}
 	}
 
+	private _fsyncSessionDirectories(): void {
+		if (!this.durableWrites || !this.sessionFile) return;
+		const dirsToSync = [...this.pendingDirFsyncs, dirname(this.sessionFile)];
+		if (process.platform !== "win32") {
+			const seen = new Set<string>();
+			for (const dir of dirsToSync) {
+				const resolved = resolve(dir);
+				if (seen.has(resolved)) continue;
+				seen.add(resolved);
+				fsyncDirectory(resolved);
+			}
+		}
+		this.pendingDirFsyncs = [];
+	}
+
 	private _rewriteFile(): void {
 		if (!this.persist || !this.sessionFile) return;
+		this.writeGuard?.();
 		const fd = openSync(this.sessionFile, "w");
 		try {
 			for (const entry of this.fileEntries) {
 				writeFileSync(fd, `${JSON.stringify(entry)}\n`);
 			}
+			if (this.durableWrites) fsyncSync(fd);
 		} finally {
 			closeSync(fd);
 		}
+		this._fsyncSessionDirectories();
 	}
 
 	isPersisted(): boolean {
@@ -1181,22 +1253,47 @@ export class SessionManager {
 		);
 	}
 
+	/** Flush conversation and custom entries before returning to a host that acknowledges saved turns. */
+	requireDurableWrites(options?: { writeGuard?: () => void }): void {
+		this.durableWrites = true;
+		if (options && "writeGuard" in options) {
+			this.writeGuard = options.writeGuard;
+		}
+		if (this.flushed && this.pendingDirFsyncs.length > 0) {
+			this._fsyncSessionDirectories();
+		}
+	}
+
 	_persist(entry: SessionEntry): void {
 		if (!this.persist || !this.sessionFile) return;
 
 		if (!this.flushed) {
 			if (!this._hasConversation()) return;
+			this.writeGuard?.();
 			const fd = openSync(this.sessionFile, "wx");
 			try {
-				for (const e of this.fileEntries) {
-					writeFileSync(fd, `${JSON.stringify(e)}\n`);
+				try {
+					for (const e of this.fileEntries) {
+						writeFileSync(fd, `${JSON.stringify(e)}\n`);
+					}
+					if (this.durableWrites) fsyncSync(fd);
+				} finally {
+					closeSync(fd);
 				}
-			} finally {
-				closeSync(fd);
+				this._fsyncSessionDirectories();
+			} catch (error) {
+				try {
+					this.writeGuard?.();
+					unlinkSync(this.sessionFile);
+				} catch {
+					// Best-effort cleanup of unacknowledged session file.
+				}
+				throw error;
 			}
 			this.flushed = true;
 		} else {
-			appendFileSync(this.sessionFile, `${JSON.stringify(entry)}\n`);
+			this.writeGuard?.();
+			appendFileSync(this.sessionFile, `${JSON.stringify(entry)}\n`, { flush: this.durableWrites });
 		}
 	}
 
@@ -1775,7 +1872,7 @@ export class SessionManager {
 	 * @param sessionDir Optional session directory. If omitted, uses default (~/.pi/agent/sessions/<encoded-cwd>/).
 	 */
 	static create(cwd: string, sessionDir?: string, options?: NewSessionOptions): SessionManager {
-		const dir = sessionDir ? normalizePath(sessionDir) : getDefaultSessionDir(cwd);
+		const dir = sessionDir ? normalizePath(sessionDir) : getDefaultSessionDirPath(cwd);
 		return new SessionManager(cwd, dir, undefined, true, options);
 	}
 
@@ -1784,8 +1881,14 @@ export class SessionManager {
 	 * @param path Path to session file
 	 * @param sessionDir Optional session directory for /new or /branch. If omitted, derives from file's parent.
 	 * @param cwdOverride Optional cwd override instead of the session header cwd.
+	 * @param options Optional durability and write-guard configuration.
 	 */
-	static open(path: string, sessionDir?: string, cwdOverride?: string): SessionManager {
+	static open(
+		path: string,
+		sessionDir?: string,
+		cwdOverride?: string,
+		options?: SessionDurabilityOptions,
+	): SessionManager {
 		const resolvedPath = resolvePath(path);
 		let header: SessionHeader | null = null;
 		let preloadedFileEntries: FileEntry[] | undefined;
@@ -1796,7 +1899,7 @@ export class SessionManager {
 				if (!(error instanceof SessionHeaderScanLimitError)) throw error;
 				// The bounded scan is only a discovery optimization. A full load remains
 				// authoritative for legacy files with very large headers or prefixes.
-				preloadedFileEntries = loadEntriesFromFile(resolvedPath);
+				preloadedFileEntries = loadEntriesFromFile(resolvedPath, options);
 				const firstEntry = preloadedFileEntries[0];
 				header = firstEntry?.type === "session" ? firstEntry : null;
 			}
@@ -1804,22 +1907,23 @@ export class SessionManager {
 		const cwd = cwdOverride ?? (header ? getSessionHeaderCwd(header) : undefined) ?? process.cwd();
 		// If no sessionDir provided, derive from file's parent directory
 		const dir = sessionDir ? normalizePath(sessionDir) : resolve(resolvedPath, "..");
-		return new SessionManager(cwd, dir, resolvedPath, true, undefined, preloadedFileEntries);
+		return new SessionManager(cwd, dir, resolvedPath, true, options, preloadedFileEntries);
 	}
 
 	/**
 	 * Continue the most recent session, or create new if none.
 	 * @param cwd Working directory
 	 * @param sessionDir Optional session directory. If omitted, uses default (~/.pi/agent/sessions/<encoded-cwd>/).
+	 * @param options Optional durability and write-guard configuration.
 	 */
-	static continueRecent(cwd: string, sessionDir?: string): SessionManager {
-		const dir = sessionDir ? normalizePath(sessionDir) : getDefaultSessionDir(cwd);
+	static continueRecent(cwd: string, sessionDir?: string, options?: SessionDurabilityOptions): SessionManager {
+		const dir = sessionDir ? normalizePath(sessionDir) : getDefaultSessionDirPath(cwd);
 		const filterCwd = sessionDir !== undefined && !pathsEqual(dir, getDefaultSessionDirPath(cwd));
 		const mostRecent = findMostRecentSession(dir, filterCwd ? cwd : undefined);
 		if (mostRecent) {
-			return new SessionManager(cwd, dir, mostRecent, true);
+			return new SessionManager(cwd, dir, mostRecent, true, options);
 		}
-		return new SessionManager(cwd, dir, undefined, true);
+		return new SessionManager(cwd, dir, undefined, true, options);
 	}
 
 	/** Create an in-memory session (no file persistence), optionally from entries held outside the filesystem. */

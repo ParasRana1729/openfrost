@@ -746,7 +746,12 @@ export class ModelRuntime implements Models {
 		return this.stream(model, context, options).result();
 	}
 
-	streamSimple(model: Model<Api>, context: Context, options?: ModelsSimpleStreamOptions): AssistantMessageEventStream {
+	streamSimple(
+		model: Model<Api>,
+		context: Context,
+		options?: ModelsSimpleStreamOptions,
+		assertDispatchAllowed?: (model: Model<Api>) => void,
+	): AssistantMessageEventStream {
 		const transcript = normalizeContext(context);
 		if (isVirtualModel(model)) {
 			// Requests outside the agent loop are routed here. Callers sized them before routing, so
@@ -767,7 +772,12 @@ export class ModelRuntime implements Models {
 					// resolves its own, so they are not sent to the wrong vendor.
 					const { apiKey, headers, env, ...rest } = options ?? {};
 					const auth = route.model.provider === model.provider ? { apiKey, headers, env } : {};
-					return this.streamSimple(route.model, context, { ...rest, ...auth, maxTokens, reasoning });
+					return this.streamSimple(
+						route.model,
+						context,
+						{ ...rest, ...auth, maxTokens, reasoning },
+						assertDispatchAllowed,
+					);
 				},
 				undefined,
 				options?.signal,
@@ -778,6 +788,7 @@ export class ModelRuntime implements Models {
 			async () => {
 				assertChatModel(model);
 				const prepared = await this.prepareRequest(model, options);
+				assertDispatchAllowed?.(prepared.model);
 				return prepared.provider.streamSimple(prepared.model, transcript, prepared.options as SimpleStreamOptions);
 			},
 			undefined,
