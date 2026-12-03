@@ -1,9 +1,13 @@
 # AGENTS.md — OpenFrost agent guidance
 
-Read and follow this file and [the specification](docs/ai-os-project-spec.md)
-before changing the repository.
+Read this routing section before changing the repository.
 
-## 1. Current direction and authority
+## 0. Track selection and routing
+
+- **Pi successor work:** Start with [PRD.md](PRD.md) and [progress.md](progress.md). The active Pi implementation lives on branch `openfrost/pi-base` ([PR #68](https://github.com/ParasRana1729/openfrost/pull/68) merged at `581034539`), where `docs/openfrost-core-preview.md` and that branch's checkout contain the build and engineering instructions.
+- **Classic OpenFrost maintenance:** Current `main` holds the Classic codebase (`apps/tui`, `apps/api`, `apps/landing`, `packages/*`). Sections 1–6 below, [the Classic specification](docs/ai-os-project-spec.md), and [the Classic backlog](backlog/solo-rebuild.md) remain in effect and are scoped to Classic OpenFrost maintenance on `main`.
+
+## 1. Current direction and authority (Classic on `main`)
 
 **Current state: S00–S06 are implemented on `main`. S07 release hardening is in
 progress; pre-week validation was performed 2026-10-26, and the one-working-week
@@ -61,7 +65,7 @@ apps/landing      Next.js static product landing page (no API dependency)
 apps/api          Fastify loopback API, SSE, task worker, routine tick
 packages/domain   Shared Zod schemas and inferred TypeScript contracts
 packages/db       SQLite + Drizzle, migrations, DPAPI-backed secret storage
-packages/agent    Provider adapters (OpenAI, Gemini, OpenRouter), bounded tools, execution policy
+packages/agent    Provider adapters (OpenAI, Gemini, OpenRouter, AMD Token Factory), bounded tools, execution policy
 ```
 
 The TUI mirrors the shared Zod contracts as serde types and talks to the same

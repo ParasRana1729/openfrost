@@ -1,5 +1,7 @@
 # OpenFrost — Solo rebuild backlog
 
+> **Classic OpenFrost scope:** This document applies to Classic OpenFrost on `main`. For the active Pi successor direction, see [AGENTS.md](../AGENTS.md), [PRD.md](../PRD.md), [progress.md](../progress.md), and branch `openfrost/pi-base` ([PR #68](https://github.com/ParasRana1729/openfrost/pull/68) merged).
+
 - **Specification:** [v0.1 solo rebuild](../docs/ai-os-project-spec.md)
 - **Current assignment:** S09 complete and landed on main; S07's one-working-week owner-use gate remains open
 

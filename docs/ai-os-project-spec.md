@@ -1,5 +1,7 @@
 # OpenFrost — AI Operating System
 
+> **Classic OpenFrost scope:** This document applies to Classic OpenFrost on `main`. For the active Pi successor direction, see [AGENTS.md](../AGENTS.md), [PRD.md](../PRD.md), [progress.md](../progress.md), and branch `openfrost/pi-base` ([PR #68](https://github.com/ParasRana1729/openfrost/pull/68) merged).
+
 ## Solo rebuild specification — v0.1
 
 - **Status:** Accepted product direction; S00–S06, S08 Phase 1, and S09 (TUI Control Center) implemented on `main`; S07 release hardening in progress (pre-week validation performed 2026-10-26; the one-working-week gate remains on real-world use)
@@ -9,8 +11,8 @@
 
 **Repository state: S00–S06, S08 Phase 1, and S09 are implemented on `main`;
 S07's one-working-week owner-use gate remains open.** The workspace,
-shared Zod contracts, SQLite persistence, DPAPI secret storage, authenticated
-loopback API, Rust Ratatui + Crossterm TUI Control Center (`apps/tui`), bounded
+shared Zod contracts, SQLite persistence, DPAPI secret storage, a loopback API
+with browser Origin validation, Rust Ratatui + Crossterm TUI Control Center (`apps/tui`), bounded
 single-run executor, the research-brief workflow
 (OpenAI, Gemini, OpenRouter, and AMD Token Factory adapters with hosted web search on supported providers, an
 SSRF-hardened fetch tool, saved Markdown reports), the project-update workflow
@@ -176,7 +178,7 @@ TypeScript types:
 
 | Entity | Responsibility |
 | --- | --- |
-| User | Single local owner and authenticated session. |
+| User | Single local owner. |
 | Assistant settings | One assistant identity, configured model, and execution limits. |
 | Project | Context scope, instructions, and explicitly granted folder roots. |
 | Conversation / Message | Persistent dialogue, optionally scoped to a project. |
@@ -225,17 +227,12 @@ Use three risk identifiers; do not collapse them into a single
 
 Approval cannot turn an out-of-scope action into a permitted action.
 
-- **Local app:** bind the API to loopback. Require owner authentication,
-  authenticated event streams, origin validation for browser clients, and CSRF
-  protection (session-bound token header) for state-changing operations. Any
-  local client — web page or terminal UI — is not trusted merely because it
-  runs on the same machine; the TUI authenticates like any other client and
-  the API remains the enforcement point.
-- **Secrets:** use Windows DPAPI-backed encryption for API keys. Decrypt only for
-  the signed-in owner when needed. Never expose plaintext in configuration files,
-  committed `.env` files, logs, reports, prompts, or memory. Passwords are hashed,
-  not reversibly stored. Do not treat generic crypto or a keychain wrapper as
-  proof that DPAPI protection is implemented.
+- **Local app** binds the API to `127.0.0.1`. Browser requests must pass
+  Origin validation. The TUI connects directly over loopback. The API enforces
+  folder grants, network boundaries, and approvals for every client.
+- **Secrets** use Windows DPAPI-backed encryption for API keys. Decrypt keys
+  only when needed by the local runtime. Keep plaintext out of configuration
+  files, committed `.env` files, logs, reports, prompts, and memory.
 - **Files:** the owner grants source and export roots explicitly. Canonicalize
   paths and account for symlinks/junctions; reject traversal and escapes.
   Exclude credential/configuration stores and unsupported/binary files. Bound
@@ -261,7 +258,7 @@ of S09:
 ```text
 apps/tui           Rust / Ratatui + Crossterm: local assistant and task terminal UI (Control Center)
 apps/landing       Next.js: static product landing page (no API dependency)
-apps/api           Fastify: auth, API, SSE, one task worker, routine tick
+apps/api           Fastify loopback API, SSE, one task worker, routine tick
 packages/domain    Shared Zod contracts (source of truth for API payloads)
 packages/db        better-sqlite3 + Drizzle, migrations, DPAPI integration
 packages/agent     AI SDK loop, provider adapters (OpenAI, Gemini, OpenRouter, AMD Token Factory), bounded tools, policy enforcement
