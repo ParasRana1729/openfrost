@@ -12,7 +12,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { SessionManager } from "../src/core/session-manager.ts";
 import { openProjectStorage, projectId, recoverProjectSessions } from "../src/openfrost/storage.ts";
 import { userMsg } from "./utilities.ts";
@@ -201,6 +201,26 @@ describe("OpenFrost project storage lease and recovery", () => {
 				expect(recovered.isActive()).toBe(true);
 			} finally {
 				recovered.release();
+			}
+		});
+
+		it.skipIf(process.platform !== "win32")("leaves a legacy PID:UUID lock intact on EPERM (#79)", () => {
+			const directory = join(homeDir, "projects", projectId(projectDir));
+			const lock = `${directory}.lock`;
+			mkdirSync(lock, { recursive: true });
+			const token = "12345:5373c441-8ca6-4b65-a26a-ab58895a2d2d";
+			writeFileSync(join(lock, "owner"), token);
+			const stale = new Date(Date.now() - 20_000);
+			utimesSync(lock, stale, stale);
+			const probe = vi.spyOn(process, "kill").mockImplementationOnce(() => {
+				throw Object.assign(new Error("Access denied"), { code: "EPERM" });
+			});
+			try {
+				expect(() => openProjectStorage(homeDir, projectDir)).toThrow(/open in another preview/i);
+				expect(probe).toHaveBeenCalledWith(12345, 0);
+				expect(readFileSync(join(lock, "owner"), "utf8")).toBe(token);
+			} finally {
+				probe.mockRestore();
 			}
 		});
 

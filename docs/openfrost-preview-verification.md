@@ -183,6 +183,20 @@ answer. The model returned `FROST-9E4F95` again. The transcript contained two
 distinct saved turns in the same session; both processes exited normally.
 [Turn IDs, request counts and model checksum](verification/windows-conpty-79.txt)
 
+**Release acceptance: open.** The [PR #80 CI run](https://github.com/ParasRana1729/openfrost/actions/runs/47355128157)
+packed the same `334749b6…8fa1` tarball and passed all eight installed smoke
+scenarios. It skipped the opt-in Windows release rehearsal. Run that rehearsal
+on the intended release artifact and verify exact multiline Unicode input,
+cursor, focus and scroll through resize, and legibility without color.
+
+In a separate installed-command regression on this host, a writer saved one
+answer and stalled after accepting its follow-up. The patched opener refused
+the live writer after lease expiry, then recovered the abandoned lock after
+forced exit. Both the patched writer and the original `cf008b28…0e67`
+`PID:UUID` writer preserved the transcript and generated no replay. A legacy
+PID that is already reused and inaccessible still requires the
+[offline recovery procedure](openfrost-core-preview.md#recover-a-legacy-windows-project-lock).
+
 ## Production checks after core acceptance
 
 The candidate was `2fd42a41b`, the same source tree as the `9515baaa3` merge of

@@ -62,3 +62,8 @@ Requests before/after /resume: 1/1
 Follow-up prompt: What was the identifier from our previous turn? Reply with just the identifier.
 Turn 2: turnId=ec74a2fd saved model=qwen2.5-0.5b-instruct text="FROST-9E4F95"
 Session 01a24163-3d1c-7644-a7b3-676e66793c37; two process exits 0; requests=2; previous assistant answer present in resumed request.
+
+Installed stale-lock regression: patched opener against patched and original writers (exit 0)
+Writer tarballs: 334749b6…8fa1 (named pipe), cf008b28…0e67 (original PID:UUID)
+pipe: live takeover refused; abandoned lock recovered, transcript preserved, zero replay
+legacy: live takeover refused; abandoned lock recovered, transcript preserved, zero replay
