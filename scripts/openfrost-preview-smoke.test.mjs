@@ -184,6 +184,7 @@ test("parseCli supports dual-mode core/recovery scenarios and learning trials", 
 		"skills",
 		"reuse",
 		"trials",
+		"verify-outcome",
 		"recovery",
 		"recovery-no-learning",
 	]);

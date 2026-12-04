@@ -12,7 +12,7 @@ In the core preview, the developer starts `openfrost-preview` in her project, se
 
 In a fresh session, a normal prompt can surface one existing **verified outcome**, a record of what worked linked to a saved answer and its evidence. The developer can open the original excerpt locally. She sees the proposed destination and chooses whether to send the outcome summary and its source references with her prompt.
 
-The next step is a **skill**, a reusable procedure with a trigger, prerequisites, steps, and a way to verify success. The planned learning layer drafts it from a verified outcome. The owner reviews a version once and can reuse it on a matching task. The open design decision is how a user confirms and records a **new** outcome after a successful turn. The current preview reads outcomes recorded by earlier versions.
+After trying a saved answer, the developer runs `/verify-outcome`, describes what worked, pastes the evidence she checked, and confirms the result locally. OpenFrost ties the outcome to the saved answer. It can draft a **skill**, a reusable procedure with a trigger, prerequisites, steps, and a way to verify success. The owner reviews a version once and can reuse it on a matching task.
 
 ## User Stories
 
@@ -38,6 +38,7 @@ The next step is a **skill**, a reusable procedure with a trigger, prerequisites
 15. **L3.** As a developer repeating a task, I want OpenFrost to select an approved skill and show its version, so that I can verify the result under ordinary turn permissions.
 16. **L4.** As a skill owner, I want to inspect changes, edit, disable, or revert a version, so that an outdated procedure stops guiding future work and an update takes effect only after review.
 17. **L4.** As a project owner, I want to forget a skill or remembered outcome and see which transcript is retained, so that I understand what remains on disk and what can be recalled again.
+18. **L1.** As a developer who has verified a result, I want to record what worked and the evidence I checked against a saved turn, so that I can recall it in a later session.
 
 ## Implementation Decisions
 
@@ -45,6 +46,7 @@ The next step is a **skill**, a reusable procedure with a trigger, prerequisites
 - **Turn lifecycle.** Execution runs in the foreground and stops when the process closes. Only a durable commit earns the saved status. Preserve original bytes during repair. The app owns cancellation, timeouts, status, and skill activation.
 - **Context.** An ordinary turn sends the bundled system prompt and conversation. The preview disables tools and ambient project resource discovery. Ask before sending history containing earlier attachments or recalled context to a different provider or endpoint. Render untrusted text safely. Keep credentials out of transcripts, diagnostics, outcomes, and learning records.
 - **Recall.** Search active project history locally and read-only, up to 256 recent sessions and 16 MiB of reads. Offer at most one user-confirmed outcome tied to a saved turn, assistant answer, and matching source fingerprint. Opening the excerpt is local. Approval sends the displayed outcome summary and provenance.
+- **Recording.** Save one explicitly confirmed outcome per eligible turn. The latest user turn must have a durable saved answer. Store the user's result and pasted evidence with a fingerprint in the session transcript. Recording and drafting run locally. The evidence excerpt stays in local storage, and later sharing follows the recall and skill consent flow.
 - **Skill lifecycle.** Draft outside the execution loop. Processing the same outcome twice produces one draft. A declined draft stays inactive. A proposed update leaves the approved version in force until review. Changed prerequisites require verification before reuse. Disabled versions leave retrieval. Forgetting an outcome excludes it from future learning. Any search index must be rebuildable from the authoritative records.
 - **Pi foundation.** Start from Pi v1.7.0 at `fb0fe823539f6d04850f6e34748c01f01f212e1f`. Reuse its editor, renderer, session picker, agent loop, and provider interfaces. Preserve source history and license notices. Each change to inherited behavior needs a reason and a regression test. Adopt upstream changes on OpenFrost’s schedule and check release and session compatibility.
 
@@ -59,12 +61,13 @@ Accept behavior through the **installed `openfrost-preview` terminal**. Extend t
 | C4 · Session integrity | Terminate 20 times each at acceptance, mid-stream, immediately before commit, and immediately after commit. Add the tool-result boundary when tools are enabled. Also exercise concurrent open, a torn final record, and disk-full storage. Require zero lost acknowledged turns, duplicate submissions, or automatic replays. An explicit retry gets a distinct turn. |
 | C6 · Context and recovery | Launch beside unselected documents and project configuration. Inspect the request and available tools. Exercise credential rejection, permission denial, offline provider, rate limiting, timeout, disk-full, read-only storage, and an unwritable preview home. Check the visible recovery action, accurate save status, safe rendering of control characters, and credential redaction. |
 | L1 · Project recall | Seed two projects with the same symptom and conflicting verified fixes, plus failed, canceled, interrupted, and unverified attempts. Check the selected fix, exact excerpt, and source fingerprint. Compare sending with recall, sending without it, and dismissing with Escape. Opening evidence and declining a provider switch send zero requests. Lookup leaves the source histories intact. |
+| L1 · Record a result | In the installed terminal, save a turn, resume it, decline a proposed verification, then confirm one result with multiline evidence. Assert zero model requests, a single durable outcome, matching evidence fingerprint, local inspection after restart, and one reviewable draft. Failed, canceled, interrupted, already verified, and forgotten turns cannot create new outcomes. Exercise rollback, explicit recall consent, and learning disabled. |
 | L2–L4 · Skill lifecycle | Replay the same outcome twice and inspect the single draft. Reject a draft, approve a version, reuse it in a fresh session, change a prerequisite, and exercise edit, disable, revert, and forget. Check the version shown, permissions, and retained transcript. Compare recurring tasks with learning enabled and disabled for correctness, time to a verified result, repeated explanations, and unnecessary tool steps. Require a visible improvement and zero wrong-project recall, silent activation, or reuse of disabled versions. Repeat core regressions in both modes. |
-| Public compatibility | For every advertised combination, verify clean install, a real turn, resume, upgrade, downgrade, and terminal cleanup from release artifacts. Test a second OS family before claiming portability. A previous build must reopen safely or offer versioned recovery that preserves newer work. |
+| Public compatibility | The first public release supports verified Linux x86_64 PTY and tmux combinations. Verify clean install, a real turn, resume, upgrade, downgrade, and terminal cleanup from release artifacts. Test a second OS family before advertising cross-platform support. A previous build must reopen safely or offer versioned recovery that preserves newer work. |
 
 ## Out of Scope
 
-The core accepts text through the composer. Manual file attachment and outcome-entry commands from earlier previews are outside the current workflow. Cross-project skill promotion, broader tool access, voice, scheduled or background work, additional providers, and other interfaces remain later candidates.
+The core accepts text through the composer. The earlier file-attachment workflow is outside the current scope. Cross-project skill promotion, broader tool access, voice, scheduled or background work, additional providers, and other interfaces remain later candidates.
 
 ## Further Notes
 

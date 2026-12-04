@@ -1,10 +1,10 @@
 # 05 Verify the release on each supported combination
 
-Status: in progress. The owner selected Linux PTY/tmux and Windows ConPTY for release verification. Public rollout depends on the outstanding compatibility checks and ticket 04.
+Status: Linux 0.1.0 verified. Windows ConPTY remains outside this release's support scope.
 
-- [ ] Verify clean install, live turn, resume, upgrade, downgrade, terminal recovery, response targets and applicable integrity and context checks on the intended release artifacts for Linux PTY/tmux and Windows ConPTY. Windows release acceptance remains open.
-- [ ] Publish supported combinations and switching instructions, retain a known-good installer and rehearse rollback before switching the public default.
-- [ ] Record actual artifact and environment results. Keep public rollout pending until the release gates pass.
+- [x] Verify Linux x86_64 PTY and tmux against the 0.1.0 release artifacts. [0.1.0 verification record](../../../docs/openfrost-preview-verification.md#openfrost-010-linux-release)
+- [x] Document switching and supported configurations and rehearse rollback with the retained preview.2 installer. [Release guide](../../../docs/openfrost-release.md)
+- [x] Record the release candidate checksum, environment, and results. [0.1.0 release](https://github.com/ParasRana1729/openfrost/releases/tag/openfrost-v0.1.0)
 
 Source: [Milestone 4](../../../PRD.md#further-notes) and [open production gates](../../../progress.md#production-gates).
 

@@ -43,7 +43,15 @@ import {
 	STORAGE_FAILED_MESSAGE,
 	TurnLifecycle,
 } from "./turn-lifecycle.ts";
-import { readProjectVerifiedOutcomes } from "./verified-outcomes.ts";
+import {
+	inspectLatestTurnForVerification,
+	MAX_OUTCOME_CODE_UNITS,
+	readProjectVerifiedOutcomes,
+	recordVerifiedOutcomeV2,
+	VERIFICATION_SOURCE_LABEL,
+	validateEvidenceText,
+	validateOutcomeText,
+} from "./verified-outcomes.ts";
 
 const SHARE_RECALL = "Send with recalled outcome";
 const SKIP_RECALL = "Send without recalled outcome";
@@ -72,6 +80,11 @@ function terminalEvidence(text: string): string {
 	return text
 		.replace(/\r\n/g, "\n")
 		.replace(/[\p{Cf}]|[^\P{Cc}\t\n]/gu, (value) => `\\u{${value.codePointAt(0)!.toString(16)}}`);
+}
+
+function formatAnswerPreview(answerText: string): string {
+	const safe = terminalEvidence(answerText).replace(/\s+/gu, " ").trim();
+	return safe.length > 160 ? `${safe.slice(0, 159).trimEnd()}…` : safe;
 }
 
 function updateSkillStatus(ui: ExtensionUIContext, store: ProjectSkillStore): void {
@@ -577,6 +590,165 @@ export function registerExperience(
 					ctx.ui.notify(error instanceof Error ? error.message : STORAGE_FAILED_MESSAGE, "error");
 					return;
 				}
+			}
+		},
+	});
+	pi.registerCommand("verify-outcome", {
+		description: "Record a verified outcome and pasted evidence for the latest saved turn",
+		handler: async (args, ctx) => {
+			if (!learningEnabled) {
+				ctx.ui.notify(
+					"Learning is disabled (--no-learning). Restart without --no-learning to record verified outcomes.",
+					"warning",
+				);
+				return;
+			}
+			const gate = lifecycle.checkVerifyGate(ctx.isIdle());
+			if (gate.kind === "blocked") {
+				if (gate.reason === "storage-failed") {
+					ctx.ui.notify(STORAGE_FAILED_MESSAGE, "error");
+				} else if (gate.reason === "verifying") {
+					ctx.ui.notify("Finish or cancel the active outcome verification first.", "warning");
+				} else {
+					ctx.ui.notify("Wait for the current turn to settle.", "warning");
+				}
+				return;
+			}
+			if (args.trim().length > 0) {
+				ctx.ui.notify("Use /verify-outcome without arguments.", "warning");
+				return;
+			}
+
+			const sessionDir = session.getSessionDir();
+			let initialStore: ProjectSkillStore | undefined;
+			try {
+				assertLease();
+				if (sessionDir) initialStore = readProjectSkillStore(sessionDir, ctx.cwd);
+			} catch (error) {
+				ctx.ui.notify(error instanceof Error ? error.message : LEASE_LOST_MESSAGE, "error");
+				return;
+			}
+
+			const initialEligibility = inspectLatestTurnForVerification(session, ctx.cwd, {
+				isForgotten: (sid, tid) => initialStore !== undefined && isOutcomeForgotten(initialStore, sid, tid),
+			});
+			if (initialEligibility.kind === "ineligible") {
+				ctx.ui.notify(initialEligibility.message, "warning");
+				return;
+			}
+			const { candidate } = initialEligibility;
+
+			lifecycle.setVerifying(true);
+			try {
+				const outcomeTitle = [
+					`Verify outcome for turn ${candidate.turnId} (saved answer ${candidate.answerId})`,
+					`Saved answer: ${formatAnswerPreview(candidate.answerText)}`,
+					`What worked and how did you check it? (max ${MAX_OUTCOME_CODE_UNITS} chars)`,
+					"Omit credentials and redact sensitive material before entering text.",
+				].join("\n");
+
+				let outcomeDraft = "";
+				let outcomeText: string | undefined;
+				while (true) {
+					const entered = await ctx.ui.editor(outcomeTitle, outcomeDraft);
+					if (entered === undefined) return;
+					const validated = validateOutcomeText(entered);
+					if (validated.ok) {
+						outcomeText = validated.text;
+						break;
+					}
+					ctx.ui.notify(validated.message, "warning");
+					outcomeDraft = entered;
+				}
+
+				const evidenceTitle = [
+					`Supporting evidence for turn ${candidate.turnId} (${VERIFICATION_SOURCE_LABEL})`,
+					"Paste a short excerpt (test result or before/after observation, max 16 KiB UTF-8).",
+					"Omit credentials and redact sensitive material before entering text. Evidence stays in the local transcript.",
+				].join("\n");
+
+				let evidenceDraft = "";
+				let evidenceText: string | undefined;
+				let evidenceBytes = 0;
+				let evidenceSha256 = "";
+				while (true) {
+					const entered = await ctx.ui.editor(evidenceTitle, evidenceDraft);
+					if (entered === undefined) return;
+					const validated = validateEvidenceText(entered);
+					if (validated.ok) {
+						evidenceText = validated.text;
+						evidenceBytes = validated.bytes;
+						evidenceSha256 = validated.sha256;
+						break;
+					}
+					ctx.ui.notify(validated.message, "warning");
+					evidenceDraft = entered;
+				}
+
+				const reviewPrompt = [
+					"Save verified outcome locally?",
+					`Turn: session ${candidate.sessionId}, turn ${candidate.turnId} (answer ${candidate.answerId})`,
+					`Outcome: ${terminalEvidence(outcomeText)}`,
+					`Evidence: ${VERIFICATION_SOURCE_LABEL} (${evidenceBytes} bytes · SHA-256 ${evidenceSha256})`,
+					"The evidence excerpt stays in the local transcript. Only the outcome summary and source references can be offered later for consent.",
+				].join("\n");
+				const choice = await ctx.ui.select(reviewPrompt, ["Cancel", "Save verified outcome locally"], {
+					blockedKind: "permission",
+				});
+				if (choice !== "Save verified outcome locally") return;
+
+				let latestStore: ProjectSkillStore | undefined;
+				try {
+					if (sessionDir) latestStore = readProjectSkillStore(sessionDir, ctx.cwd);
+				} catch (error) {
+					ctx.ui.notify(error instanceof Error ? error.message : STORAGE_FAILED_MESSAGE, "error");
+					return;
+				}
+
+				const result = recordVerifiedOutcomeV2({
+					session,
+					cwd: ctx.cwd,
+					expected: candidate,
+					outcomeText,
+					evidenceText,
+					assertLease,
+					isStorageFailed: () => lifecycle.isStorageFailed(),
+					isForgotten: (sid, tid) => latestStore !== undefined && isOutcomeForgotten(latestStore, sid, tid),
+					appendCustomEntry: (customType, data) => lifecycle.appendVerifiedOutcome(customType, data),
+				});
+				switch (result.kind) {
+					case "rejected":
+						ctx.ui.notify(
+							result.message,
+							result.reason === "lease-lost" || result.reason === "storage-failed" ? "error" : "warning",
+						);
+						return;
+					case "save-failed":
+						ctx.ui.setStatus("openfrost", "Save failed · reopen after checking storage");
+						ctx.ui.notify(STORAGE_FAILED_MESSAGE, "error");
+						return;
+					case "saved": {
+						if (sessionDir) {
+							try {
+								const { store } = await syncProjectSkills(sessionDir, ctx.cwd, assertLease);
+								updateSkillStatus(ctx.ui, store);
+							} catch {
+								ctx.ui.notify(
+									"Verified outcome saved locally. Skill drafting failed and can be retried through /skills or relaunch.",
+									"warning",
+								);
+								return;
+							}
+						}
+						ctx.ui.notify(
+							`Verified outcome saved locally for turn ${candidate.turnId} (record ${result.verificationRecordId}).`,
+							"info",
+						);
+						return;
+					}
+				}
+			} finally {
+				lifecycle.setVerifying(false);
 			}
 		},
 	});

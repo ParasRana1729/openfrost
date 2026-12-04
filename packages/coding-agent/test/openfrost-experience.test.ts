@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { getModel } from "@earendil-works/pi-ai/compat";
@@ -43,10 +43,14 @@ import {
 	TurnLifecycle,
 } from "../src/openfrost/turn-lifecycle.ts";
 import {
+	MAX_OUTCOME_CODE_UNITS,
+	MAX_SOURCE_BYTES,
 	SOURCE_MARKER,
 	TURN_END_TYPE,
 	TURN_START_TYPE,
+	VERIFICATION_SOURCE_LABEL,
 	VERIFIED_OUTCOME_TYPE,
+	VERIFIED_OUTCOME_V2_TYPE,
 } from "../src/openfrost/verified-outcomes.ts";
 import { assistantMsg, userMsg } from "./utilities.ts";
 
@@ -62,7 +66,7 @@ describe("registerExperience adapter", () => {
 			createEventBus(),
 			createExtensionRuntime(),
 		);
-		expect([...extension.commands.keys()]).toEqual(["archive", "recall-source", "skills"]);
+		expect([...extension.commands.keys()]).toEqual(["archive", "recall-source", "skills", "verify-outcome"]);
 		const model = getModel("anthropic", "claude-sonnet-4-5");
 		const ui = { confirm: vi.fn(), setStatus: vi.fn() };
 		const context = {
@@ -1265,5 +1269,507 @@ describe("TurnLifecycle invariants", () => {
 		expect(lifecycle.isStorageFailed()).toBe(true);
 		expect(lifecycle.checkInputGate(true, false)).toEqual({ kind: "blocked", reason: "storage-failed" });
 		expect(lifecycle.settle(false)).toEqual({ kind: "skipped-storage-failed" });
+	});
+});
+
+describe("/verify-outcome command", () => {
+	function setupSavedTurn(session: SessionManager, prompt = "Fix build flake", answer = "Set --runInBand.") {
+		const turnId = session.appendMessage(userMsg(prompt));
+		session.appendCustomEntry(TURN_START_TYPE, {
+			turnId,
+			provider: "openai-completions",
+			model: "fixture-model",
+		});
+		const answerId = session.appendMessage(assistantMsg(answer));
+		const turnEndId = session.appendCustomEntry(TURN_END_TYPE, { turnId, status: "saved", answerId });
+		return { turnId, answerId, turnEndId };
+	}
+
+	test("records v2 outcome in a resumed session with no configured model, creates one draft, and refuses duplicate verification", async () => {
+		const tempRoot = realpathSync(mkdtempSync(join(tmpdir(), "openfrost-exp-verify-v2-")));
+		try {
+			const cwd = join(tempRoot, "project");
+			const sessionDir = join(tempRoot, "home", "projects", projectId(cwd));
+			mkdirSync(cwd, { recursive: true });
+			mkdirSync(sessionDir, { recursive: true });
+
+			const initial = SessionManager.create(cwd, sessionDir);
+			const { turnId, answerId, turnEndId } = setupSavedTurn(
+				initial,
+				"Fix ERR_VERIFY_CMD",
+				"Use pool=1\x1b]0;title\x07 and re-run.",
+			);
+			const beforeBytes = readFileSync(initial.getSessionFile()!);
+
+			const resumed = SessionManager.open(initial.getSessionFile()!, sessionDir);
+			const extension = await loadExtensionFromFactory(
+				(pi) => {
+					registerExperience(pi, resumed, () => {});
+				},
+				cwd,
+				createEventBus(),
+				createExtensionRuntime(),
+			);
+
+			const ui = {
+				editor: vi.fn(),
+				select: vi.fn(),
+				notify: vi.fn(),
+				setStatus: vi.fn(),
+			};
+			// Notice: model is undefined (resumed session without configured model).
+			const ctx = { cwd, ui, model: undefined, isIdle: () => true };
+
+			const outcomeText = "Verified pool=1 fixed the flake.";
+			const evidenceText = "line 1 ✓ café\nline 2 — 10/10 passed";
+			const expectedSha = createHash("sha256").update(evidenceText, "utf8").digest("hex");
+
+			// Step 1: Escape at outcome editor drops everything.
+			ui.editor.mockResolvedValueOnce(undefined);
+			const verifyCmd = extension.commands.get("verify-outcome")!;
+			await verifyCmd.handler("", ctx as never);
+			expect(readFileSync(initial.getSessionFile()!)).toEqual(beforeBytes);
+
+			// Step 2: Empty and oversized fields return user to editing, then Escape at evidence editor drops everything.
+			ui.editor
+				.mockResolvedValueOnce("   \n  ")
+				.mockResolvedValueOnce("x".repeat(MAX_OUTCOME_CODE_UNITS + 1))
+				.mockResolvedValueOnce(outcomeText)
+				.mockResolvedValueOnce("")
+				.mockResolvedValueOnce("b".repeat(MAX_SOURCE_BYTES + 1))
+				.mockResolvedValueOnce(undefined);
+			await verifyCmd.handler("", ctx as never);
+			expect(readFileSync(initial.getSessionFile()!)).toEqual(beforeBytes);
+			expect(ui.editor).toHaveBeenCalledWith(expect.stringContaining("\\u{1b}]0;title\\u{7}"), "");
+
+			// Step 3: Default Cancel at final review drops everything.
+			ui.editor.mockResolvedValueOnce(outcomeText).mockResolvedValueOnce(evidenceText);
+			ui.select.mockImplementationOnce(async (title: string, options: string[]) => {
+				expect(title).toContain("Save verified outcome locally?");
+				expect(title).toContain(turnId);
+				expect(title).toContain(outcomeText);
+				expect(title).toContain("stays in the local transcript");
+				expect(options[0]).toBe("Cancel");
+				return options[0];
+			});
+			await verifyCmd.handler("", ctx as never);
+			expect(readFileSync(initial.getSessionFile()!)).toEqual(beforeBytes);
+
+			// Step 4: Confirm save appends one v2 entry preserving prior bytes and syncs one inactive draft.
+			ui.editor.mockResolvedValueOnce(outcomeText).mockResolvedValueOnce(evidenceText);
+			ui.select.mockResolvedValueOnce("Save verified outcome locally");
+			await verifyCmd.handler("", ctx as never);
+
+			const afterBytes = readFileSync(initial.getSessionFile()!);
+			expect(afterBytes.subarray(0, beforeBytes.length)).toEqual(beforeBytes);
+			const appendedLines = afterBytes
+				.subarray(beforeBytes.length)
+				.toString("utf8")
+				.trim()
+				.split("\n")
+				.map((line) => JSON.parse(line) as { customType: string; parentId: string; data: unknown });
+			expect(appendedLines).toHaveLength(1);
+			expect(appendedLines[0]).toMatchObject({
+				type: "custom",
+				customType: VERIFIED_OUTCOME_V2_TYPE,
+				parentId: turnEndId,
+				data: {
+					projectId: projectId(cwd),
+					sessionId: resumed.getSessionId(),
+					turnId,
+					answerId,
+					turnEndId,
+					text: outcomeText,
+					source: {
+						label: VERIFICATION_SOURCE_LABEL,
+						text: evidenceText,
+						sha256: expectedSha,
+					},
+				},
+			});
+
+			const store = readProjectSkillStore(sessionDir, cwd);
+			expect(store.skills).toHaveLength(1);
+			expect(store.skills[0]!.activeVersion).toBeUndefined();
+			expect(readFileSync(join(sessionDir, SKILL_STORE_FILENAME), "utf8")).not.toContain(evidenceText);
+
+			// Step 5: Repeating /verify-outcome refuses without writing a second record.
+			ui.editor.mockClear();
+			ui.select.mockClear();
+			await verifyCmd.handler("", ctx as never);
+			expect(ui.editor).not.toHaveBeenCalled();
+			expect(ui.select).not.toHaveBeenCalled();
+			expect(ui.notify).toHaveBeenCalledWith(expect.stringMatching(/already/i), "warning");
+			expect(readFileSync(initial.getSessionFile()!)).toEqual(afterBytes);
+
+			// Step 6: /recall-source opens the v2 evidence locally.
+			await extension.commands.get("recall-source")!.handler(`${resumed.getSessionId()} ${turnId}`, ctx as never);
+			expect(ui.editor).toHaveBeenCalledWith(`${VERIFICATION_SOURCE_LABEL} [sha256 ${expectedSha}]`, evidenceText);
+		} finally {
+			rmSync(tempRoot, { recursive: true, force: true });
+		}
+	});
+
+	test("refuses empty, busy, canceled, failed, interrupted, --no-learning, and already-verified legacy turns, while allowing a later saved retry", async () => {
+		const tempRoot = realpathSync(mkdtempSync(join(tmpdir(), "openfrost-exp-verify-guards-")));
+		try {
+			const cwd = join(tempRoot, "project");
+			const sessionDir = join(tempRoot, "home", "projects", projectId(cwd));
+			mkdirSync(cwd, { recursive: true });
+			mkdirSync(sessionDir, { recursive: true });
+
+			const model = getModel("anthropic", "claude-sonnet-4-5");
+
+			// 1. --no-learning refuses before any UI or reads/writes.
+			const noLearningSession = SessionManager.create(cwd, sessionDir);
+			setupSavedTurn(noLearningSession);
+			const noLearningExt = await loadExtensionFromFactory(
+				(pi) => {
+					registerExperience(pi, noLearningSession, () => {}, { learningEnabled: false });
+				},
+				cwd,
+				createEventBus(),
+				createExtensionRuntime(),
+			);
+			const noLearnUi = { editor: vi.fn(), select: vi.fn(), notify: vi.fn(), setStatus: vi.fn() };
+			await noLearningExt.commands
+				.get("verify-outcome")!
+				.handler("", { cwd, ui: noLearnUi, isIdle: () => true } as never);
+			expect(noLearnUi.editor).not.toHaveBeenCalled();
+			expect(noLearnUi.notify).toHaveBeenCalledWith(expect.stringContaining("--no-learning"), "warning");
+
+			// 2. Empty session, busy turn, canceled/failed/interrupted latest turn after an older saved turn, and retry.
+			const session = SessionManager.create(cwd, sessionDir);
+			const extension = await loadExtensionFromFactory(
+				(pi) => {
+					registerExperience(pi, session, () => {});
+				},
+				cwd,
+				createEventBus(),
+				createExtensionRuntime(),
+			);
+			const ui = {
+				editor: vi.fn(),
+				select: vi.fn(),
+				confirm: vi.fn(),
+				notify: vi.fn(),
+				setStatus: vi.fn(),
+				getEditorText: () => "",
+				setEditorText: vi.fn(),
+			};
+			const ctx = { cwd, ui, model, modelRegistry: { hasConfiguredAuth: () => true }, isIdle: () => true };
+			const verifyCmd = extension.commands.get("verify-outcome")!;
+
+			// Empty session
+			await verifyCmd.handler("", ctx as never);
+			expect(ui.editor).not.toHaveBeenCalled();
+
+			// Arguments refused
+			await verifyCmd.handler("secret args", ctx as never);
+			expect(ui.editor).not.toHaveBeenCalled();
+			expect(ui.notify).toHaveBeenLastCalledWith("Use /verify-outcome without arguments.", "warning");
+
+			// Save turn 1, then add a canceled turn 2 -> must refuse (never target turn 1).
+			setupSavedTurn(session, "Turn 1", "Saved answer 1");
+			const canceledTurn = session.appendMessage(userMsg("Turn 2 canceled"));
+			session.appendCustomEntry(TURN_START_TYPE, { turnId: canceledTurn, provider: "p", model: "m" });
+			session.appendCustomEntry(TURN_END_TYPE, { turnId: canceledTurn, status: "canceled" });
+			await verifyCmd.handler("", ctx as never);
+			expect(ui.editor).not.toHaveBeenCalled();
+
+			// Add a failed turn 3 -> must refuse.
+			const failedTurn = session.appendMessage(userMsg("Turn 3 failed"));
+			session.appendCustomEntry(TURN_START_TYPE, { turnId: failedTurn, provider: "p", model: "m" });
+			const failedAns = session.appendMessage({ ...assistantMsg("Error"), stopReason: "error" as const });
+			session.appendCustomEntry(TURN_END_TYPE, { turnId: failedTurn, status: "failed", answerId: failedAns });
+			await verifyCmd.handler("", ctx as never);
+			expect(ui.editor).not.toHaveBeenCalled();
+
+			// Add an interrupted turn 4 -> must refuse.
+			const interruptedTurn = session.appendMessage(userMsg("Turn 4 interrupted"));
+			session.appendCustomEntry(TURN_START_TYPE, { turnId: interruptedTurn, provider: "p", model: "m" });
+			await verifyCmd.handler("", ctx as never);
+			expect(ui.editor).not.toHaveBeenCalled();
+
+			// Busy (non-idle) -> must refuse.
+			await verifyCmd.handler("", { ...ctx, isIdle: () => false } as never);
+			expect(ui.editor).not.toHaveBeenCalled();
+
+			// Explicit saved retry (turn 5) -> has its own turnId and CAN be verified.
+			const retry = setupSavedTurn(session, "Turn 5 retry", "Retry saved answer.");
+			ui.editor.mockResolvedValueOnce("Retry worked").mockResolvedValueOnce("retry passed");
+			ui.select.mockResolvedValueOnce("Save verified outcome locally");
+			await verifyCmd.handler("", ctx as never);
+			const v2Entries = session
+				.getEntries()
+				.filter((e) => e.type === "custom" && e.customType === VERIFIED_OUTCOME_V2_TYPE);
+			expect(v2Entries).toHaveLength(1);
+			expect((v2Entries[0] as { data: { turnId: string } }).data.turnId).toBe(retry.turnId);
+
+			// Legacy v1 verified turn -> must refuse re-verification.
+			const legacySession = SessionManager.create(cwd, sessionDir);
+			const legacySourceText = "legacy source\n";
+			const legacySha = createHash("sha256").update(legacySourceText, "utf8").digest("hex");
+			const lTurn = legacySession.appendMessage(userMsg("Legacy turn"));
+			legacySession.appendCustomEntry(TURN_START_TYPE, {
+				turnId: lTurn,
+				provider: "p",
+				model: "m",
+				source: { label: "old.log", text: legacySourceText, sha256: legacySha },
+			});
+			const lAns = legacySession.appendMessage(assistantMsg("Legacy answer"));
+			legacySession.appendCustomEntry(TURN_END_TYPE, { turnId: lTurn, status: "saved", answerId: lAns });
+			legacySession.appendCustomEntry(VERIFIED_OUTCOME_TYPE, {
+				projectId: projectId(cwd),
+				sessionId: legacySession.getSessionId(),
+				turnId: lTurn,
+				answerId: lAns,
+				sourceSha256: legacySha,
+				text: "Legacy outcome",
+			});
+			const legacyExt = await loadExtensionFromFactory(
+				(pi) => {
+					registerExperience(pi, legacySession, () => {});
+				},
+				cwd,
+				createEventBus(),
+				createExtensionRuntime(),
+			);
+			const legacyUi = { editor: vi.fn(), select: vi.fn(), notify: vi.fn(), setStatus: vi.fn() };
+			await legacyExt.commands
+				.get("verify-outcome")!
+				.handler("", { cwd, ui: legacyUi, isIdle: () => true } as never);
+			expect(legacyUi.editor).not.toHaveBeenCalled();
+			expect(legacyUi.notify).toHaveBeenCalledWith(expect.stringMatching(/already/i), "warning");
+		} finally {
+			rmSync(tempRoot, { recursive: true, force: true });
+		}
+	});
+
+	test("handles append failure by latching storageFailed and handles skill-store sync failure independently of outcome save", async () => {
+		const tempRoot = realpathSync(mkdtempSync(join(tmpdir(), "openfrost-exp-verify-errors-")));
+		try {
+			const cwd = join(tempRoot, "project");
+			const sessionDir = join(tempRoot, "home", "projects", projectId(cwd));
+			mkdirSync(cwd, { recursive: true });
+			mkdirSync(sessionDir, { recursive: true });
+
+			// 1. Append failure latches storageFailed and blocks subsequent verification attempts.
+			const failSession = SessionManager.create(cwd, sessionDir);
+			setupSavedTurn(failSession);
+			const failExt = await loadExtensionFromFactory(
+				(pi) => {
+					registerExperience(pi, failSession, () => {});
+				},
+				cwd,
+				createEventBus(),
+				createExtensionRuntime(),
+			);
+			const failUi = { editor: vi.fn(), select: vi.fn(), notify: vi.fn(), setStatus: vi.fn() };
+			const failCtx = { cwd, ui: failUi, isIdle: () => true };
+
+			const appendSpy = vi.spyOn(failSession, "appendCustomEntry").mockImplementation(() => {
+				throw new Error("ENOSPC");
+			});
+			failUi.editor.mockResolvedValueOnce("Outcome").mockResolvedValueOnce("Evidence");
+			failUi.select.mockResolvedValueOnce("Save verified outcome locally");
+			await failExt.commands.get("verify-outcome")!.handler("", failCtx as never);
+			appendSpy.mockRestore();
+
+			expect(failUi.notify).toHaveBeenCalledWith(STORAGE_FAILED_MESSAGE, "error");
+			expect(failUi.setStatus).toHaveBeenCalledWith("openfrost", "Save failed · reopen after checking storage");
+
+			// Second attempt in the same session must be refused without opening editors.
+			failUi.editor.mockClear();
+			await failExt.commands.get("verify-outcome")!.handler("", failCtx as never);
+			expect(failUi.editor).not.toHaveBeenCalled();
+			expect(failUi.notify).toHaveBeenLastCalledWith(STORAGE_FAILED_MESSAGE, "error");
+
+			// 2. Skill sync failure after successful append still reports outcome saved and allows later sync.
+			const syncSession = SessionManager.create(cwd, sessionDir);
+			const { turnId } = setupSavedTurn(syncSession, "Fix sync independence", "Saved answer.");
+			const syncExt = await loadExtensionFromFactory(
+				(pi) => {
+					registerExperience(pi, syncSession, () => {});
+				},
+				cwd,
+				createEventBus(),
+				createExtensionRuntime(),
+			);
+			const syncUi = { editor: vi.fn(), select: vi.fn(), notify: vi.fn(), setStatus: vi.fn() };
+			const syncSpy = vi.spyOn(skillsModule, "syncProjectSkills").mockRejectedValueOnce(new Error("EACCES"));
+			syncUi.editor.mockResolvedValueOnce("Outcome saved despite sync fail").mockResolvedValueOnce("Evidence text");
+			syncUi.select.mockResolvedValueOnce("Save verified outcome locally");
+			await syncExt.commands.get("verify-outcome")!.handler("", { cwd, ui: syncUi, isIdle: () => true } as never);
+			syncSpy.mockRestore();
+
+			expect(syncUi.notify).toHaveBeenCalledWith(expect.stringMatching(/saved locally.*\/skills/i), "warning");
+			expect(
+				syncSession.getEntries().some((e) => e.type === "custom" && e.customType === VERIFIED_OUTCOME_V2_TYPE),
+			).toBe(true);
+			const laterSync = await syncProjectSkills(sessionDir, cwd, () => {});
+			expect(laterSync.store.skills.some((s) => s.originTurnId === turnId)).toBe(true);
+		} finally {
+			rmSync(tempRoot, { recursive: true, force: true });
+		}
+	});
+
+	test("keeps the verification dialog exclusive and rechecks lease, dispatch state, and forget state synchronously before append", async () => {
+		const tempRoot = realpathSync(mkdtempSync(join(tmpdir(), "openfrost-exp-verify-exclusive-")));
+		try {
+			const cwd = join(tempRoot, "project");
+			const sessionDir = join(tempRoot, "home", "projects", projectId(cwd));
+			mkdirSync(cwd, { recursive: true });
+			mkdirSync(sessionDir, { recursive: true });
+
+			// Seed a prior outcome in alpha so input handler pauses in preparation when a new prompt matches it.
+			const prior = SessionManager.create(cwd, sessionDir);
+			const priorSetup = setupSavedTurn(prior, "Fix ERR_PREPARE_LOCK", "Prior answer.");
+			const priorSource = "prior evidence\n";
+			const priorSha = createHash("sha256").update(priorSource, "utf8").digest("hex");
+			prior.appendCustomEntry(VERIFIED_OUTCOME_V2_TYPE, {
+				projectId: projectId(cwd),
+				sessionId: prior.getSessionId(),
+				turnId: priorSetup.turnId,
+				answerId: priorSetup.answerId,
+				turnEndId: priorSetup.turnEndId,
+				text: "Prior verified outcome for ERR_PREPARE_LOCK",
+				source: { label: VERIFICATION_SOURCE_LABEL, text: priorSource, sha256: priorSha },
+			});
+
+			const session = SessionManager.create(cwd, sessionDir);
+			const saved = setupSavedTurn(session, "Initial saved turn", "Saved answer.");
+			let leaseOk = true;
+			let dispatch: ReturnType<typeof registerExperience> | undefined;
+			const extension = await loadExtensionFromFactory(
+				(pi) => {
+					dispatch = registerExperience(pi, session, () => {
+						if (!leaseOk) throw new Error(LEASE_LOST_MESSAGE);
+					});
+				},
+				cwd,
+				createEventBus(),
+				createExtensionRuntime(),
+			);
+
+			const model = getModel("anthropic", "claude-sonnet-4-5");
+			let releaseInputSelect: ((choice: string | undefined) => void) | undefined;
+			let releaseVerifyEditor: ((value: string | undefined) => void) | undefined;
+			const ui = {
+				editor: vi.fn(),
+				select: vi.fn(),
+				confirm: vi.fn(),
+				notify: vi.fn(),
+				setStatus: vi.fn(),
+				getEditorText: () => "",
+				setEditorText: vi.fn(),
+			};
+			const ctx = {
+				cwd,
+				ui,
+				model,
+				modelRegistry: { hasConfiguredAuth: () => true },
+				isIdle: () => true,
+			};
+			const verifyCmd = extension.commands.get("verify-outcome")!;
+			const inputHandler = extension.handlers.get("input")![0];
+
+			// 1. While preparing another dispatch, /verify-outcome is refused.
+			const inputSelectOpened = Promise.withResolvers<void>();
+			ui.select.mockImplementationOnce(
+				() =>
+					new Promise<string | undefined>((resolve) => {
+						releaseInputSelect = resolve;
+						inputSelectOpened.resolve();
+					}),
+			);
+			const inputPromise = inputHandler({ text: "Fix ERR_PREPARE_LOCK" }, ctx);
+			await inputSelectOpened.promise;
+			await verifyCmd.handler("", ctx as never);
+			expect(ui.editor).not.toHaveBeenCalled();
+			expect(ui.notify).toHaveBeenCalledWith("Wait for the current turn to settle.", "warning");
+			releaseInputSelect!(undefined);
+			await inputPromise;
+
+			// 2. While verification dialog is open, a second /verify-outcome and a new prompt input are both refused.
+			ui.editor.mockImplementationOnce(
+				() =>
+					new Promise<string | undefined>((resolve) => {
+						releaseVerifyEditor = resolve;
+					}),
+			);
+			const verifyPromise = verifyCmd.handler("", ctx as never);
+			await Promise.resolve();
+			await verifyCmd.handler("", ctx as never);
+			expect(ui.notify).toHaveBeenCalledWith("Finish or cancel the active outcome verification first.", "warning");
+			expect(await inputHandler({ text: "Blocked while verifying" }, ctx)).toEqual({ action: "handled" });
+			expect(ui.setEditorText).toHaveBeenCalledWith("Blocked while verifying");
+			releaseVerifyEditor!(undefined);
+			await verifyPromise;
+
+			// 3. Lease loss between dialog confirmation and append refuses without writing.
+			const beforeLeaseLoss = readFileSync(session.getSessionFile()!);
+			ui.editor.mockResolvedValueOnce("Outcome").mockResolvedValueOnce("Evidence");
+			ui.select.mockImplementationOnce(async () => {
+				leaseOk = false;
+				return "Save verified outcome locally";
+			});
+			await verifyCmd.handler("", ctx as never);
+			expect(ui.notify).toHaveBeenLastCalledWith(LEASE_LOST_MESSAGE, "error");
+			expect(readFileSync(session.getSessionFile()!)).toEqual(beforeLeaseLoss);
+			leaseOk = true;
+
+			// 4. While an active turn is running/settling (after authorizeDispatch, before agent_settled), /verify-outcome is refused.
+			await inputHandler({ text: "Ordinary prompt" }, ctx);
+			session.appendMessage(userMsg("Ordinary prompt"));
+			dispatch!(model);
+			ui.editor.mockClear();
+			await verifyCmd.handler("", ctx as never);
+			expect(ui.editor).not.toHaveBeenCalled();
+			expect(ui.notify).toHaveBeenLastCalledWith("Wait for the current turn to settle.", "warning");
+			await extension.handlers.get("agent_settled")![0]({ type: "agent_settled", aborted: false }, ctx);
+
+			// 5. Forgotten turn (after an outcome was recorded and forgotten) refuses re-verification even with transcript intact.
+			await forgetOutcome(sessionDir, cwd, prior.getSessionId(), priorSetup.turnId, () => {});
+			const priorResumed = SessionManager.open(prior.getSessionFile()!, sessionDir);
+			const priorExt = await loadExtensionFromFactory(
+				(pi) => {
+					registerExperience(pi, priorResumed, () => {});
+				},
+				cwd,
+				createEventBus(),
+				createExtensionRuntime(),
+			);
+			const priorUi = { editor: vi.fn(), select: vi.fn(), notify: vi.fn(), setStatus: vi.fn() };
+			await priorExt.commands.get("verify-outcome")!.handler("", { cwd, ui: priorUi, isIdle: () => true } as never);
+			expect(priorUi.editor).not.toHaveBeenCalled();
+			expect(priorUi.notify).toHaveBeenCalledWith(expect.stringMatching(/forgotten/i), "warning");
+
+			// Also test forgetting turn directly in skills.json when transcript has no v2 entry (forgotten-only state).
+			const forgottenOnlySession = SessionManager.create(cwd, sessionDir);
+			const forgottenOnlyTurn = setupSavedTurn(forgottenOnlySession, "Forgotten key", "Saved answer.");
+			const storeWithForget = readProjectSkillStore(sessionDir, cwd);
+			storeWithForget.forgottenOutcomeKeys.push(
+				`${forgottenOnlySession.getSessionId()}:${forgottenOnlyTurn.turnId}`,
+			);
+			writeFileSync(join(sessionDir, SKILL_STORE_FILENAME), JSON.stringify(storeWithForget));
+			const forgottenOnlyExt = await loadExtensionFromFactory(
+				(pi) => {
+					registerExperience(pi, forgottenOnlySession, () => {});
+				},
+				cwd,
+				createEventBus(),
+				createExtensionRuntime(),
+			);
+			const forgottenOnlyUi = { editor: vi.fn(), select: vi.fn(), notify: vi.fn(), setStatus: vi.fn() };
+			await forgottenOnlyExt.commands
+				.get("verify-outcome")!
+				.handler("", { cwd, ui: forgottenOnlyUi, isIdle: () => true } as never);
+			expect(forgottenOnlyUi.editor).not.toHaveBeenCalled();
+			expect(forgottenOnlyUi.notify).toHaveBeenCalledWith(expect.stringMatching(/forgotten/i), "warning");
+			void saved;
+		} finally {
+			rmSync(tempRoot, { recursive: true, force: true });
+		}
 	});
 });
