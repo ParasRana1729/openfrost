@@ -45,6 +45,7 @@ Usage: openfrost-preview [--continue | --session ID] [--model provider/model]
 
 Run from the project directory. Use /model to choose from configured providers.
 /recall-source <session-id> <turn-id> opens the evidence for a recalled outcome.
+/skills inspects and reviews project skill drafts.
 /resume opens project history. /new starts a session, /name renames it,
 /session shows its details, and /archive removes it from history.
 /quit exits.
@@ -167,6 +168,7 @@ export async function startOpenFrost(args: string[]): Promise<void> {
 				"session",
 				"quit",
 				"recall-source",
+				"skills",
 			]),
 		});
 		const lostLease = Promise.withResolvers<never>();

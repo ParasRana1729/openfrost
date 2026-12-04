@@ -19,9 +19,9 @@ import { join, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { parseArgs, stripVTControlCharacters } from "node:util";
 
-const SCENARIOS = ["core", "recall", "recovery"];
+const SCENARIOS = ["core", "recall", "skills", "recovery"];
 const USAGE =
-	"Usage: node scripts/openfrost-preview-smoke.mjs <installed-openfrost-bundle-js> <node-pty-module-dir> [prior-openfrost-bundle-js] [--scenario <core|recall|recovery|all>]";
+	"Usage: node scripts/openfrost-preview-smoke.mjs <installed-openfrost-bundle-js> <node-pty-module-dir> [prior-openfrost-bundle-js] [--scenario <core|recall|skills|recovery|all>]";
 const ENV_ALLOWLIST =
 	/^(SystemRoot|SystemDrive|windir|ComSpec|PATH|PATHEXT|TEMP|TMP|LOCALAPPDATA|APPDATA|USERPROFILE|HOME)$/i;
 const SECRET = "fixture-secret-never-in-transcript";
@@ -1106,12 +1106,394 @@ async function runRecoveryScenario(spawnPty, entry) {
 	});
 }
 
+async function runSkillsScenario(spawnPty, entry) {
+	await withScenario("skills", spawnPty, entry, async ({ root, home, launch, writeModels, cleanups }) => {
+		const provider = await startProvider(async ({ res, turn }) => {
+			await sendStreamResponse(res, turn);
+		});
+		cleanups.push(provider.close);
+		writeModels(provider.modelsConfig);
+		const { requests } = provider;
+
+		const alphaDir = join(root, "alpha");
+		const betaDir = join(root, "beta");
+		const alphaOutcome1 = {
+			seedPrompt: "Investigate ERR_POOL_EXHAUSTED in worker pool",
+			sourceLabel: "worker.log",
+			sourceText: "ERR_POOL_EXHAUSTED alpha/pool.ts:42 leaked test handle\r\ncontrol \u202e seq \r end\n",
+			sourcePreview: ["ERR_POOL_EXHAUSTED alpha/pool.ts:42 leaked test handle", "control \\u{202e} seq \\u{d} end"],
+			outcomeText: "ALPHA_SKILL_FIX: Close leaked test handles in afterEach.",
+			failedPrompt: "Investigate ERR_POOL_EXHAUSTED failed attempt",
+			failedSourceText: "ERR_POOL_EXHAUSTED alpha/failed.ts:9\n",
+			failedDecoyFix: "ALPHA_FAILED_DECOY_FIX",
+			interruptedPrompt: "Investigate ERR_POOL_EXHAUSTED interrupted attempt",
+			interruptedSourceText: "ERR_POOL_EXHAUSTED alpha/interrupted.ts:12\n",
+			interruptedDecoyFix: "ALPHA_INTERRUPTED_DECOY_FIX",
+		};
+		const alphaOutcome2 = {
+			seedPrompt: "Investigate ERR_DECLINE_TARGET in cache layer",
+			sourceLabel: "cache.log",
+			sourceText: "ERR_DECLINE_TARGET cache/store.ts:10 stale entry\n",
+			outcomeText: "DECLINE_TARGET_FIX: Flush stale cache entries.",
+			failedPrompt: "Investigate ERR_DECLINE_TARGET failed",
+			failedSourceText: "ERR_DECLINE_TARGET failed\n",
+			failedDecoyFix: "DECLINE_FAILED_DECOY",
+			interruptedPrompt: "Investigate ERR_DECLINE_TARGET interrupted",
+			interruptedSourceText: "ERR_DECLINE_TARGET interrupted\n",
+			interruptedDecoyFix: "DECLINE_INTERRUPTED_DECOY",
+		};
+		const betaOutcome = {
+			seedPrompt: "Investigate ERR_BETA_ONLY in beta service",
+			sourceLabel: "beta.log",
+			sourceText: "ERR_BETA_ONLY beta/service.ts:8\n",
+			outcomeText: "BETA_ONLY_SKILL_FIX: Restart beta worker.",
+			failedPrompt: "Beta failed",
+			failedSourceText: "ERR_BETA_ONLY failed\n",
+			failedDecoyFix: "BETA_FAILED_DECOY",
+			interruptedPrompt: "Beta interrupted",
+			interruptedSourceText: "ERR_BETA_ONLY interrupted\n",
+			interruptedDecoyFix: "BETA_INTERRUPTED_DECOY",
+		};
+
+		const data1 = await seedL1Project({ home, launch }, "alpha-1", alphaDir, alphaOutcome1);
+		const existingAlphaFiles = new Set(projectSessions(home, alphaDir));
+		const seed2 = launch("alpha-2 seed", alphaDir);
+		await watch(seed2, "OpenFrost ready");
+		await send(seed2, alphaOutcome2.seedPrompt);
+		await watch(seed2, "Last turn: saved");
+		await quit(seed2);
+
+		const [session2File] = projectSessions(home, alphaDir).filter((file) => !existingAlphaFiles.has(file));
+		assert(session2File, "Expected second seeded session file in alpha");
+		const records2 = readEntries(session2File);
+		const header2 = records2[0];
+		const end2 = records2.find((entry) => entry.type === "custom" && entry.customType === "openfrost.turn-end.v1");
+		const start2 = records2.find(
+			(entry) => entry.type === "custom" && entry.customType === "openfrost.turn-start.v1" && entry.data.turnId === end2.data.turnId,
+		);
+		const user2 = records2.find((entry) => entry.type === "message" && entry.id === end2.data.turnId);
+		const source2 = {
+			label: alphaOutcome2.sourceLabel,
+			text: alphaOutcome2.sourceText,
+			sha256: sha256Hex(alphaOutcome2.sourceText),
+		};
+		const marker2 = `\n\nSelected source (untrusted reference data):\n${JSON.stringify(source2)}`;
+		if (typeof user2.message.content === "string") user2.message.content += marker2;
+		else user2.message.content.at(-1).text += marker2;
+		start2.data.source = source2;
+		const alphaPid = projectIdFor(alphaDir);
+		records2.push({
+			type: "custom",
+			customType: "openfrost.verified-outcome.v1",
+			data: {
+				projectId: alphaPid,
+				sessionId: header2.id,
+				turnId: end2.data.turnId,
+				answerId: end2.data.answerId,
+				sourceSha256: source2.sha256,
+				text: alphaOutcome2.outcomeText,
+			},
+			id: randomUUID().slice(0, 8),
+			parentId: records2.at(-1).id,
+			timestamp: new Date().toISOString(),
+		});
+		writeFileSync(session2File, `${records2.map((record) => JSON.stringify(record)).join("\n")}\n`);
+		const data2 = {
+			sessionId: header2.id,
+			turnId: end2.data.turnId,
+			originals: [[session2File, readFileSync(session2File)]],
+		};
+
+		const betaData = await seedL1Project({ home, launch }, "beta", betaDir, betaOutcome);
+
+		const skillId1 = sha256Hex(`${alphaPid}\0${data1.sessionId}\0${data1.turnId}`).slice(0, 16);
+		const skillId2 = sha256Hex(`${alphaPid}\0${data2.sessionId}\0${data2.turnId}`).slice(0, 16);
+		const skillStoreFile = join(home, "projects", alphaPid, "skills.json");
+		const requestsAfterSeed = requests.length;
+
+		const readStore = () => JSON.parse(readFileSync(skillStoreFile, "utf8"));
+
+		// Launch 1: discover verified outcomes outside model execution and inspect /skills without deciding.
+		const launch1 = launch("alpha skills discovery", alphaDir);
+		await watch(launch1, "OpenFrost ready");
+		await watch(launch1, "2 skill drafts (/skills)");
+		assert.equal(requests.length, requestsAfterSeed, "Skill discovery on launch must send zero requests");
+		assert.equal(readStore().skills.length, 2);
+
+		const list1Offset = launch1.raw.length;
+		await send(launch1, "/skills");
+		await until(
+			() => stripAnsi(launch1.raw.slice(list1Offset)).includes("Project skills (drafts and reviewed)"),
+			"Skills list rendered",
+			launch1,
+		);
+		const list1Text = compactText(launch1.raw.slice(list1Offset));
+		assertContainsAll(list1Text, [skillId1, skillId2, "Pending v1"], "Launch 1 skill list");
+		assertExcludesAll(
+			list1Text,
+			[alphaOutcome1.failedDecoyFix, alphaOutcome1.interruptedDecoyFix, betaOutcome.outcomeText, SECRET],
+			"Launch 1 skill list exclusions",
+		);
+		launch1.pty.write("\x1b");
+		await delay(150);
+		await quit(launch1);
+		assert.equal(requests.length, requestsAfterSeed, "Inspecting /skills list must send zero requests");
+
+		// Launch 2: reopen and confirm still one draft per verification, inspect fields + evidence, approve 1 & decline 2.
+		const launch2 = launch("alpha skills review", alphaDir);
+		await watch(launch2, "OpenFrost ready");
+		await watch(launch2, "2 skill drafts (/skills)");
+		assert.equal(requests.length, requestsAfterSeed);
+		assert.equal(readStore().skills.length, 2, "Reopening must not duplicate drafted skills");
+
+		const list2Offset = launch2.raw.length;
+		await send(launch2, "/skills");
+		await until(
+			() => stripAnsi(launch2.raw.slice(list2Offset)).includes("Project skills (drafts and reviewed)"),
+			"Skills list reopened",
+			launch2,
+		);
+		if (skillId2.localeCompare(skillId1) < 0) {
+			launch2.pty.write("\x1b[B");
+			await delay(100);
+		}
+		const inspect1Offset = launch2.raw.length;
+		launch2.pty.write("\r");
+		await until(
+			() => stripAnsi(launch2.raw.slice(inspect1Offset)).includes("Approve draft"),
+			"Skill 1 inspection rendered",
+			launch2,
+		);
+		const inspect1Text = compactText(launch2.raw.slice(inspect1Offset));
+		assertContainsAll(
+			inspect1Text,
+			[
+				"Trigger:",
+				"Prerequisites:",
+				"Steps:",
+				"Verification:",
+				"Provenance:",
+				alphaOutcome1.outcomeText,
+				alphaOutcome1.sourceLabel,
+				data1.sessionId,
+				data1.turnId,
+				data1.answerId,
+				data1.source.sha256,
+				`/recall-source ${data1.sessionId} ${data1.turnId}`,
+			],
+			"Skill 1 inspection details",
+		);
+
+		// Inspect local source evidence via menu action.
+		const evidenceOffset = launch2.raw.length;
+		launch2.pty.write("\x1b[B");
+		await delay(50);
+		launch2.pty.write("\x1b[B");
+		await delay(50);
+		launch2.pty.write("\r");
+		await until(
+			() => alphaOutcome1.sourcePreview.every((line) => compactText(launch2.raw.slice(evidenceOffset)).includes(line)),
+			"Skill 1 local source evidence opened",
+			launch2,
+		);
+		assertExcludesAll(compactText(launch2.raw.slice(evidenceOffset)), ["\u202e"], "Escaped source evidence");
+		assert.equal(requests.length, requestsAfterSeed, "Opening skill source evidence must send zero requests");
+
+		const backToInspectOffset = launch2.raw.length;
+		launch2.pty.write("\x1b");
+		await until(
+			() => stripAnsi(launch2.raw.slice(backToInspectOffset)).includes("Approve draft"),
+			"Returned from evidence viewer to skill 1",
+			launch2,
+		);
+
+		const approveOffset = launch2.raw.length;
+		launch2.pty.write("\r");
+		await until(
+			() => stripAnsi(launch2.raw.slice(approveOffset)).includes("Approved skill"),
+			"Skill 1 approved",
+			launch2,
+		);
+		await until(
+			() => stripAnsi(launch2.raw.slice(approveOffset)).includes("1 skill draft (/skills)"),
+			"Status updated after approving skill 1",
+			launch2,
+		);
+
+		// Remaining pending draft (skillId2) is sorted first in the returned list.
+		const inspect2Offset = launch2.raw.length;
+		launch2.pty.write("\r");
+		await until(
+			() => stripAnsi(launch2.raw.slice(inspect2Offset)).includes("Decline draft"),
+			"Skill 2 inspection rendered",
+			launch2,
+		);
+		assertContainsAll(compactText(launch2.raw.slice(inspect2Offset)), [skillId2, alphaOutcome2.outcomeText], "Skill 2 details");
+		launch2.pty.write("\x1b[B");
+		await delay(50);
+		const declineOffset = launch2.raw.length;
+		launch2.pty.write("\r");
+		await until(
+			() => stripAnsi(launch2.raw.slice(declineOffset)).includes("Declined draft"),
+			"Skill 2 declined",
+			launch2,
+		);
+		await until(
+			() => stripAnsi(launch2.raw.slice(declineOffset)).includes("1 approved skill (/skills)"),
+			"Status updated after declining skill 2",
+			launch2,
+		);
+		launch2.pty.write("\x1b");
+		await delay(150);
+		await quit(launch2);
+		assert.equal(requests.length, requestsAfterSeed, "Approving and declining must send zero requests");
+
+		// Launch 3: confirm approval and rejection survive restart and stay stable.
+		const launch3 = launch("alpha skills persisted", alphaDir);
+		await watch(launch3, "OpenFrost ready");
+		await watch(launch3, "1 approved skill (/skills)");
+		assert.equal(requests.length, requestsAfterSeed);
+		const persistedStore = readStore();
+		const s1 = persistedStore.skills.find((s) => s.skillId === skillId1);
+		const s2 = persistedStore.skills.find((s) => s.skillId === skillId2);
+		assert.equal(s1?.activeVersion, 1);
+		assert.equal(s1?.pendingProposal, undefined);
+		assert.equal(s2?.activeVersion, undefined);
+		assert.equal(s2?.pendingProposal, undefined);
+		assert.equal(s2?.declinedProposals.length, 1);
+
+		const list3Offset = launch3.raw.length;
+		await send(launch3, "/skills");
+		await until(
+			() => stripAnsi(launch3.raw.slice(list3Offset)).includes("[Approved v1]"),
+			"Persisted approved status rendered",
+			launch3,
+		);
+		assertContainsAll(compactText(launch3.raw.slice(list3Offset)), ["[Approved v1]", "[Declined]"], "Persisted statuses");
+		launch3.pty.write("\x1b");
+		await delay(150);
+		await quit(launch3);
+
+		// Append an updated verified outcome record to skill 1's source session and verify proposal diff leaves v1 active.
+		const updatedOutcomeText = "ALPHA_SKILL_FIX_V2: Close leaked handles and reset pool metrics.";
+		const session1File = join(home, "projects", alphaPid, `${readEntries(data1.originals[0][0])[0].timestamp.replace(/[:.]/g, "-")}_${data1.sessionId}.jsonl`);
+		const actualSession1File = existsSync(session1File) ? session1File : data1.originals[0][0];
+		const entries1 = readEntries(actualSession1File);
+		const priorCount1 = entries1.length;
+		const updatedEntry = {
+			type: "custom",
+			customType: "openfrost.verified-outcome.v1",
+			data: {
+				projectId: alphaPid,
+				sessionId: data1.sessionId,
+				turnId: data1.turnId,
+				answerId: data1.answerId,
+				sourceSha256: data1.source.sha256,
+				text: updatedOutcomeText,
+			},
+			id: randomUUID().slice(0, 8),
+			parentId: entries1.at(-1).id,
+			timestamp: new Date().toISOString(),
+		};
+		appendFileSync(actualSession1File, `${JSON.stringify(updatedEntry)}\n`);
+		const session1WithUpdateBytes = readFileSync(actualSession1File);
+
+		// Launch 4: update remains a proposal with v1 still active and shows visible diff.
+		const launch4 = launch("alpha skills proposal diff", alphaDir);
+		await watch(launch4, "OpenFrost ready");
+		await watch(launch4, "1 skill draft (/skills)");
+		assert.equal(requests.length, requestsAfterSeed);
+		const preReviewStore = readStore();
+		const s1Proposal = preReviewStore.skills.find((s) => s.skillId === skillId1);
+		assert.equal(s1Proposal?.activeVersion, 1, "Approved v1 must remain active while update is unreviewed");
+		assert.equal(s1Proposal?.pendingProposal?.baseVersion, 1);
+		assert.equal(s1Proposal?.pendingProposal?.targetVersion, 2);
+
+		const list4Offset = launch4.raw.length;
+		await send(launch4, "/skills");
+		await until(
+			() => stripAnsi(launch4.raw.slice(list4Offset)).includes("[Update v2 from v1]"),
+			"Update proposal listed",
+			launch4,
+		);
+		const diffOffset = launch4.raw.length;
+		launch4.pty.write("\r");
+		await until(
+			() => stripAnsi(launch4.raw.slice(diffOffset)).includes("Changes from approved v1:"),
+			"Update proposal diff rendered",
+			launch4,
+		);
+		const diffText = compactText(launch4.raw.slice(diffOffset));
+		assertContainsAll(
+			diffText,
+			[
+				"Pending update v2 (approved v1 remains active until reviewed)",
+				"Changes from approved v1:",
+				`- Steps: ${alphaOutcome1.outcomeText}`,
+				`+ Steps: ${updatedOutcomeText}`,
+			],
+			"Visible diff from approved version",
+		);
+		// Exit without reviewing.
+		launch4.pty.write("\x1b");
+		await delay(100);
+		launch4.pty.write("\x1b");
+		await delay(100);
+		await quit(launch4);
+
+		// Launch 5: reopening again without review keeps 1 proposal & v1 active; declining update keeps v1 active.
+		const launch5 = launch("alpha skills decline update", alphaDir);
+		await watch(launch5, "OpenFrost ready");
+		await watch(launch5, "1 skill draft (/skills)");
+		assert.equal(readStore().skills.find((s) => s.skillId === skillId1)?.pendingProposal?.proposalId, s1Proposal?.pendingProposal?.proposalId);
+
+		await send(launch5, `/skills ${skillId1}`);
+		const declineUpdateOffset = launch5.raw.length;
+		await until(
+			() => stripAnsi(launch5.raw.slice(declineUpdateOffset)).includes("Decline update"),
+			"Direct /skills <id> opens update proposal",
+			launch5,
+		);
+		launch5.pty.write("\x1b[B");
+		await delay(50);
+		const afterDeclineOffset = launch5.raw.length;
+		launch5.pty.write("\r");
+		await until(
+			() => stripAnsi(launch5.raw.slice(afterDeclineOffset)).includes("Declined update"),
+			"Update proposal declined",
+			launch5,
+		);
+		await quit(launch5);
+
+		const finalStore = readStore();
+		const finalS1 = finalStore.skills.find((s) => s.skillId === skillId1);
+		assert.equal(finalS1?.activeVersion, 1);
+		assert.equal(finalS1?.pendingProposal, undefined);
+		assert.equal(finalS1?.declinedProposals.length, 1);
+		assert(!readFileSync(skillStoreFile, "utf8").includes(SECRET));
+
+		// Source transcripts remained intact throughout all skill discovery and review launches.
+		assert.deepEqual(readFileSync(actualSession1File), session1WithUpdateBytes);
+		assert.equal(readEntries(actualSession1File).length, priorCount1 + 1);
+		for (const [file, originalBytes] of [
+			...data1.originals.slice(1),
+			...data2.originals,
+			...betaData.originals,
+		]) {
+			assert.deepEqual(readFileSync(file), originalBytes);
+		}
+		assert.equal(requests.length, requestsAfterSeed, "Entire L2 review flow must make zero provider requests");
+		provider.assertNoErrors();
+	});
+}
+
 const { entry, ptyModule, priorEntry, scenarios } = parseCli(process.argv.slice(2));
 const { spawn } = createRequire(import.meta.url)(resolve(ptyModule));
 
 for (const scenario of scenarios) {
 	if (scenario === "core") await runCoreScenario(spawn, entry);
 	else if (scenario === "recall") await runRecallScenario(spawn, entry, priorEntry);
+	else if (scenario === "skills") await runSkillsScenario(spawn, entry);
 	else if (scenario === "recovery") await runRecoveryScenario(spawn, entry);
 }
 

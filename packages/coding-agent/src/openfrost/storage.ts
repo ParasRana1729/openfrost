@@ -104,7 +104,8 @@ function collectCreatedDirectoriesToFsync(firstCreated: string, targetDir: strin
 	return dirs.reverse();
 }
 
-function fsyncDirectory(dirPath: string): void {
+/** Fsync a directory entry on POSIX platforms so renames and directory creations survive crashes. */
+export function fsyncDirectory(dirPath: string): void {
 	if (process.platform === "win32") return;
 	const fd = openSync(dirPath, "r");
 	try {

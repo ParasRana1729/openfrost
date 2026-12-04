@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { mkdirSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { getModel } from "@earendil-works/pi-ai/compat";
@@ -14,6 +14,7 @@ import {
 import { type CustomMessage, convertToLlm } from "../src/core/messages.ts";
 import { SessionManager } from "../src/core/session-manager.ts";
 import { registerExperience } from "../src/openfrost/experience.ts";
+import { readProjectSkillStore } from "../src/openfrost/skills.ts";
 import { projectId } from "../src/openfrost/storage.ts";
 import {
 	CONSENT_REQUIRED_MESSAGE,
@@ -45,7 +46,7 @@ describe("registerExperience adapter", () => {
 			createEventBus(),
 			createExtensionRuntime(),
 		);
-		expect([...extension.commands.keys()]).toEqual(["archive", "recall-source"]);
+		expect([...extension.commands.keys()]).toEqual(["archive", "recall-source", "skills"]);
 		const model = getModel("anthropic", "claude-sonnet-4-5");
 		const ui = { confirm: vi.fn(), setStatus: vi.fn() };
 		const context = {
@@ -246,6 +247,102 @@ describe("registerExperience adapter", () => {
 				timestamp: 0,
 			},
 		]);
+	});
+
+	test("discovers existing outcomes on session_start and reviews drafts via /skills without altering source transcripts", async () => {
+		const tempRoot = realpathSync(mkdtempSync(join(tmpdir(), "openfrost-exp-skills-")));
+		try {
+			const cwd = join(tempRoot, "project");
+			const sessionDir = join(tempRoot, "home", "projects", projectId(cwd));
+			mkdirSync(cwd, { recursive: true });
+			mkdirSync(sessionDir, { recursive: true });
+
+			const prior = SessionManager.create(cwd, sessionDir);
+			const sourceText = "ERR_POOL_EXHAUSTED: leaked test handles\x1b]0;title\x07\n".replace("\x1b]0;title\x07", "");
+			const sourceSha256 = createHash("sha256").update(sourceText, "utf8").digest("hex");
+			const priorTurnId = prior.appendMessage(userMsg("Investigate ERR_POOL_EXHAUSTED"));
+			prior.appendCustomEntry(TURN_START_TYPE, {
+				turnId: priorTurnId,
+				provider: "anthropic",
+				model: "claude-sonnet-4-5",
+				source: { label: "worker.log", text: sourceText, sha256: sourceSha256 },
+			});
+			const priorAnswerId = prior.appendMessage(assistantMsg("Close leaked handles in afterEach."));
+			prior.appendCustomEntry(TURN_END_TYPE, { turnId: priorTurnId, status: "saved", answerId: priorAnswerId });
+			prior.appendCustomEntry(VERIFIED_OUTCOME_TYPE, {
+				projectId: projectId(cwd),
+				sessionId: prior.getSessionId(),
+				turnId: priorTurnId,
+				answerId: priorAnswerId,
+				sourceSha256,
+				text: "Closed leaked handles in afterEach.",
+			});
+			const priorBytes = readFileSync(prior.getSessionFile()!);
+
+			const current = SessionManager.create(cwd, sessionDir);
+			const extension = await loadExtensionFromFactory(
+				(pi) => {
+					registerExperience(pi, current, () => {});
+				},
+				cwd,
+				createEventBus(),
+				createExtensionRuntime(),
+			);
+
+			const ui = {
+				select: vi.fn(),
+				editor: vi.fn().mockResolvedValue(undefined),
+				notify: vi.fn(),
+				setStatus: vi.fn(),
+			};
+			const ctx = {
+				cwd,
+				ui,
+				isIdle: () => true,
+			};
+
+			await extension.handlers.get("session_start")![0]({ type: "session_start", reason: "startup" }, ctx);
+			expect(ui.setStatus).toHaveBeenCalledWith("openfrost", "OpenFrost ready");
+			expect(ui.setStatus).toHaveBeenCalledWith("openfrost-skills", "1 skill draft (/skills)");
+
+			const storeAfterStart = readProjectSkillStore(sessionDir, cwd);
+			expect(storeAfterStart.skills).toHaveLength(1);
+			const skillId = storeAfterStart.skills[0]!.skillId;
+
+			const seenTitles: string[] = [];
+			ui.select
+				.mockImplementationOnce(async (title: string, options: string[]) => {
+					seenTitles.push(title);
+					return options[0];
+				})
+				.mockImplementationOnce(async (title: string) => {
+					seenTitles.push(title);
+					return "Inspect source evidence";
+				})
+				.mockImplementationOnce(async (title: string) => {
+					seenTitles.push(title);
+					return "Approve draft";
+				})
+				.mockResolvedValueOnce("Close");
+
+			const skillsCmd = extension.commands.get("skills")!;
+			await skillsCmd.handler("", ctx as never);
+
+			expect(seenTitles[1]).toContain("Trigger:");
+			expect(seenTitles[1]).toContain("Prerequisites:");
+			expect(seenTitles[1]).toContain("Steps:");
+			expect(seenTitles[1]).toContain("Verification:");
+			expect(seenTitles[1]).toContain(`Provenance: session ${prior.getSessionId()}, turn ${priorTurnId}`);
+			expect(ui.editor).toHaveBeenCalledWith(`worker.log [sha256 ${sourceSha256}]`, sourceText);
+			expect(ui.notify).toHaveBeenCalledWith(expect.stringContaining("Approved skill"), "info");
+			expect(ui.setStatus).toHaveBeenCalledWith("openfrost-skills", "1 approved skill (/skills)");
+
+			const persisted = readProjectSkillStore(sessionDir, cwd);
+			expect(persisted.skills.find((s) => s.skillId === skillId)?.activeVersion).toBe(1);
+			expect(readFileSync(prior.getSessionFile()!)).toEqual(priorBytes);
+		} finally {
+			rmSync(tempRoot, { recursive: true, force: true });
+		}
 	});
 });
 

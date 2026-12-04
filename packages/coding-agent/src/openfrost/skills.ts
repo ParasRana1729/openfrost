@@ -1,0 +1,863 @@
+import { createHash, randomUUID } from "node:crypto";
+import { closeSync, constants, fstatSync, lstatSync, openSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { canonicalizePath, resolvePath } from "../utils/paths.ts";
+import { fsyncDirectory, projectId } from "./storage.ts";
+import { readProjectVerifiedOutcomes, type VerifiedOutcome } from "./verified-outcomes.ts";
+
+export const SKILL_STORE_FILENAME = "skills.json";
+
+const MAX_STORE_BYTES = 8 * 1024 * 1024;
+const MAX_TITLE_CHARS = 80;
+const MAX_TRIGGER_CHARS = 240;
+const MAX_PREREQ_CHARS = 240;
+const MAX_STEP_CHARS = 500;
+const MAX_STEPS = 12;
+const MAX_VERIFICATION_CHARS = 500;
+const RECORD_ID_RE = /^[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?$/;
+const SHA256_HEX_RE = /^[0-9a-f]{64}$/;
+
+export interface SkillProvenance {
+	projectId: string;
+	sessionId: string;
+	turnId: string;
+	answerId: string;
+	verificationRecordId: string;
+	sourceLabel: string;
+	sourceSha256: string;
+	timestampMs: number;
+}
+
+export interface SkillProcedure {
+	title: string;
+	trigger: string;
+	prerequisites: string[];
+	steps: string[];
+	verification: string;
+}
+
+export type SkillVersionStatus = "approved" | "disabled";
+
+export interface SkillVersion {
+	version: number;
+	procedure: SkillProcedure;
+	provenance: SkillProvenance;
+	sourceVerificationId: string;
+	draftDigest: string;
+	status: SkillVersionStatus;
+	createdAt: string;
+	approvedAt: string;
+	disabledAt?: string;
+}
+
+export interface SkillDraftProposal {
+	proposalId: string;
+	baseVersion?: number;
+	targetVersion: number;
+	procedure: SkillProcedure;
+	provenance: SkillProvenance;
+	sourceVerificationId: string;
+	draftDigest: string;
+	createdAt: string;
+}
+
+export interface DeclinedSkillProposal {
+	proposalId: string;
+	baseVersion?: number;
+	procedure: SkillProcedure;
+	provenance: SkillProvenance;
+	sourceVerificationId: string;
+	draftDigest: string;
+	declinedAt: string;
+}
+
+export interface SkillRecord {
+	skillId: string;
+	projectId: string;
+	originSessionId: string;
+	originTurnId: string;
+	activeVersion?: number;
+	versions: SkillVersion[];
+	pendingProposal?: SkillDraftProposal;
+	declinedProposals: DeclinedSkillProposal[];
+	forgotten?: boolean;
+	forgottenAt?: string;
+}
+
+export interface ProjectSkillStore {
+	version: 1;
+	projectId: string;
+	skills: SkillRecord[];
+	forgottenOutcomeKeys: string[];
+}
+
+export interface SkillSyncResult {
+	store: ProjectSkillStore;
+	addedDrafts: number;
+	addedUpdates: number;
+	changed: boolean;
+}
+
+export interface SkillDiffLine {
+	field: "Title" | "Trigger" | "Prerequisites" | "Steps" | "Verification";
+	kind: "removed" | "added";
+	text: string;
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+	return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function canonicalProjectId(cwd: string): string {
+	return projectId(canonicalizePath(resolvePath(cwd)));
+}
+
+/** Return the authoritative project-local skill store path inside the project's OpenFrost storage directory. */
+export function skillStorePath(sessionDir: string): string {
+	return join(sessionDir, SKILL_STORE_FILENAME);
+}
+
+/** Redact credential-like tokens and escape terminal control/format characters in untrusted text. */
+export function sanitizeSkillText(text: string): string {
+	const redacted = text
+		.replace(/https?:\/\/[^/\s:@]+:[^/\s@]+@/giu, (match) => {
+			const scheme = match.startsWith("https") ? "https://" : "http://";
+			return `${scheme}<redacted>@`;
+		})
+		.replace(/\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]+/giu, "$1 <redacted>")
+		.replace(/\bsk-[A-Za-z0-9_-]{12,}/gu, "<redacted>")
+		.replace(
+			/(\b(?:api[-_]?key|secret|token|password|passwd|credential|authorization)\b\s*[:=]\s*)(["']?)([^\s"']+?)(?=[.,;:!?)]*(?:\s|$)|["'])/giu,
+			"$1$2<redacted>",
+		);
+	return redacted
+		.replace(/[\t\r\n]+/gu, " ")
+		.replace(/[\p{Cc}\p{Cf}]/gu, (ch) => `\\u{${ch.codePointAt(0)!.toString(16)}}`)
+		.replace(/\s{2,}/gu, " ")
+		.trim();
+}
+
+function truncateText(text: string, maxChars: number): string {
+	if (text.length <= maxChars) return text;
+	return `${text.slice(0, Math.max(0, maxChars - 1)).trimEnd()}…`;
+}
+
+function deriveSkillId(expectedProjectId: string, sessionId: string, turnId: string): string {
+	return createHash("sha256").update(`${expectedProjectId}\0${sessionId}\0${turnId}`).digest("hex").slice(0, 16);
+}
+
+function computeDraftDigest(procedure: SkillProcedure, provenance: SkillProvenance): string {
+	const hash = createHash("sha256");
+	hash.update(procedure.title);
+	hash.update("\0");
+	hash.update(procedure.trigger);
+	hash.update("\0");
+	for (const prereq of procedure.prerequisites) {
+		hash.update(prereq);
+		hash.update("\x1f");
+	}
+	hash.update("\0");
+	for (const step of procedure.steps) {
+		hash.update(step);
+		hash.update("\x1f");
+	}
+	hash.update("\0");
+	hash.update(procedure.verification);
+	hash.update("\0");
+	hash.update(provenance.sourceSha256);
+	return hash.digest("hex");
+}
+
+function extractSteps(answerText: string, outcomeText: string): string[] {
+	const rawLines = answerText
+		.split(/\r?\n/u)
+		.map((line) => line.replace(/^\s*(?:\d+[.)]|[-*•])\s+/u, ""))
+		.map(sanitizeSkillText)
+		.filter((line) => line.length > 0)
+		.map((line) => truncateText(line, MAX_STEP_CHARS));
+
+	const steps: string[] = [];
+	const seen = new Set<string>();
+	for (const line of rawLines) {
+		if (seen.has(line)) continue;
+		seen.add(line);
+		steps.push(line);
+		if (steps.length >= MAX_STEPS) break;
+	}
+
+	const cleanOutcome = truncateText(sanitizeSkillText(outcomeText), MAX_STEP_CHARS);
+	if (cleanOutcome && !seen.has(cleanOutcome) && steps.length < MAX_STEPS) {
+		steps.push(cleanOutcome);
+	}
+	return steps.length > 0 ? steps : [cleanOutcome || "Apply the verified procedure."];
+}
+
+function draftFromOutcome(outcome: VerifiedOutcome): {
+	procedure: SkillProcedure;
+	provenance: SkillProvenance;
+	sourceVerificationId: string;
+	draftDigest: string;
+} {
+	const cleanPrompt = sanitizeSkillText(outcome.promptText);
+	const cleanOutcome = sanitizeSkillText(outcome.text);
+	const cleanSourceLabel = truncateText(sanitizeSkillText(outcome.source.label), 120) || "source";
+
+	const title = truncateText(cleanPrompt || cleanOutcome || `Skill ${outcome.turnId}`, MAX_TITLE_CHARS);
+	const trigger = truncateText(
+		cleanPrompt ? `When encountering: ${cleanPrompt}` : `When matching verified outcome from ${cleanSourceLabel}`,
+		MAX_TRIGGER_CHARS,
+	);
+	const prerequisites = [
+		"In canonical project workspace",
+		truncateText(`Evidence context matches ${cleanSourceLabel}`, MAX_PREREQ_CHARS),
+	];
+	const steps = extractSteps(outcome.answerText, outcome.text);
+	const verification = truncateText(
+		`Confirm result matches verified outcome (${cleanOutcome}) against ${cleanSourceLabel}.`,
+		MAX_VERIFICATION_CHARS,
+	);
+
+	const sourceVerificationId = outcome.verificationRecordId || `${outcome.sessionId}:${outcome.turnId}`;
+	const provenance: SkillProvenance = {
+		projectId: outcome.projectId,
+		sessionId: outcome.sessionId,
+		turnId: outcome.turnId,
+		answerId: outcome.answerId,
+		verificationRecordId: sourceVerificationId,
+		sourceLabel: cleanSourceLabel,
+		sourceSha256: outcome.source.sha256,
+		timestampMs: outcome.timestampMs,
+	};
+	const procedure: SkillProcedure = {
+		title,
+		trigger,
+		prerequisites,
+		steps,
+		verification,
+	};
+	return {
+		procedure,
+		provenance,
+		sourceVerificationId,
+		draftDigest: computeDraftDigest(procedure, provenance),
+	};
+}
+
+function parseStringArray(value: unknown): string[] | undefined {
+	if (!Array.isArray(value)) return undefined;
+	const items: string[] = [];
+	for (const item of value) {
+		if (typeof item !== "string" || item.length === 0) return undefined;
+		items.push(item);
+	}
+	return items;
+}
+
+function parseProcedure(value: unknown): SkillProcedure | undefined {
+	if (!isRecord(value)) return undefined;
+	if (typeof value.title !== "string" || !value.title) return undefined;
+	if (typeof value.trigger !== "string" || !value.trigger) return undefined;
+	if (typeof value.verification !== "string" || !value.verification) return undefined;
+	const prerequisites = parseStringArray(value.prerequisites);
+	const steps = parseStringArray(value.steps);
+	if (!prerequisites || !steps || steps.length === 0) return undefined;
+	return {
+		title: value.title,
+		trigger: value.trigger,
+		prerequisites,
+		steps,
+		verification: value.verification,
+	};
+}
+
+function parseProvenance(value: unknown, expectedProjectId: string): SkillProvenance | undefined {
+	if (!isRecord(value)) return undefined;
+	if (value.projectId !== expectedProjectId) return undefined;
+	if (typeof value.sessionId !== "string" || !RECORD_ID_RE.test(value.sessionId)) return undefined;
+	if (typeof value.turnId !== "string" || !RECORD_ID_RE.test(value.turnId)) return undefined;
+	if (typeof value.answerId !== "string" || !RECORD_ID_RE.test(value.answerId)) return undefined;
+	if (typeof value.verificationRecordId !== "string" || value.verificationRecordId.length === 0) return undefined;
+	if (typeof value.sourceLabel !== "string" || value.sourceLabel.length === 0) return undefined;
+	if (typeof value.sourceSha256 !== "string" || !SHA256_HEX_RE.test(value.sourceSha256)) return undefined;
+	if (typeof value.timestampMs !== "number" || !Number.isFinite(value.timestampMs)) return undefined;
+	return {
+		projectId: value.projectId,
+		sessionId: value.sessionId,
+		turnId: value.turnId,
+		answerId: value.answerId,
+		verificationRecordId: value.verificationRecordId,
+		sourceLabel: value.sourceLabel,
+		sourceSha256: value.sourceSha256,
+		timestampMs: value.timestampMs,
+	};
+}
+
+function parseSkillVersion(value: unknown, expectedProjectId: string): SkillVersion | undefined {
+	if (!isRecord(value)) return undefined;
+	if (typeof value.version !== "number" || !Number.isInteger(value.version) || value.version < 1) return undefined;
+	if (value.status !== "approved" && value.status !== "disabled") return undefined;
+	if (typeof value.sourceVerificationId !== "string" || !value.sourceVerificationId) return undefined;
+	if (typeof value.draftDigest !== "string" || !SHA256_HEX_RE.test(value.draftDigest)) return undefined;
+	if (typeof value.createdAt !== "string" || typeof value.approvedAt !== "string") return undefined;
+	if (value.disabledAt !== undefined && typeof value.disabledAt !== "string") return undefined;
+	const procedure = parseProcedure(value.procedure);
+	const provenance = parseProvenance(value.provenance, expectedProjectId);
+	if (!procedure || !provenance) return undefined;
+	return {
+		version: value.version,
+		procedure,
+		provenance,
+		sourceVerificationId: value.sourceVerificationId,
+		draftDigest: value.draftDigest,
+		status: value.status,
+		createdAt: value.createdAt,
+		approvedAt: value.approvedAt,
+		...(value.disabledAt !== undefined ? { disabledAt: value.disabledAt } : {}),
+	};
+}
+
+function parseDraftProposal(value: unknown, expectedProjectId: string): SkillDraftProposal | undefined {
+	if (!isRecord(value)) return undefined;
+	if (typeof value.proposalId !== "string" || !value.proposalId) return undefined;
+	if (value.baseVersion !== undefined && (!Number.isInteger(value.baseVersion) || (value.baseVersion as number) < 1)) {
+		return undefined;
+	}
+	if (typeof value.targetVersion !== "number" || !Number.isInteger(value.targetVersion) || value.targetVersion < 1) {
+		return undefined;
+	}
+	if (typeof value.sourceVerificationId !== "string" || !value.sourceVerificationId) return undefined;
+	if (typeof value.draftDigest !== "string" || !SHA256_HEX_RE.test(value.draftDigest)) return undefined;
+	if (typeof value.createdAt !== "string") return undefined;
+	const procedure = parseProcedure(value.procedure);
+	const provenance = parseProvenance(value.provenance, expectedProjectId);
+	if (!procedure || !provenance) return undefined;
+	return {
+		proposalId: value.proposalId,
+		...(value.baseVersion !== undefined ? { baseVersion: value.baseVersion as number } : {}),
+		targetVersion: value.targetVersion,
+		procedure,
+		provenance,
+		sourceVerificationId: value.sourceVerificationId,
+		draftDigest: value.draftDigest,
+		createdAt: value.createdAt,
+	};
+}
+
+function parseDeclinedProposal(value: unknown, expectedProjectId: string): DeclinedSkillProposal | undefined {
+	if (!isRecord(value)) return undefined;
+	if (typeof value.proposalId !== "string" || !value.proposalId) return undefined;
+	if (value.baseVersion !== undefined && (!Number.isInteger(value.baseVersion) || (value.baseVersion as number) < 1)) {
+		return undefined;
+	}
+	if (typeof value.sourceVerificationId !== "string" || !value.sourceVerificationId) return undefined;
+	if (typeof value.draftDigest !== "string" || !SHA256_HEX_RE.test(value.draftDigest)) return undefined;
+	if (typeof value.declinedAt !== "string") return undefined;
+	const procedure = parseProcedure(value.procedure);
+	const provenance = parseProvenance(value.provenance, expectedProjectId);
+	if (!procedure || !provenance) return undefined;
+	return {
+		proposalId: value.proposalId,
+		...(value.baseVersion !== undefined ? { baseVersion: value.baseVersion as number } : {}),
+		procedure,
+		provenance,
+		sourceVerificationId: value.sourceVerificationId,
+		draftDigest: value.draftDigest,
+		declinedAt: value.declinedAt,
+	};
+}
+
+function parseSkillRecord(value: unknown, expectedProjectId: string): SkillRecord | undefined {
+	if (!isRecord(value)) return undefined;
+	if (typeof value.skillId !== "string" || !value.skillId) return undefined;
+	if (value.projectId !== expectedProjectId) return undefined;
+	if (typeof value.originSessionId !== "string" || !RECORD_ID_RE.test(value.originSessionId)) return undefined;
+	if (typeof value.originTurnId !== "string" || !RECORD_ID_RE.test(value.originTurnId)) return undefined;
+	if (
+		value.activeVersion !== undefined &&
+		(typeof value.activeVersion !== "number" || !Number.isInteger(value.activeVersion) || value.activeVersion < 1)
+	) {
+		return undefined;
+	}
+	if (!Array.isArray(value.versions) || !Array.isArray(value.declinedProposals)) return undefined;
+
+	const versions: SkillVersion[] = [];
+	for (const rawVersion of value.versions) {
+		const parsed = parseSkillVersion(rawVersion, expectedProjectId);
+		if (!parsed) return undefined;
+		versions.push(parsed);
+	}
+	const declinedProposals: DeclinedSkillProposal[] = [];
+	for (const rawDeclined of value.declinedProposals) {
+		const parsed = parseDeclinedProposal(rawDeclined, expectedProjectId);
+		if (!parsed) return undefined;
+		declinedProposals.push(parsed);
+	}
+	let pendingProposal: SkillDraftProposal | undefined;
+	if (value.pendingProposal !== undefined) {
+		pendingProposal = parseDraftProposal(value.pendingProposal, expectedProjectId);
+		if (!pendingProposal) return undefined;
+	}
+	if (value.forgotten !== undefined && typeof value.forgotten !== "boolean") return undefined;
+	if (value.forgottenAt !== undefined && typeof value.forgottenAt !== "string") return undefined;
+
+	return {
+		skillId: value.skillId,
+		projectId: expectedProjectId,
+		originSessionId: value.originSessionId,
+		originTurnId: value.originTurnId,
+		...(value.activeVersion !== undefined ? { activeVersion: value.activeVersion } : {}),
+		versions,
+		...(pendingProposal ? { pendingProposal } : {}),
+		declinedProposals,
+		...(value.forgotten !== undefined ? { forgotten: value.forgotten } : {}),
+		...(value.forgottenAt !== undefined ? { forgottenAt: value.forgottenAt } : {}),
+	};
+}
+
+function parseSkillStore(raw: unknown, expectedProjectId: string): ProjectSkillStore {
+	if (!isRecord(raw) || raw.version !== 1 || raw.projectId !== expectedProjectId || !Array.isArray(raw.skills)) {
+		throw new Error("OpenFrost skill store is corrupted or belongs to another project.");
+	}
+	const skills: SkillRecord[] = [];
+	for (const item of raw.skills) {
+		const parsed = parseSkillRecord(item, expectedProjectId);
+		if (!parsed) throw new Error("OpenFrost skill store contains an invalid skill record.");
+		skills.push(parsed);
+	}
+	const forgottenOutcomeKeys = Array.isArray(raw.forgottenOutcomeKeys)
+		? raw.forgottenOutcomeKeys.filter((key): key is string => typeof key === "string")
+		: [];
+	return {
+		version: 1,
+		projectId: expectedProjectId,
+		skills,
+		forgottenOutcomeKeys,
+	};
+}
+
+/** Read the authoritative project-local skill store without mutating disk state. */
+export function readProjectSkillStore(sessionDir: string, cwd: string): ProjectSkillStore {
+	const expectedProjectId = canonicalProjectId(cwd);
+	const empty: ProjectSkillStore = {
+		version: 1,
+		projectId: expectedProjectId,
+		skills: [],
+		forgottenOutcomeKeys: [],
+	};
+	if (!sessionDir || !cwd) return empty;
+
+	const filePath = skillStorePath(sessionDir);
+	let stat: ReturnType<typeof lstatSync>;
+	try {
+		stat = lstatSync(filePath);
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException).code === "ENOENT") return empty;
+		throw error;
+	}
+	if (stat.isSymbolicLink() || !stat.isFile()) {
+		throw new Error("OpenFrost skill store path must be a regular file.");
+	}
+	if (stat.size > MAX_STORE_BYTES) {
+		throw new Error("OpenFrost skill store exceeds maximum allowed size.");
+	}
+
+	const openFlags = constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0);
+	const fd = openSync(filePath, openFlags);
+	try {
+		const fdStat = fstatSync(fd);
+		if (!fdStat.isFile() || fdStat.dev !== stat.dev || fdStat.ino !== stat.ino) {
+			throw new Error("OpenFrost skill store changed while reading.");
+		}
+		const text = readFileSync(fd, "utf8");
+		let parsed: unknown;
+		try {
+			parsed = JSON.parse(text);
+		} catch (error) {
+			throw new Error("OpenFrost skill store is not valid JSON.", { cause: error });
+		}
+		return parseSkillStore(parsed, expectedProjectId);
+	} finally {
+		closeSync(fd);
+	}
+}
+
+function writeProjectSkillStore(sessionDir: string, store: ProjectSkillStore, assertLease: () => void): void {
+	assertLease();
+	const dirStat = lstatSync(sessionDir);
+	if (dirStat.isSymbolicLink() || !dirStat.isDirectory()) {
+		throw new Error("OpenFrost project storage directory must be a regular directory.");
+	}
+	const target = skillStorePath(sessionDir);
+	try {
+		const existingStat = lstatSync(target);
+		if (existingStat.isSymbolicLink() || !existingStat.isFile()) {
+			throw new Error("OpenFrost skill store path must be a regular file.");
+		}
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+	}
+
+	const tmpPath = `${target}.${randomUUID()}.tmp`;
+	const serialized = `${JSON.stringify(store, null, 2)}\n`;
+	writeFileSync(tmpPath, serialized, { flag: "wx", mode: 0o600, flush: true });
+	assertLease();
+	renameSync(tmpPath, target);
+	fsyncDirectory(dirname(target));
+}
+
+function isAlreadyProcessed(skill: SkillRecord, sourceVerificationId: string, draftDigest: string): boolean {
+	if (
+		skill.pendingProposal &&
+		skill.pendingProposal.sourceVerificationId === sourceVerificationId &&
+		skill.pendingProposal.draftDigest === draftDigest
+	) {
+		return true;
+	}
+	if (
+		skill.versions.some(
+			(version) => version.sourceVerificationId === sourceVerificationId && version.draftDigest === draftDigest,
+		)
+	) {
+		return true;
+	}
+	if (
+		skill.declinedProposals.some(
+			(declined) => declined.sourceVerificationId === sourceVerificationId && declined.draftDigest === draftDigest,
+		)
+	) {
+		return true;
+	}
+	return false;
+}
+
+/** Discover existing verified outcomes outside model execution and produce deduplicated project skill drafts. */
+export async function syncProjectSkills(
+	sessionDir: string,
+	cwd: string,
+	assertLease: () => void,
+): Promise<SkillSyncResult> {
+	const store = readProjectSkillStore(sessionDir, cwd);
+	if (!sessionDir || !cwd) {
+		return { store, addedDrafts: 0, addedUpdates: 0, changed: false };
+	}
+
+	const outcomes = await readProjectVerifiedOutcomes(sessionDir, cwd);
+	const forgottenKeys = new Set(store.forgottenOutcomeKeys);
+	const bySkillId = new Map(store.skills.map((skill) => [skill.skillId, skill]));
+	let addedDrafts = 0;
+	let addedUpdates = 0;
+
+	for (const outcome of outcomes) {
+		const outcomeKey = `${outcome.sessionId}:${outcome.turnId}`;
+		const sourceVerificationId = outcome.verificationRecordId || outcomeKey;
+		if (forgottenKeys.has(outcomeKey) || forgottenKeys.has(sourceVerificationId)) continue;
+
+		const skillId = deriveSkillId(store.projectId, outcome.sessionId, outcome.turnId);
+		const existing = bySkillId.get(skillId);
+		if (existing?.forgotten) continue;
+
+		const drafted = draftFromOutcome(outcome);
+		const now = new Date().toISOString();
+
+		if (!existing) {
+			const created: SkillRecord = {
+				skillId,
+				projectId: store.projectId,
+				originSessionId: outcome.sessionId,
+				originTurnId: outcome.turnId,
+				versions: [],
+				pendingProposal: {
+					proposalId: randomUUID(),
+					targetVersion: 1,
+					procedure: drafted.procedure,
+					provenance: drafted.provenance,
+					sourceVerificationId: drafted.sourceVerificationId,
+					draftDigest: drafted.draftDigest,
+					createdAt: now,
+				},
+				declinedProposals: [],
+			};
+			store.skills.push(created);
+			bySkillId.set(skillId, created);
+			addedDrafts++;
+			continue;
+		}
+
+		if (isAlreadyProcessed(existing, drafted.sourceVerificationId, drafted.draftDigest)) {
+			continue;
+		}
+
+		const active =
+			existing.activeVersion !== undefined
+				? existing.versions.find((version) => version.version === existing.activeVersion)
+				: undefined;
+		if (active && active.draftDigest === drafted.draftDigest) {
+			continue;
+		}
+
+		const maxVersion = existing.versions.reduce((max, version) => Math.max(max, version.version), 0);
+		existing.pendingProposal = {
+			proposalId: randomUUID(),
+			...(active ? { baseVersion: active.version } : {}),
+			targetVersion: active ? maxVersion + 1 : 1,
+			procedure: drafted.procedure,
+			provenance: drafted.provenance,
+			sourceVerificationId: drafted.sourceVerificationId,
+			draftDigest: drafted.draftDigest,
+			createdAt: now,
+		};
+		if (active) addedUpdates++;
+		else addedDrafts++;
+	}
+
+	const changed = addedDrafts > 0 || addedUpdates > 0;
+	if (changed) {
+		writeProjectSkillStore(sessionDir, store, assertLease);
+	}
+	return { store, addedDrafts, addedUpdates, changed };
+}
+
+/** Return the active approved skill version for a non-forgotten skill, if any. */
+export function getActiveSkillVersion(skill: SkillRecord): SkillVersion | undefined {
+	if (skill.forgotten || skill.activeVersion === undefined) return undefined;
+	const version = skill.versions.find((candidate) => candidate.version === skill.activeVersion);
+	return version?.status === "approved" ? version : undefined;
+}
+
+/** Approve the pending draft or update proposal for a skill and persist durably. */
+export function approveSkillProposal(
+	sessionDir: string,
+	cwd: string,
+	skillId: string,
+	assertLease: () => void,
+): ProjectSkillStore {
+	assertLease();
+	const store = readProjectSkillStore(sessionDir, cwd);
+	const skill = store.skills.find((candidate) => candidate.skillId === skillId);
+	if (!skill || skill.forgotten || !skill.pendingProposal) {
+		throw new Error("No pending skill proposal to approve.");
+	}
+	const proposal = skill.pendingProposal;
+	const now = new Date().toISOString();
+	const nextVersionNumber = Math.max(
+		proposal.targetVersion,
+		skill.versions.reduce((max, version) => Math.max(max, version.version), 0) + 1,
+	);
+	const approvedVersion: SkillVersion = {
+		version: nextVersionNumber,
+		procedure: proposal.procedure,
+		provenance: proposal.provenance,
+		sourceVerificationId: proposal.sourceVerificationId,
+		draftDigest: proposal.draftDigest,
+		status: "approved",
+		createdAt: proposal.createdAt,
+		approvedAt: now,
+	};
+	skill.versions.push(approvedVersion);
+	skill.activeVersion = approvedVersion.version;
+	skill.pendingProposal = undefined;
+	writeProjectSkillStore(sessionDir, store, assertLease);
+	return store;
+}
+
+/** Decline the pending draft or update proposal for a skill so it stays inactive across restarts. */
+export function declineSkillProposal(
+	sessionDir: string,
+	cwd: string,
+	skillId: string,
+	assertLease: () => void,
+): ProjectSkillStore {
+	assertLease();
+	const store = readProjectSkillStore(sessionDir, cwd);
+	const skill = store.skills.find((candidate) => candidate.skillId === skillId);
+	if (!skill || skill.forgotten || !skill.pendingProposal) {
+		throw new Error("No pending skill proposal to decline.");
+	}
+	const proposal = skill.pendingProposal;
+	skill.declinedProposals.push({
+		proposalId: proposal.proposalId,
+		...(proposal.baseVersion !== undefined ? { baseVersion: proposal.baseVersion } : {}),
+		procedure: proposal.procedure,
+		provenance: proposal.provenance,
+		sourceVerificationId: proposal.sourceVerificationId,
+		draftDigest: proposal.draftDigest,
+		declinedAt: new Date().toISOString(),
+	});
+	skill.pendingProposal = undefined;
+	writeProjectSkillStore(sessionDir, store, assertLease);
+	return store;
+}
+
+function sanitizeProcedure(procedure: SkillProcedure): SkillProcedure {
+	const title = truncateText(sanitizeSkillText(procedure.title), MAX_TITLE_CHARS) || "Untitled skill";
+	const trigger = truncateText(sanitizeSkillText(procedure.trigger), MAX_TRIGGER_CHARS) || title;
+	const prerequisites = procedure.prerequisites
+		.map((item) => truncateText(sanitizeSkillText(item), MAX_PREREQ_CHARS))
+		.filter((item) => item.length > 0);
+	const steps = procedure.steps
+		.map((item) => truncateText(sanitizeSkillText(item), MAX_STEP_CHARS))
+		.filter((item) => item.length > 0)
+		.slice(0, MAX_STEPS);
+	const verification =
+		truncateText(sanitizeSkillText(procedure.verification), MAX_VERIFICATION_CHARS) ||
+		"Confirm the verified outcome succeeds.";
+	return {
+		title,
+		trigger,
+		prerequisites: prerequisites.length > 0 ? prerequisites : ["In canonical project workspace"],
+		steps: steps.length > 0 ? steps : ["Apply the verified procedure."],
+		verification,
+	};
+}
+
+/** Propose an updated procedure for an existing skill while leaving any approved version active until reviewed. */
+export function proposeSkillUpdate(
+	sessionDir: string,
+	cwd: string,
+	skillId: string,
+	procedure: SkillProcedure,
+	assertLease: () => void,
+): ProjectSkillStore {
+	assertLease();
+	const store = readProjectSkillStore(sessionDir, cwd);
+	const skill = store.skills.find((candidate) => candidate.skillId === skillId);
+	if (!skill || skill.forgotten) {
+		throw new Error("Skill not found in this project.");
+	}
+	const active = getActiveSkillVersion(skill);
+	const latest = skill.versions.at(-1);
+	const provenance = skill.pendingProposal?.provenance ?? active?.provenance ?? latest?.provenance;
+	if (!provenance) {
+		throw new Error("Skill provenance is missing.");
+	}
+	const sanitized = sanitizeProcedure(procedure);
+	const draftDigest = computeDraftDigest(sanitized, provenance);
+	if (active && active.draftDigest === draftDigest) {
+		throw new Error("Proposed procedure matches the currently approved version.");
+	}
+	const maxVersion = skill.versions.reduce((max, version) => Math.max(max, version.version), 0);
+	skill.pendingProposal = {
+		proposalId: randomUUID(),
+		...(active ? { baseVersion: active.version } : {}),
+		targetVersion: active ? maxVersion + 1 : 1,
+		procedure: sanitized,
+		provenance,
+		sourceVerificationId: `edit:${draftDigest.slice(0, 16)}`,
+		draftDigest,
+		createdAt: new Date().toISOString(),
+	};
+	writeProjectSkillStore(sessionDir, store, assertLease);
+	return store;
+}
+
+function diffStringArrays(
+	field: "Prerequisites" | "Steps",
+	before: readonly string[],
+	after: readonly string[],
+): SkillDiffLine[] {
+	const m = before.length;
+	const n = after.length;
+	const dp: number[][] = Array.from({ length: m + 1 }, () => Array<number>(n + 1).fill(0));
+	for (let i = m - 1; i >= 0; i--) {
+		for (let j = n - 1; j >= 0; j--) {
+			dp[i]![j] = before[i] === after[j] ? 1 + dp[i + 1]![j + 1]! : Math.max(dp[i + 1]![j]!, dp[i]![j + 1]!);
+		}
+	}
+	const diffs: SkillDiffLine[] = [];
+	let i = 0;
+	let j = 0;
+	while (i < m && j < n) {
+		if (before[i] === after[j]) {
+			i++;
+			j++;
+		} else if (dp[i + 1]![j]! >= dp[i]![j + 1]!) {
+			diffs.push({ field, kind: "removed", text: before[i]! });
+			i++;
+		} else {
+			diffs.push({ field, kind: "added", text: after[j]! });
+			j++;
+		}
+	}
+	while (i < m) {
+		diffs.push({ field, kind: "removed", text: before[i]! });
+		i++;
+	}
+	while (j < n) {
+		diffs.push({ field, kind: "added", text: after[j]! });
+		j++;
+	}
+	return diffs;
+}
+
+/** Compute visible field-level differences between an approved procedure and a proposed procedure. */
+export function diffSkillProcedures(base: SkillProcedure, proposed: SkillProcedure): SkillDiffLine[] {
+	const diffs: SkillDiffLine[] = [];
+	if (base.title !== proposed.title) {
+		diffs.push({ field: "Title", kind: "removed", text: base.title });
+		diffs.push({ field: "Title", kind: "added", text: proposed.title });
+	}
+	if (base.trigger !== proposed.trigger) {
+		diffs.push({ field: "Trigger", kind: "removed", text: base.trigger });
+		diffs.push({ field: "Trigger", kind: "added", text: proposed.trigger });
+	}
+	diffs.push(...diffStringArrays("Prerequisites", base.prerequisites, proposed.prerequisites));
+	diffs.push(...diffStringArrays("Steps", base.steps, proposed.steps));
+	if (base.verification !== proposed.verification) {
+		diffs.push({ field: "Verification", kind: "removed", text: base.verification });
+		diffs.push({ field: "Verification", kind: "added", text: proposed.verification });
+	}
+	return diffs;
+}
+
+/** Format a local read-only skill inspection view including any pending proposal diff against the approved version. */
+export function formatSkillInspection(skill: SkillRecord): string {
+	const active = getActiveSkillVersion(skill);
+	const proposal = skill.pendingProposal;
+	const latestDeclined = skill.declinedProposals.at(-1);
+	const inspected = proposal ?? active ?? skill.versions.at(-1) ?? latestDeclined;
+	if (!inspected) return `Skill ${skill.skillId}: no procedure data.`;
+
+	const statusLabel = proposal
+		? proposal.baseVersion !== undefined
+			? `Pending update v${proposal.targetVersion} (approved v${proposal.baseVersion} remains active until reviewed)`
+			: `Pending draft v${proposal.targetVersion}`
+		: active
+			? `Approved v${active.version}`
+			: latestDeclined
+				? "Declined (inactive)"
+				: "Disabled";
+
+	const { procedure, provenance } = inspected;
+	const lines: string[] = [
+		`Skill: ${sanitizeSkillText(procedure.title)} [${skill.skillId}]`,
+		`Status: ${statusLabel}`,
+		`Trigger: ${sanitizeSkillText(procedure.trigger)}`,
+		"Prerequisites:",
+		...procedure.prerequisites.map((item) => `- ${sanitizeSkillText(item)}`),
+		"Steps:",
+		...procedure.steps.map((step, index) => `${index + 1}. ${sanitizeSkillText(step)}`),
+		`Verification: ${sanitizeSkillText(procedure.verification)}`,
+		`Provenance: session ${provenance.sessionId}, turn ${provenance.turnId}, answer ${provenance.answerId}`,
+		`Source: ${sanitizeSkillText(provenance.sourceLabel)} · sha256 ${provenance.sourceSha256}`,
+		`Verification record: ${sanitizeSkillText(provenance.verificationRecordId)}`,
+		`Evidence command: /recall-source ${provenance.sessionId} ${provenance.turnId}`,
+	];
+
+	if (proposal && proposal.baseVersion !== undefined) {
+		const base = skill.versions.find((candidate) => candidate.version === proposal.baseVersion);
+		if (base) {
+			const diffs = diffSkillProcedures(base.procedure, proposal.procedure);
+			lines.push(`Changes from approved v${base.version}:`);
+			if (diffs.length === 0) {
+				lines.push("  (metadata update only)");
+			} else {
+				for (const entry of diffs) {
+					const prefix = entry.kind === "removed" ? "-" : "+";
+					lines.push(`${prefix} ${entry.field}: ${sanitizeSkillText(entry.text)}`);
+				}
+			}
+		}
+	}
+
+	return lines.join("\n");
+}

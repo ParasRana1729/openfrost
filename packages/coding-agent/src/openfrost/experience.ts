@@ -7,6 +7,15 @@ import type { SessionManager } from "../core/session-manager.ts";
 import { pathsEqual } from "../utils/paths.ts";
 import { findVerifiedOutcome, type RecalledOutcome, readVerifiedOutcome } from "./recall.ts";
 import {
+	approveSkillProposal,
+	declineSkillProposal,
+	formatSkillInspection,
+	getActiveSkillVersion,
+	type ProjectSkillStore,
+	type SkillRecord,
+	syncProjectSkills,
+} from "./skills.ts";
+import {
 	CONSENT_REQUIRED_MESSAGE,
 	LEASE_LOST_MESSAGE,
 	LOCAL_RECALL_NOTICE,
@@ -44,6 +53,117 @@ function terminalEvidence(text: string): string {
 		.replace(/[\p{Cf}]|[^\P{Cc}\t\n]/gu, (value) => `\\u{${value.codePointAt(0)!.toString(16)}}`);
 }
 
+function updateSkillStatus(ui: ExtensionUIContext, store: ProjectSkillStore): void {
+	const visible = store.skills.filter((skill) => !skill.forgotten);
+	const pendingCount = visible.filter((skill) => skill.pendingProposal !== undefined).length;
+	const approvedCount = visible.filter((skill) => getActiveSkillVersion(skill) !== undefined).length;
+	if (pendingCount > 0) {
+		ui.setStatus("openfrost-skills", `${pendingCount} skill ${pendingCount === 1 ? "draft" : "drafts"} (/skills)`);
+		return;
+	}
+	if (approvedCount > 0) {
+		ui.setStatus(
+			"openfrost-skills",
+			`${approvedCount} approved ${approvedCount === 1 ? "skill" : "skills"} (/skills)`,
+		);
+		return;
+	}
+	ui.setStatus("openfrost-skills", undefined);
+}
+
+function skillReviewPriority(skill: SkillRecord): number {
+	if (skill.pendingProposal) return 0;
+	if (getActiveSkillVersion(skill)) return 1;
+	return 2;
+}
+
+function skillTitle(skill: SkillRecord): string {
+	return (
+		skill.pendingProposal?.procedure.title ??
+		getActiveSkillVersion(skill)?.procedure.title ??
+		skill.versions.at(-1)?.procedure.title ??
+		skill.declinedProposals.at(-1)?.procedure.title ??
+		skill.skillId
+	);
+}
+
+function skillListLabel(skill: SkillRecord): string {
+	const title = skillTitle(skill);
+	if (skill.pendingProposal) {
+		const tag =
+			skill.pendingProposal.baseVersion !== undefined
+				? `Update v${skill.pendingProposal.targetVersion} from v${skill.pendingProposal.baseVersion}`
+				: `Pending v${skill.pendingProposal.targetVersion}`;
+		return `[${tag}] ${title} (${skill.skillId})`;
+	}
+	const active = getActiveSkillVersion(skill);
+	if (active) return `[Approved v${active.version}] ${title} (${skill.skillId})`;
+	if (skill.declinedProposals.length > 0) return `[Declined] ${title} (${skill.skillId})`;
+	return `[Disabled] ${title} (${skill.skillId})`;
+}
+
+async function reviewSingleSkill(
+	ctx: { cwd: string; ui: ExtensionUIContext },
+	sessionDir: string,
+	store: ProjectSkillStore,
+	skillId: string,
+	assertLease: () => void,
+): Promise<ProjectSkillStore> {
+	let currentStore = store;
+	while (true) {
+		const skill = currentStore.skills.find((candidate) => candidate.skillId === skillId && !candidate.forgotten);
+		if (!skill) return currentStore;
+		const proposal = skill.pendingProposal;
+		const approveLabel = proposal?.baseVersion !== undefined ? "Approve update" : "Approve draft";
+		const declineLabel = proposal?.baseVersion !== undefined ? "Decline update" : "Decline draft";
+		const options = proposal
+			? [approveLabel, declineLabel, "Inspect source evidence", "Back"]
+			: ["Inspect source evidence", "Back"];
+
+		const action = await ctx.ui.select(formatSkillInspection(skill), options);
+		if (!action || action === "Back") return currentStore;
+
+		if (action === "Inspect source evidence") {
+			const provenance =
+				proposal?.provenance ??
+				getActiveSkillVersion(skill)?.provenance ??
+				skill.versions.at(-1)?.provenance ??
+				skill.declinedProposals.at(-1)?.provenance;
+			if (!provenance) {
+				ctx.ui.notify("No verified source provenance for this skill.", "warning");
+				continue;
+			}
+			const recalled = await readVerifiedOutcome(sessionDir, ctx.cwd, provenance.sessionId, provenance.turnId);
+			if (!recalled) {
+				ctx.ui.notify("No verified source for that turn in this project's active history.", "warning");
+				continue;
+			}
+			const { label, sha256, text } = recalled.source;
+			await ctx.ui.editor(`${label.replace(/[\p{Cc}\p{Cf}]/gu, "")} [sha256 ${sha256}]`, terminalEvidence(text));
+			continue;
+		}
+
+		if (action === approveLabel && proposal) {
+			currentStore = approveSkillProposal(sessionDir, ctx.cwd, skill.skillId, assertLease);
+			updateSkillStatus(ctx.ui, currentStore);
+			const updated = currentStore.skills.find((candidate) => candidate.skillId === skill.skillId);
+			const approvedVersion = updated?.activeVersion ?? proposal.targetVersion;
+			ctx.ui.notify(`Approved skill "${skillTitle(skill)}" (v${approvedVersion}).`, "info");
+			return currentStore;
+		}
+
+		if (action === declineLabel && proposal) {
+			currentStore = declineSkillProposal(sessionDir, ctx.cwd, skill.skillId, assertLease);
+			updateSkillStatus(ctx.ui, currentStore);
+			ctx.ui.notify(
+				`Declined ${proposal.baseVersion !== undefined ? "update" : "draft"} for "${skillTitle(skill)}".`,
+				"info",
+			);
+			return currentStore;
+		}
+	}
+}
+
 export function registerExperience(
 	pi: ExtensionAPI,
 	session: SessionManager,
@@ -52,8 +172,17 @@ export function registerExperience(
 	const lifecycle = new TurnLifecycle(session, assertLease);
 	let turnUi: ExtensionUIContext | undefined;
 
-	pi.on("session_start", (_event, ctx) => {
+	pi.on("session_start", async (_event, ctx) => {
 		ctx.ui.setStatus("openfrost", sessionStatus(session));
+		const sessionDir = session.getSessionDir();
+		if (!sessionDir) return;
+		try {
+			const { store } = await syncProjectSkills(sessionDir, ctx.cwd, assertLease);
+			updateSkillStatus(ctx.ui, store);
+		} catch (error) {
+			const message = error instanceof Error ? error.message : "Failed to inspect project skill drafts.";
+			ctx.ui.notify(message, "warning");
+		}
 	});
 	pi.on("session_before_switch", (event, ctx) => {
 		try {
@@ -108,6 +237,72 @@ export function registerExperience(
 			}
 			const { label, sha256, text } = recalled.source;
 			await ctx.ui.editor(`${label.replace(/[\p{Cc}\p{Cf}]/gu, "")} [sha256 ${sha256}]`, terminalEvidence(text));
+		},
+	});
+	pi.registerCommand("skills", {
+		description: "Inspect and review project skill drafts",
+		handler: async (args, ctx) => {
+			if (!ctx.isIdle()) {
+				ctx.ui.notify("Wait for the current turn to settle.", "warning");
+				return;
+			}
+			const sessionDir = session.getSessionDir();
+			if (!sessionDir) {
+				ctx.ui.notify("No project storage directory for this session.", "warning");
+				return;
+			}
+			let store: ProjectSkillStore;
+			try {
+				assertLease();
+				store = (await syncProjectSkills(sessionDir, ctx.cwd, assertLease)).store;
+				updateSkillStatus(ctx.ui, store);
+			} catch (error) {
+				ctx.ui.notify(error instanceof Error ? error.message : LEASE_LOST_MESSAGE, "error");
+				return;
+			}
+
+			const requestedId = args.trim();
+			if (requestedId) {
+				const target = store.skills.find((candidate) => candidate.skillId === requestedId && !candidate.forgotten);
+				if (!target) {
+					ctx.ui.notify(`Skill "${requestedId}" not found in this project.`, "warning");
+					return;
+				}
+				try {
+					await reviewSingleSkill(ctx, sessionDir, store, target.skillId, assertLease);
+				} catch (error) {
+					ctx.ui.notify(error instanceof Error ? error.message : STORAGE_FAILED_MESSAGE, "error");
+				}
+				return;
+			}
+
+			while (true) {
+				const visible = store.skills
+					.filter((skill) => !skill.forgotten)
+					.sort((left, right) => {
+						const prioDiff = skillReviewPriority(left) - skillReviewPriority(right);
+						if (prioDiff !== 0) return prioDiff;
+						return left.skillId.localeCompare(right.skillId);
+					});
+				if (visible.length === 0) {
+					ctx.ui.notify("No skill drafts or skills in this project yet.", "info");
+					return;
+				}
+				const items = visible.map((skill) => ({ skill, label: skillListLabel(skill) }));
+				const choice = await ctx.ui.select("Project skills (drafts and reviewed)", [
+					...items.map((item) => item.label),
+					"Close",
+				]);
+				if (!choice || choice === "Close") return;
+				const selected = items.find((item) => item.label === choice);
+				if (!selected) return;
+				try {
+					store = await reviewSingleSkill(ctx, sessionDir, store, selected.skill.skillId, assertLease);
+				} catch (error) {
+					ctx.ui.notify(error instanceof Error ? error.message : STORAGE_FAILED_MESSAGE, "error");
+					return;
+				}
+			}
 		},
 	});
 	pi.registerMessageRenderer(RECALLED_OUTCOME_TYPE, (message) => {

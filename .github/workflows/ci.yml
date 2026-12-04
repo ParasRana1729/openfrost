@@ -33,7 +33,7 @@ jobs:
         working-directory: packages/coding-agent
         run: >-
           node ../../node_modules/vitest/vitest.mjs run
-          test/openfrost-experience.test.ts test/openfrost-recall.test.ts test/openfrost-preview-startup.test.ts
+          test/openfrost-experience.test.ts test/openfrost-recall.test.ts test/openfrost-skills.test.ts test/openfrost-preview-startup.test.ts
           test/openfrost-posix-fsync.test.ts test/openfrost-storage.test.ts
           test/interactive-mode-suspend.test.ts test/disabled-config-commands.test.ts
       - name: Pack and verify the OpenFrost preview
