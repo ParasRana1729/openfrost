@@ -16,10 +16,28 @@ import { SessionManager } from "../core/session-manager.ts";
 import { SettingsManager } from "../core/settings-manager.ts";
 import { InteractiveMode } from "../modes/interactive/interactive-mode.ts";
 import { initTheme, stopThemeWatcher } from "../modes/interactive/theme/theme.ts";
+import { pathsEqual } from "../utils/paths.ts";
 import { registerExperience } from "./experience.ts";
 import { openProjectStorage, recoverProjectSessions } from "./storage.ts";
+import { LEASE_LOST_MESSAGE } from "./turn-lifecycle.ts";
 
 const PI_BASE = "fb0fe823539f6d04850f6e34748c01f01f212e1f";
+const STORAGE_ACCESS_CODES = new Set(["EACCES", "EPERM", "EROFS", "ENOTDIR", "EEXIST"]);
+
+async function withProjectStorageError<T>(agentDir: string, fn: () => T | Promise<T>): Promise<T> {
+	try {
+		return await fn();
+	} catch (error) {
+		const code = (error as NodeJS.ErrnoException | undefined)?.code;
+		if (code && STORAGE_ACCESS_CODES.has(code)) {
+			throw new Error(
+				`Cannot open OpenFrost project storage at ${agentDir} (${code}). Set OPENFROST_PREVIEW_HOME to a writable directory and retry.`,
+				{ cause: error },
+			);
+		}
+		throw error;
+	}
+}
 
 const HELP = `OpenFrost Core Preview 0.1.0-preview.3
 
@@ -60,11 +78,12 @@ export async function startOpenFrost(args: string[]): Promise<void> {
 	process.env.PI_SKIP_VERSION_CHECK = "1";
 	disableConfigCommands();
 	process.title = "openfrost-preview";
-	configureHttpDispatcher(30_000);
 
-	const storage = openProjectStorage(agentDir, cwd);
+	const storage = await withProjectStorageError(agentDir, () => openProjectStorage(agentDir, cwd));
 	try {
-		const diagnostics = recoverProjectSessions(storage.directory, { assertLease: storage.assertActive });
+		const diagnostics = await withProjectStorageError(agentDir, () =>
+			recoverProjectSessions(storage.directory, { assertLease: storage.assertActive }),
+		);
 		const settingsManager = SettingsManager.inMemory(
 			{
 				retry: { enabled: false },
@@ -72,36 +91,40 @@ export async function startOpenFrost(args: string[]): Promise<void> {
 				cacheWarming: "off",
 				doubleEscapeAction: "none",
 				quietStartup: true,
+				httpIdleTimeoutMs: 30_000,
 			},
 			{ projectTrusted: false },
 		);
-		const modelRuntime = await ModelRuntime.create({
-			authPath: join(agentDir, "auth.json"),
-			modelsPath: join(agentDir, "models.json"),
-			allowModelNetwork: false,
-			signal: AbortSignal.timeout(15_000),
-		});
+		configureHttpDispatcher(settingsManager.getHttpIdleTimeoutMs());
+		const modelRuntime = await withProjectStorageError(agentDir, () =>
+			ModelRuntime.create({
+				authPath: join(agentDir, "auth.json"),
+				modelsPath: join(agentDir, "models.json"),
+				allowModelNetwork: false,
+				signal: AbortSignal.timeout(15_000),
+			}),
+		);
 		const modelRef = values.model?.split("/");
 		const model = modelRef && modelRuntime.getModel(modelRef[0], modelRef.slice(1).join("/"));
 		if (values.model && !model) throw new Error("Unknown model. Use --model provider/model or choose with /model.");
 		const persistence = { durableWrites: true, writeGuard: storage.assertActive };
-		let sessionManager: SessionManager;
-		if (values.session !== undefined) {
-			const file = SessionManager.findById(cwd, values.session, storage.directory);
-			if (!file) throw new Error("Session not found in this project.");
-			sessionManager = SessionManager.open(file, storage.directory, undefined, persistence);
-		} else {
-			sessionManager = values.continue
+		const sessionManager = await withProjectStorageError(agentDir, () => {
+			if (values.session !== undefined) {
+				const file = SessionManager.findById(cwd, values.session, storage.directory);
+				if (!file) throw new Error("Session not found in this project.");
+				return SessionManager.open(file, storage.directory, undefined, persistence);
+			}
+			return values.continue
 				? SessionManager.continueRecent(cwd, storage.directory, persistence)
 				: SessionManager.create(cwd, storage.directory, persistence);
-		}
+		});
 		const createRuntime: CreateAgentSessionRuntimeFactory = async ({
 			sessionManager,
 			sessionStartEvent,
 			cwd: target,
 		}) => {
 			const sessionFile = sessionManager.getSessionFile();
-			if (target !== cwd || !sessionFile || dirname(sessionFile) !== storage.directory) {
+			if (!pathsEqual(target, cwd) || !sessionFile || !pathsEqual(dirname(sessionFile), storage.directory)) {
 				throw new Error("Select a session from the current project.");
 			}
 			const { resources, assertDispatchAllowed } = await createResources(cwd, sessionManager, storage.assertActive);
@@ -116,12 +139,14 @@ export async function startOpenFrost(args: string[]): Promise<void> {
 			});
 			return { ...created, services, diagnostics: [] };
 		};
-		const runtime = await createAgentSessionRuntime(createRuntime, {
-			cwd,
-			agentDir,
-			sessionManager,
-			sessionDurability: persistence,
-		});
+		const runtime = await withProjectStorageError(agentDir, () =>
+			createAgentSessionRuntime(createRuntime, {
+				cwd,
+				agentDir,
+				sessionManager,
+				sessionDurability: persistence,
+			}),
+		);
 		initTheme("dark", false);
 		const tui = new InteractiveMode(runtime, {
 			startupDiagnostics: diagnostics,
@@ -146,7 +171,7 @@ export async function startOpenFrost(args: string[]): Promise<void> {
 		});
 		const lostLease = Promise.withResolvers<never>();
 		const unsubscribe = storage.onCompromised(() => {
-			lostLease.reject(new Error("Project access was lost. Reopen OpenFrost before continuing."));
+			lostLease.reject(new Error(LEASE_LOST_MESSAGE));
 		});
 		const onResume = () => {
 			// A process paused by the OS may have missed the lock heartbeat.
