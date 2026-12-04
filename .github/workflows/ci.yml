@@ -9,10 +9,46 @@ permissions:
   contents: read
 
 jobs:
+  rollback-installer:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: 4734e0244d46f8c0826b241acdc1f7a89ae36ca5
+          persist-credentials: false
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: "26.13.1"
+          cache: npm
+      - name: Reproduce the verified preview.2 installer
+        shell: bash
+        run: |
+          npm install --prefix "$RUNNER_TEMP/rollback-npm" --ignore-scripts --no-audit --no-save npm@12.2.3
+          export PATH="$RUNNER_TEMP/rollback-npm/node_modules/.bin:$PATH"
+          npm ci --ignore-scripts
+          mkdir -p .artifacts packages/ai/src/providers/data
+          npm pack @earendil-works/pi-ai@1.7.0 --ignore-scripts --pack-destination .artifacts
+          tar -xzf .artifacts/earendil-works-pi-ai-1.7.0.tgz -C packages/ai/src/providers/data --strip-components 4 package/dist/providers/data
+          npm run build:offline
+          stage=$(node scripts/stage-openfrost-preview.mjs)
+          npm pack "$stage" --pack-destination .artifacts --ignore-scripts
+          sha256sum --check <<'CHECKSUM'
+          57cc3907cbc3115a8be7cbd4ec5b593fa6eeeffc98e22b2dfb5c5667fabc787f  .artifacts/openfrost-preview-0.1.0-preview.2.tgz
+          CHECKSUM
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: openfrost-preview-rollback-installer
+          path: .artifacts/openfrost-preview-0.1.0-preview.2.tgz
+          if-no-files-found: error
+          include-hidden-files: true
+
   checks:
+    needs: rollback-installer
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
         with:
           node-version: "26"
@@ -51,13 +87,14 @@ jobs:
           $archivePath = (Resolve-Path (Join-Path '.artifacts' $archive)).Path
           $archiveHash = (Get-FileHash -Path $archivePath -Algorithm SHA256).Hash.ToLowerInvariant()
           Write-Host "Artifact: $archive sha256=$archiveHash"
+          "OPENFROST_PREVIEW_ARCHIVE=$archivePath" >> $env:GITHUB_ENV
           $prefix = Join-Path $env:RUNNER_TEMP 'openfrost-preview'
           New-Item -ItemType Directory -Force $prefix | Out-Null
           npm install --prefix $prefix --ignore-scripts --no-audit --no-save $archivePath
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           node (Join-Path $prefix 'node_modules/openfrost-preview/dist/bundle/openfrost-preview.js') --version
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-      - name: Verify installed preview under ConPTY
+      - name: Prepare ConPTY for installed preview verification
         shell: pwsh
         run: |
           $nodeVer = node -v
@@ -65,7 +102,6 @@ jobs:
           $nodeArch = node -p 'process.arch'
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Write-Host "Runner: $([System.Environment]::OSVersion.VersionString) ($env:PROCESSOR_ARCHITECTURE) | Node $nodeVer ($nodeArch)"
-          $bundle = Join-Path $env:RUNNER_TEMP 'openfrost-preview/node_modules/openfrost-preview/dist/bundle/openfrost-preview.js'
           $ptyPrefix = Join-Path $env:RUNNER_TEMP 'openfrost-preview-pty'
           New-Item -ItemType Directory -Force $ptyPrefix | Out-Null
           npm install --prefix $ptyPrefix --ignore-scripts --no-audit --no-save node-pty@1.1.0
@@ -75,5 +111,29 @@ jobs:
           if (-not (Test-Path (Join-Path $prebuildDir 'conpty.node')) -or -not (Test-Path (Join-Path $prebuildDir 'conpty_console_list.node'))) {
             throw "Missing win32 prebuilt native modules in $prebuildDir"
           }
+      - name: Measure installed preview latency under ConPTY
+        shell: pwsh
+        run: |
+          $bundle = Join-Path $env:RUNNER_TEMP 'openfrost-preview/node_modules/openfrost-preview/dist/bundle/openfrost-preview.js'
+          $ptyDir = Join-Path $env:RUNNER_TEMP 'openfrost-preview-pty/node_modules/node-pty'
+          node scripts/openfrost-preview-latency.mjs $bundle $ptyDir
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Download the verified rollback installer
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: openfrost-preview-rollback-installer
+          path: .artifacts/rollback
+      - name: Rehearse upgrade and rollback under ConPTY
+        shell: pwsh
+        run: |
+          $prior = (Resolve-Path '.artifacts/rollback/openfrost-preview-0.1.0-preview.2.tgz').Path
+          $ptyDir = Join-Path $env:RUNNER_TEMP 'openfrost-preview-pty/node_modules/node-pty'
+          npm exec -- node scripts/openfrost-preview-rollback.mjs $prior $env:OPENFROST_PREVIEW_ARCHIVE $ptyDir
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Verify installed preview under ConPTY
+        shell: pwsh
+        run: |
+          $bundle = Join-Path $env:RUNNER_TEMP 'openfrost-preview/node_modules/openfrost-preview/dist/bundle/openfrost-preview.js'
+          $ptyDir = Join-Path $env:RUNNER_TEMP 'openfrost-preview-pty/node_modules/node-pty'
           node scripts/openfrost-preview-smoke.mjs $bundle $ptyDir --scenario all
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

@@ -78,7 +78,7 @@ function parseCli(argv) {
 	};
 }
 
-function requestText(body) {
+export function requestText(body) {
 	return body.messages.flatMap(({ content }) =>
 		typeof content === "string" ? [content] : (content ?? []).map(({ text }) => text),
 	);
@@ -91,7 +91,7 @@ function lastUserPrompt(body) {
 	return (user.content ?? []).map((part) => part.text ?? "").join("\n");
 }
 
-function projectSessions(homeDir, dir) {
+export function projectSessions(homeDir, dir) {
 	const dirPath = join(homeDir, "projects", projectIdFor(dir));
 	if (!existsSync(dirPath)) return [];
 	return readdirSync(dirPath)
@@ -121,7 +121,7 @@ function assertExcludesAll(haystack, needles, label) {
 	for (const needle of needles) assert(!haystack.includes(needle), `${label}: unexpected ${JSON.stringify(needle)}`);
 }
 
-async function until(predicate, label, state, timeout = 12000) {
+export async function until(predicate, label, state, timeout = 12000) {
 	const start = performance.now();
 	while (!predicate()) {
 		if (performance.now() - start > timeout || state?.exit) {
@@ -132,22 +132,22 @@ async function until(predicate, label, state, timeout = 12000) {
 	console.log(`${label} (${Math.round(performance.now() - start)} ms)`);
 }
 
-async function send(state, text) {
+export async function send(state, text) {
 	state.pty.write(`\x1b[200~${text}\x1b[201~`);
 	await delay(40);
 	state.pty.write("\r");
 }
 
 const clear = (state) => state.pty.write("\x03");
-const watch = (state, marker, timeout) => until(() => state.raw.includes(marker), marker, state, timeout);
+export const watch = (state, marker, timeout) => until(() => state.raw.includes(marker), marker, state, timeout);
 
-async function quit(state) {
+export async function quit(state) {
 	await send(state, "/quit");
 	await until(() => state.exit !== undefined, "Clean exit", state);
 	assert.equal(state.exit.exitCode, 0);
 }
 
-function writeSseChunk(res, turn, delta, finish_reason = null) {
+export function writeSseChunk(res, turn, delta, finish_reason = null) {
 	res.write(
 		`data: ${JSON.stringify({
 			id: `fixture-${turn}`,
@@ -159,7 +159,7 @@ function writeSseChunk(res, turn, delta, finish_reason = null) {
 	);
 }
 
-async function sendStreamResponse(res, turn, { delayMs = 650, answer = "ANSWER_COMPLETE" } = {}) {
+export async function sendStreamResponse(res, turn, { delayMs = 650, answer = "ANSWER_COMPLETE" } = {}) {
 	res.writeHead(200, { "Content-Type": "text/event-stream" });
 	writeSseChunk(res, turn, { role: "assistant", content: `STREAM_${turn} ` });
 	await delay(delayMs);
@@ -169,7 +169,7 @@ async function sendStreamResponse(res, turn, { delayMs = 650, answer = "ANSWER_C
 	res.end("data: [DONE]\n\n");
 }
 
-function sendHeartbeatStream(res, turn, onClose) {
+export function sendHeartbeatStream(res, turn, onClose) {
 	res.writeHead(200, { "Content-Type": "text/event-stream" });
 	writeSseChunk(res, turn, { role: "assistant", content: `STREAM_${turn} ` });
 	const heartbeat = setInterval(() => {
@@ -294,7 +294,7 @@ function canEnforceReadonlyDir(dir) {
 	}
 }
 
-async function withScenario(name, spawnPty, entry, run) {
+export async function withScenario(name, spawnPty, entry, run) {
 	console.log(`\n=== Scenario: ${name} ===`);
 	const root = mkdtempSync(join(tmpdir(), `openfrost-smoke-${name}-`));
 	const home = join(root, "preview");

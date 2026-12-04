@@ -71,6 +71,45 @@ they could affect terminal rendering. The approved model request includes the
 outcome and its provenance. Sessions containing recalled context ask before
 sharing that history with a different provider or endpoint.
 
+## Switch versions or roll back on Windows
+
+Keep the installer for each build you use. The CI artifact
+`openfrost-preview-rollback-installer` contains the earlier preview.2 tarball.
+CI rebuilds it from commit `4734e0244d46f8c0826b241acdc1f7a89ae36ca5` and
+checks it against the checksum from the earlier rehearsal.
+
+Quit all OpenFrost sessions before replacing the installation. From PowerShell,
+set `$installer` to the earlier tarball and make a timestamped copy of the
+preview home before changing versions. Use the same npm prefix you installed
+into and keep the same working directory and preview home when reopening a
+session.
+
+```powershell
+$installer = (Resolve-Path 'openfrost-preview-0.1.0-preview.2.tgz').Path
+$expected = '57cc3907cbc3115a8be7cbd4ec5b593fa6eeeffc98e22b2dfb5c5667fabc787f'
+if ((Get-FileHash $installer -Algorithm SHA256).Hash -ne $expected) {
+    throw 'Unexpected preview.2 installer checksum.'
+}
+$previewHome = if ($env:OPENFROST_PREVIEW_HOME) {
+    $env:OPENFROST_PREVIEW_HOME
+} else {
+    Join-Path $HOME '.openfrost-preview'
+}
+$backup = "${previewHome}.backup-$(Get-Date -Format 'yyyyMMdd-HHmmss')"
+Copy-Item -LiteralPath $previewHome -Destination $backup -Recurse -ErrorAction Stop
+npm install -g --ignore-scripts $installer
+if ($LASTEXITCODE -ne 0) { throw 'OpenFrost install failed.' }
+openfrost-preview --version
+```
+
+From the original project directory, use `/resume` to find the session and
+check that the last saved answer is present. If the earlier build cannot open
+the session safely, quit and reinstall the newer tarball using the same npm
+prefix. Keep the current preview home and its backup so turns saved after
+switching versions remain available. To upgrade again, verify the newer
+tarball's checksum against its build record and install it with the same npm
+command.
+
 ## Verify the package
 
 The [CI workflow](../.github/workflows/ci.yml) lists the workspace checks and

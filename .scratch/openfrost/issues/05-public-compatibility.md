@@ -22,4 +22,16 @@ Tested `47db8524b` on Omarchy Linux x86_64, kernel `7.3.6-11-omarchy`, Node `26.
 
 At `facb50bd7` the clean-prefix installed candidate passed all five loopback scenarios under ConPTY: core, recall, skills, reuse and recovery. The runner used Windows NT 10.0.26100.0 AMD64, Node `26.14.0` x64 and `node-pty@1.1.0`. The tarball had SHA-256 `c6dbcd516e6fcc5652ba33fa246e4207a1baf966f40733afb56cf42e09976c9a`. [Windows CI log](https://github.com/ParasRana1729/openfrost/actions/runs/47323868776/job/145009917887)
 
-The Windows live-provider, rollback and latency checks, the current candidate's repeated crash-boundary and storage-fault matrix, and public rollout remain open.
+The Windows CI job measures ConPTY latency on the installed candidate and
+rehearses a same-prefix install of preview.2, upgrade, downgrade and re-upgrade.
+The rollback input is the exact tarball from the earlier Linux rehearsal,
+reproduced from pinned source and verified by SHA-256. The job logs the artifact
+hashes, runner details, raw timing samples, p95 values and round-trip outcome.
+See the [Windows switching and rollback instructions](../../../docs/openfrost-core-preview.md#switch-versions-or-roll-back-on-windows).
+
+Hosted Windows timing and rollback evidence is pending for these steps. The
+Windows live-provider check requires a trusted Windows session with a configured
+credential. Use a fresh preview home there to save a live answer, reopen it
+with `/resume`, then confirm a live follow-up uses the restored context. The
+current candidate's repeated crash-boundary and storage-fault matrix and public
+rollout also remain open.
