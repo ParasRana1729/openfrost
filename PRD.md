@@ -48,7 +48,7 @@ After trying a saved answer, the developer runs `/verify-outcome`, describes wha
 - **Recall.** Search active project history locally and read-only, up to 256 recent sessions and 16 MiB of reads. Offer at most one user-confirmed outcome tied to a saved turn, assistant answer, and matching source fingerprint. Opening the excerpt is local. Approval sends the displayed outcome summary and provenance.
 - **Recording.** Save one explicitly confirmed outcome per eligible turn. The latest user turn must have a durable saved answer. Store the user's result and pasted evidence with a fingerprint in the session transcript. Recording and drafting run locally. The evidence excerpt stays in local storage, and later sharing follows the recall and skill consent flow.
 - **Skill lifecycle.** Draft outside the execution loop. Processing the same outcome twice produces one draft. A declined draft stays inactive. A proposed update leaves the approved version in force until review. Changed prerequisites require verification before reuse. Disabled versions leave retrieval. Forgetting an outcome excludes it from future learning. Any search index must be rebuildable from the authoritative records.
-- **Pi foundation.** Start from Pi v1.7.0 at `fb0fe823539f6d04850f6e34748c01f01f212e1f`. Reuse its editor, renderer, session picker, agent loop, and provider interfaces. Preserve source history and license notices. Each change to inherited behavior needs a reason and a regression test. Adopt upstream changes on OpenFrost’s schedule and check release and session compatibility.
+- **Core runtime and compatibility.** Reuse the core terminal editor, renderer, session picker, agent loop, and provider interfaces. Preserve license notices. Each change to core behavior needs a reason and a regression test, and releases must verify session compatibility.
 
 ## Testing Decisions
 
@@ -73,7 +73,7 @@ The core accepts text through the composer. The earlier file-attachment workflow
 
 | Milestone | Exit decision |
 | --- | --- |
-| 0 · Establish the fork | Run the pinned Pi baseline and establish a separate preview command, data home, and release channel. |
+| 0 · Establish the preview | Establish the preview command, isolated data home, and release channel. |
 | 1 · Prove the core | Demonstrate durable turns, interruption, recovery, and provider denial through the packaged command. |
 | 2 · Accept the core for learning development | The founder reviews the core and records a go or hold decision. Public release has its own production gates. |
 | 3 · Prove project learning | Demonstrate scoped recall first, then automatic drafting, approved reuse, and owner controls. Compare the same recurring tasks with learning enabled and disabled. |

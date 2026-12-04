@@ -1,8 +1,7 @@
 # OpenFrost
 
 OpenFrost is an independent personal terminal agent for work across your
-projects. Its codebase started from
-[Pi v1.7.0](https://github.com/earendil-works/pi/tree/fb0fe823539f6d04850f6e34748c01f01f212e1f).
+projects.
 
 ## Documentation
 
@@ -33,4 +32,4 @@ Read [AGENTS.md](AGENTS.md) for repository guidance,
 [CONTRIBUTING.md](CONTRIBUTING.md) for the pull request workflow, and the
 [core preview guide](docs/openfrost-core-preview.md) for build and verification
 commands. See [SECURITY.md](SECURITY.md) for private vulnerability reporting.
-Upstream attribution and terms are in [LICENSE](LICENSE).
+License terms and copyright notices are in [LICENSE](LICENSE).

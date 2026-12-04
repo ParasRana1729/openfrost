@@ -2,10 +2,9 @@
 
 /**
  * Validates lockstep versions for published packages, then synchronizes
- * exact internal dependency versions in all workspace packages, including private ones,
- * and in the apps next to the packages directory (`apps/*`, never published).
- * Only dependencies on published packages are rewritten: private packages, such as the
- * fixtures in Chord's examples, are referenced by path or git URL and must stay that way.
+ * exact internal dependency versions in all workspace packages, including private ones.
+ * Only dependencies on published packages are rewritten: private packages, such as
+ * example fixtures, are referenced by path or git URL and must stay that way.
  */
 
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
@@ -28,9 +27,6 @@ const workspacePackages = readManifests(
 		(directory) => !GENERATED_PACKAGE_SUFFIXES.some((suffix) => directory.endsWith(suffix)),
 	),
 );
-// Apps pin the workspace packages exactly too; stale pins would make npm install them from the registry.
-const appRoot = join(dirname(packageRoot), "apps");
-const appPackages = existsSync(appRoot) ? readManifests(findPackageDirectories(appRoot)) : [];
 // Not a filter over workspacePackages: that walk also finds leftover build output, such as
 // packages/coding-agent/binaries/<platform>, which holds non-private copies of a package's manifest.
 const publishedPackages = readManifests(getPublicWorkspacePackages(packageRoot).map(({ directory }) => directory));
@@ -55,7 +51,7 @@ console.log("\nAll non-private packages are at the same version (lockstep).");
 
 let totalUpdates = 0;
 const updatedPackages = new Set();
-for (const pkg of [...workspacePackages, ...appPackages]) {
+for (const pkg of workspacePackages) {
 	for (const dependencyType of ["dependencies", "devDependencies", "optionalDependencies"]) {
 		const dependencies = pkg.data[dependencyType];
 		if (!dependencies) {

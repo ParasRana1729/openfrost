@@ -44,8 +44,12 @@ await withScenario("rollback", spawn, undefined, async ({ root, home, launch, cl
 		npm("install", "--global", "--prefix", prefix, "--no-audit", "--no-fund", "--ignore-scripts", archive);
 		const { version } = JSON.parse(readFileSync(join(packageDir, "package.json"), "utf8"));
 		const reported = execFileSync(process.execPath, [entry, "--version"], { encoding: "utf8", cwd: project }).trim();
-		assert(reported.startsWith(`OpenFrost ${version} · Pi `), reported);
-		if (archive === prior) assert.equal(version, "0.1.0-preview.2");
+		if (archive === prior) {
+			assert.equal(version, "0.1.0-preview.2");
+			assert(reported.startsWith(`OpenFrost ${version} · Pi `), reported);
+		} else {
+			assert.equal(reported, `OpenFrost ${version}`);
+		}
 		const digest = sha256(entry);
 		console.log("Installed", version, "entry SHA-256", digest);
 		return digest;
