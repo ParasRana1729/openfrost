@@ -120,7 +120,7 @@ export type RecalledOutcome = {
 	source: { label: string; text: string; sha256: string };
 };
 
-interface QueryToken {
+export interface QueryToken {
 	token: string;
 	isIdentifier: boolean;
 }
@@ -137,6 +137,7 @@ export async function findVerifiedOutcome(
 	cwd: string,
 	query: string,
 	currentSessionId: string,
+	options?: { isExcluded?: (outcome: VerifiedOutcome) => boolean },
 ): Promise<RecalledOutcome | undefined> {
 	if (!sessionDir || !cwd || !query) return undefined;
 	const queryTokens = tokenizeQuery(query);
@@ -148,6 +149,7 @@ export async function findVerifiedOutcome(
 	let best: ScoredCandidate | undefined;
 
 	for (const outcome of outcomes) {
+		if (options?.isExcluded?.(outcome)) continue;
 		const scored = scoreOutcome(outcome, queryTokens);
 		if (!scored) continue;
 		if (!best || compareScoredCandidates(scored, best) < 0) {
@@ -179,7 +181,8 @@ function toRecalledOutcome(outcome: VerifiedOutcome): RecalledOutcome {
 	};
 }
 
-function tokenizeQuery(query: string): QueryToken[] {
+/** Extract normalized search tokens and identifier flags from a user query. */
+export function tokenizeQuery(query: string): QueryToken[] {
 	const byToken = new Map<string, QueryToken>();
 	const bounded = query.slice(0, MAX_QUERY_CHARS);
 
@@ -202,7 +205,8 @@ function tokenizeQuery(query: string): QueryToken[] {
 	return [...byToken.values()];
 }
 
-function tokenizeCandidateText(text: string): Set<string> {
+/** Extract normalized searchable tokens (including split identifier parts) from candidate text. */
+export function tokenizeCandidateText(text: string): Set<string> {
 	const tokens = new Set<string>();
 	const bounded = text.slice(0, MAX_INDEX_TEXT_CHARS);
 

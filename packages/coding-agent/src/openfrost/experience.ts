@@ -7,18 +7,28 @@ import type { SessionManager } from "../core/session-manager.ts";
 import { pathsEqual } from "../utils/paths.ts";
 import { findVerifiedOutcome, type RecalledOutcome, readVerifiedOutcome } from "./recall.ts";
 import {
+	type ApprovedSkillMatch,
 	approveSkillProposal,
 	declineSkillProposal,
+	findMatchingApprovedSkillFromStore,
+	formatAppliedSkill,
+	formatPrerequisiteChangeLines,
 	formatSkillInspection,
 	getActiveSkillVersion,
+	isOutcomeSuppressedBySkillStore,
+	markSkillPrerequisitesVerified,
 	type ProjectSkillStore,
+	readProjectSkillStore,
 	type SkillRecord,
+	sanitizeSkillText,
 	syncProjectSkills,
 } from "./skills.ts";
 import {
+	APPLIED_SKILL_TYPE,
 	CONSENT_REQUIRED_MESSAGE,
 	LEASE_LOST_MESSAGE,
 	LOCAL_RECALL_NOTICE,
+	LOCAL_SKILL_NOTICE,
 	lastTurnState,
 	RECALLED_OUTCOME_TYPE,
 	STORAGE_FAILED_MESSAGE,
@@ -27,6 +37,7 @@ import {
 
 const SHARE_RECALL = "Send with recalled outcome";
 const SKIP_RECALL = "Send without recalled outcome";
+const SKIP_SKILL = "Send without skill";
 const DISPLAY_OUTCOME_LIMIT = 600;
 
 function sessionStatus(session: SessionManager): string {
@@ -164,16 +175,26 @@ async function reviewSingleSkill(
 	}
 }
 
+export interface RegisterExperienceOptions {
+	learningEnabled?: boolean;
+}
+
 export function registerExperience(
 	pi: ExtensionAPI,
 	session: SessionManager,
 	assertLease: () => void,
+	options?: RegisterExperienceOptions,
 ): (model: Model<Api>) => void {
+	const learningEnabled = options?.learningEnabled ?? true;
 	const lifecycle = new TurnLifecycle(session, assertLease);
 	let turnUi: ExtensionUIContext | undefined;
 
 	pi.on("session_start", async (_event, ctx) => {
 		ctx.ui.setStatus("openfrost", sessionStatus(session));
+		if (!learningEnabled) {
+			ctx.ui.setStatus("openfrost-skills", "Learning disabled");
+			return;
+		}
 		const sessionDir = session.getSessionDir();
 		if (!sessionDir) return;
 		try {
@@ -242,6 +263,13 @@ export function registerExperience(
 	pi.registerCommand("skills", {
 		description: "Inspect and review project skill drafts",
 		handler: async (args, ctx) => {
+			if (!learningEnabled) {
+				ctx.ui.notify(
+					"Learning is disabled (--no-learning). Restart without --no-learning to manage project skills.",
+					"warning",
+				);
+				return;
+			}
 			if (!ctx.isIdle()) {
 				ctx.ui.notify("Wait for the current turn to settle.", "warning");
 				return;
@@ -309,6 +337,10 @@ export function registerExperience(
 		const text = typeof message.details === "string" ? message.details : LOCAL_RECALL_NOTICE;
 		return new Text(terminalEvidence(text), 1, 0);
 	});
+	pi.registerMessageRenderer(APPLIED_SKILL_TYPE, (message) => {
+		const text = typeof message.details === "string" ? message.details : LOCAL_SKILL_NOTICE;
+		return new Text(terminalEvidence(text), 1, 0);
+	});
 
 	pi.on("input", async (event, ctx) => {
 		const gate = lifecycle.checkInputGate(ctx.isIdle(), Boolean(event.streamingBehavior));
@@ -329,6 +361,8 @@ export function registerExperience(
 		const model = ctx.model;
 		const preparation = lifecycle.beginPreparation(model);
 		let recall: string | undefined;
+		let skill: string | undefined;
+		let activeSkillStatus: string | undefined;
 		try {
 			const url = URL.parse(model.baseUrl);
 			const endpoint = url ? ` (${url.origin}${url.pathname})` : "";
@@ -337,34 +371,116 @@ export function registerExperience(
 				preparation.newlyApproved.length > 0 &&
 				!(await ctx.ui.confirm(
 					"Share session history?",
-					`This session contains previously attached or recalled evidence. Send the conversation to ${target}? Decline to keep the draft, or use /new to start a fresh session.`,
+					`This session contains previously attached, recalled, or skill evidence. Send the conversation to ${target}? Decline to keep the draft, or use /new to start a fresh session.`,
 				))
 			) {
 				ctx.ui.setEditorText(event.text);
 				return { action: "handled" };
 			}
-			const outcome = await findVerifiedOutcome(
-				session.getSessionDir(),
-				ctx.cwd,
-				event.text,
-				session.getSessionId(),
-			);
-			if (outcome) {
-				const content = formatRecall(outcome);
-				if (!preparation.alreadyRecalled(content)) {
-					const choice = await ctx.ui.select(
-						`Share recalled outcome?\nSend to ${target}\n\n${content}`,
-						[SHARE_RECALL, SKIP_RECALL],
-						{ blockedKind: "permission" },
-					);
-					if (choice === undefined) {
-						ctx.ui.setEditorText(event.text);
-						return { action: "handled" };
+			if (learningEnabled) {
+				const sessionDir = session.getSessionDir();
+				let store: ProjectSkillStore | undefined;
+				let matchedSkill: ApprovedSkillMatch | undefined;
+				let skillStoreError: unknown;
+				try {
+					if (sessionDir) {
+						store = readProjectSkillStore(sessionDir, ctx.cwd);
+						matchedSkill = findMatchingApprovedSkillFromStore(store, event.text);
 					}
-					if (choice === SHARE_RECALL) recall = content;
+				} catch (error) {
+					skillStoreError = error;
+				}
+				if (skillStoreError) {
+					ctx.ui.setEditorText(event.text);
+					ctx.ui.notify(
+						skillStoreError instanceof Error ? skillStoreError.message : STORAGE_FAILED_MESSAGE,
+						"error",
+					);
+					return { action: "handled" };
+				}
+
+				if (matchedSkill) {
+					const skillContent = formatAppliedSkill(matchedSkill.skill, matchedSkill.activeVersion);
+					if (!preparation.alreadyAppliedSkill(skillContent)) {
+						const { skill: record, activeVersion, prerequisiteChange } = matchedSkill;
+						const sendWithSkill = `Send with skill v${activeVersion.version}`;
+						const disclosure = [
+							"Use approved project skill?",
+							`Send to ${target}`,
+							...(prerequisiteChange
+								? [
+										"Changed prerequisites require confirmation before reuse.",
+										...formatPrerequisiteChangeLines(prerequisiteChange),
+									]
+								: []),
+							"",
+							skillContent,
+						].join("\n");
+						const choice = await ctx.ui.select(disclosure, [sendWithSkill, SKIP_SKILL], {
+							blockedKind: "permission",
+						});
+						if (choice === undefined) {
+							ctx.ui.setEditorText(event.text);
+							return { action: "handled" };
+						}
+						if (choice === sendWithSkill) {
+							if (prerequisiteChange) {
+								const confirmBody = [
+									`Skill "${sanitizeSkillText(activeVersion.procedure.title)}" (v${activeVersion.version}) has changed prerequisites:`,
+									...formatPrerequisiteChangeLines(prerequisiteChange),
+									"",
+									"Current prerequisites:",
+									...activeVersion.procedure.prerequisites.map((item) => `- ${sanitizeSkillText(item)}`),
+									"",
+									"Confirm these prerequisites hold before reusing this skill?",
+								].join("\n");
+								if (!(await ctx.ui.confirm("Confirm changed prerequisites?", confirmBody))) {
+									ctx.ui.setEditorText(event.text);
+									return { action: "handled" };
+								}
+							}
+							try {
+								markSkillPrerequisitesVerified(
+									sessionDir,
+									ctx.cwd,
+									record.skillId,
+									activeVersion.version,
+									assertLease,
+								);
+							} catch (error) {
+								ctx.ui.setEditorText(event.text);
+								ctx.ui.notify(error instanceof Error ? error.message : STORAGE_FAILED_MESSAGE, "error");
+								return { action: "handled" };
+							}
+							skill = skillContent;
+							activeSkillStatus = `Active skill: v${activeVersion.version} (${record.skillId})`;
+						}
+					}
+				} else {
+					const outcome = await findVerifiedOutcome(sessionDir, ctx.cwd, event.text, session.getSessionId(), {
+						isExcluded: store ? (candidate) => isOutcomeSuppressedBySkillStore(store, candidate) : undefined,
+					});
+					if (outcome) {
+						const content = formatRecall(outcome);
+						if (!preparation.alreadyRecalled(content)) {
+							const choice = await ctx.ui.select(
+								`Share recalled outcome?\nSend to ${target}\n\n${content}`,
+								[SHARE_RECALL, SKIP_RECALL],
+								{ blockedKind: "permission" },
+							);
+							if (choice === undefined) {
+								ctx.ui.setEditorText(event.text);
+								return { action: "handled" };
+							}
+							if (choice === SHARE_RECALL) recall = content;
+						}
+					}
 				}
 			}
-			lifecycle.commitPreparation(preparation, event.text, recall);
+			lifecycle.commitPreparation(preparation, event.text, recall, skill);
+			if (activeSkillStatus) {
+				ctx.ui.setStatus("openfrost-skills", activeSkillStatus);
+			}
 			turnUi = ctx.ui;
 		} catch {
 			ctx.ui.setEditorText(event.text);
@@ -415,6 +531,13 @@ export function registerExperience(
 					}
 					if (settlement.turnId) {
 						ctx.ui.setStatus("openfrost", `Last turn: ${settlement.status}`);
+					}
+					if (learningEnabled && session.getSessionDir()) {
+						try {
+							updateSkillStatus(ctx.ui, readProjectSkillStore(session.getSessionDir(), ctx.cwd));
+						} catch {
+							// Leave prior skill status untouched if storage cannot be read after settlement.
+						}
 					}
 			}
 		} finally {

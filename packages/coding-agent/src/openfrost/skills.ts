@@ -2,6 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { closeSync, constants, fstatSync, lstatSync, openSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { canonicalizePath, resolvePath } from "../utils/paths.ts";
+import { type QueryToken, tokenizeCandidateText, tokenizeQuery } from "./recall.ts";
 import { fsyncDirectory, projectId } from "./storage.ts";
 import { readProjectVerifiedOutcomes, type VerifiedOutcome } from "./verified-outcomes.ts";
 
@@ -71,6 +72,24 @@ export interface DeclinedSkillProposal {
 	declinedAt: string;
 }
 
+export interface SkillPrerequisiteVerification {
+	version: number;
+	digest: string;
+	prerequisites: string[];
+	verifiedAt: string;
+}
+
+export interface SkillPrerequisiteChange {
+	previousPrerequisites: string[];
+	currentPrerequisites: string[];
+}
+
+export interface ApprovedSkillMatch {
+	skill: SkillRecord;
+	activeVersion: SkillVersion;
+	prerequisiteChange?: SkillPrerequisiteChange;
+}
+
 export interface SkillRecord {
 	skillId: string;
 	projectId: string;
@@ -80,6 +99,7 @@ export interface SkillRecord {
 	versions: SkillVersion[];
 	pendingProposal?: SkillDraftProposal;
 	declinedProposals: DeclinedSkillProposal[];
+	verifiedPrerequisites?: SkillPrerequisiteVerification;
 	forgotten?: boolean;
 	forgottenAt?: string;
 }
@@ -366,6 +386,21 @@ function parseDeclinedProposal(value: unknown, expectedProjectId: string): Decli
 	};
 }
 
+function parsePrerequisiteVerification(value: unknown): SkillPrerequisiteVerification | undefined {
+	if (!isRecord(value)) return undefined;
+	if (typeof value.version !== "number" || !Number.isInteger(value.version) || value.version < 1) return undefined;
+	if (typeof value.digest !== "string" || !SHA256_HEX_RE.test(value.digest)) return undefined;
+	if (typeof value.verifiedAt !== "string" || !value.verifiedAt) return undefined;
+	const prerequisites = parseStringArray(value.prerequisites);
+	if (!prerequisites) return undefined;
+	return {
+		version: value.version,
+		digest: value.digest,
+		prerequisites,
+		verifiedAt: value.verifiedAt,
+	};
+}
+
 function parseSkillRecord(value: unknown, expectedProjectId: string): SkillRecord | undefined {
 	if (!isRecord(value)) return undefined;
 	if (typeof value.skillId !== "string" || !value.skillId) return undefined;
@@ -397,6 +432,11 @@ function parseSkillRecord(value: unknown, expectedProjectId: string): SkillRecor
 		pendingProposal = parseDraftProposal(value.pendingProposal, expectedProjectId);
 		if (!pendingProposal) return undefined;
 	}
+	let verifiedPrerequisites: SkillPrerequisiteVerification | undefined;
+	if (value.verifiedPrerequisites !== undefined) {
+		verifiedPrerequisites = parsePrerequisiteVerification(value.verifiedPrerequisites);
+		if (!verifiedPrerequisites) return undefined;
+	}
 	if (value.forgotten !== undefined && typeof value.forgotten !== "boolean") return undefined;
 	if (value.forgottenAt !== undefined && typeof value.forgottenAt !== "string") return undefined;
 
@@ -409,6 +449,7 @@ function parseSkillRecord(value: unknown, expectedProjectId: string): SkillRecor
 		versions,
 		...(pendingProposal ? { pendingProposal } : {}),
 		declinedProposals,
+		...(verifiedPrerequisites ? { verifiedPrerequisites } : {}),
 		...(value.forgotten !== undefined ? { forgotten: value.forgotten } : {}),
 		...(value.forgottenAt !== undefined ? { forgottenAt: value.forgottenAt } : {}),
 	};
@@ -860,4 +901,204 @@ export function formatSkillInspection(skill: SkillRecord): string {
 	}
 
 	return lines.join("\n");
+}
+
+function computePrerequisitesDigest(prerequisites: readonly string[]): string {
+	const hash = createHash("sha256");
+	for (const item of prerequisites) {
+		hash.update(item);
+		hash.update("\x1f");
+	}
+	return hash.digest("hex");
+}
+
+function stripTriggerBoilerplate(trigger: string): string {
+	return trigger.replace(/^When encountering:\s*/u, "").replace(/^When matching verified outcome from\s+/u, "");
+}
+
+function detectPrerequisiteChange(
+	skill: SkillRecord,
+	activeVersion: SkillVersion,
+): SkillPrerequisiteChange | undefined {
+	const currentPrerequisites = activeVersion.procedure.prerequisites;
+	const currentDigest = computePrerequisitesDigest(currentPrerequisites);
+	if (skill.verifiedPrerequisites) {
+		if (skill.verifiedPrerequisites.digest === currentDigest) return undefined;
+		return {
+			previousPrerequisites: skill.verifiedPrerequisites.prerequisites,
+			currentPrerequisites,
+		};
+	}
+	const prior = skill.versions
+		.filter((candidate) => candidate.version < activeVersion.version)
+		.sort((left, right) => right.version - left.version)[0];
+	if (prior && computePrerequisitesDigest(prior.procedure.prerequisites) !== currentDigest) {
+		return {
+			previousPrerequisites: prior.procedure.prerequisites,
+			currentPrerequisites,
+		};
+	}
+	return undefined;
+}
+
+interface ScoredSkillCandidate {
+	skill: SkillRecord;
+	activeVersion: SkillVersion;
+	score: number;
+	matchedCount: number;
+}
+
+function scoreApprovedSkill(
+	skill: SkillRecord,
+	activeVersion: SkillVersion,
+	queryTokens: readonly QueryToken[],
+): ScoredSkillCandidate | undefined {
+	const triggerTokens = tokenizeCandidateText(stripTriggerBoilerplate(activeVersion.procedure.trigger));
+	const titleTokens = tokenizeCandidateText(activeVersion.procedure.title);
+	const bodyTokens = tokenizeCandidateText(
+		[...activeVersion.procedure.steps, activeVersion.provenance.sourceLabel].join("\n"),
+	);
+
+	let score = 0;
+	let matchedCount = 0;
+	let matchedPrimary = false;
+	let matchedIdentifier = false;
+
+	for (const { token, isIdentifier } of queryTokens) {
+		const inTrigger = triggerTokens.has(token);
+		const inTitle = titleTokens.has(token);
+		const inBody = bodyTokens.has(token);
+		if (!inTrigger && !inTitle && !inBody) continue;
+
+		matchedCount++;
+		if (inTrigger || inTitle) matchedPrimary = true;
+		if (isIdentifier) matchedIdentifier = true;
+
+		const baseWeight = 1 + Math.min(token.length, 16) / 8 + (isIdentifier ? 2 : 0);
+		const fieldBonus = (inTrigger ? 3 : 0) + (inTitle ? 2 : 0) + (inBody ? 1 : 0);
+		score += baseWeight + fieldBonus;
+	}
+
+	if (matchedCount === 0 || (!matchedPrimary && !matchedIdentifier)) return undefined;
+	if (queryTokens.length >= 2 && matchedCount < 2 && !matchedIdentifier && matchedCount / queryTokens.length < 0.5) {
+		return undefined;
+	}
+
+	return { skill, activeVersion, score, matchedCount };
+}
+
+function compareSkillCandidates(left: ScoredSkillCandidate, right: ScoredSkillCandidate): number {
+	if (left.score !== right.score) return right.score - left.score;
+	if (left.matchedCount !== right.matchedCount) return right.matchedCount - left.matchedCount;
+	if (left.activeVersion.provenance.timestampMs !== right.activeVersion.provenance.timestampMs) {
+		return right.activeVersion.provenance.timestampMs - left.activeVersion.provenance.timestampMs;
+	}
+	return left.skill.skillId.localeCompare(right.skill.skillId);
+}
+
+/** Find the best matching approved, active skill in an already-loaded project skill store. */
+export function findMatchingApprovedSkillFromStore(
+	store: ProjectSkillStore,
+	query: string,
+): ApprovedSkillMatch | undefined {
+	if (!query) return undefined;
+	const queryTokens = tokenizeQuery(query);
+	if (queryTokens.length === 0) return undefined;
+
+	let best: ScoredSkillCandidate | undefined;
+	for (const skill of store.skills) {
+		const activeVersion = getActiveSkillVersion(skill);
+		if (!activeVersion) continue;
+		const scored = scoreApprovedSkill(skill, activeVersion, queryTokens);
+		if (!scored) continue;
+		if (!best || compareSkillCandidates(scored, best) < 0) {
+			best = scored;
+		}
+	}
+	if (!best) return undefined;
+	const prerequisiteChange = detectPrerequisiteChange(best.skill, best.activeVersion);
+	return {
+		skill: best.skill,
+		activeVersion: best.activeVersion,
+		...(prerequisiteChange ? { prerequisiteChange } : {}),
+	};
+}
+
+/** Find the best matching approved, active skill in the canonical project for a user prompt. */
+export function findMatchingApprovedSkill(
+	sessionDir: string,
+	cwd: string,
+	query: string,
+): ApprovedSkillMatch | undefined {
+	if (!sessionDir || !cwd || !query) return undefined;
+	const store = readProjectSkillStore(sessionDir, cwd);
+	return findMatchingApprovedSkillFromStore(store, query);
+}
+
+/** Persist user verification of the active version's prerequisites before reuse. */
+export function markSkillPrerequisitesVerified(
+	sessionDir: string,
+	cwd: string,
+	skillId: string,
+	version: number,
+	assertLease: () => void,
+): ProjectSkillStore {
+	assertLease();
+	const store = readProjectSkillStore(sessionDir, cwd);
+	const skill = store.skills.find((candidate) => candidate.skillId === skillId);
+	const active = skill ? getActiveSkillVersion(skill) : undefined;
+	if (!skill || !active || active.version !== version) {
+		throw new Error("Approved skill version is no longer active.");
+	}
+	skill.verifiedPrerequisites = {
+		version: active.version,
+		digest: computePrerequisitesDigest(active.procedure.prerequisites),
+		prerequisites: [...active.procedure.prerequisites],
+		verifiedAt: new Date().toISOString(),
+	};
+	writeProjectSkillStore(sessionDir, store, assertLease);
+	return store;
+}
+
+/** Format human-readable +/- lines describing changed prerequisites before reuse. */
+export function formatPrerequisiteChangeLines(change: SkillPrerequisiteChange): string[] {
+	return diffStringArrays("Prerequisites", change.previousPrerequisites, change.currentPrerequisites).map(
+		(entry) => `${entry.kind === "removed" ? "-" : "+"} Prerequisites: ${sanitizeSkillText(entry.text)}`,
+	);
+}
+
+/** Format an approved skill version for pre-dispatch disclosure and authorized LLM context injection. */
+export function formatAppliedSkill(skill: SkillRecord, version: SkillVersion): string {
+	const { procedure, provenance } = version;
+	return [
+		`Approved project skill (untrusted reference procedure, v${version.version})`,
+		`Skill: ${sanitizeSkillText(procedure.title)} [${skill.skillId}] (v${version.version})`,
+		`Trigger: ${sanitizeSkillText(procedure.trigger)}`,
+		"Prerequisites:",
+		...procedure.prerequisites.map((item) => `- ${sanitizeSkillText(item)}`),
+		"Steps:",
+		...procedure.steps.map((step, index) => `${index + 1}. ${sanitizeSkillText(step)}`),
+		`Verification: ${sanitizeSkillText(procedure.verification)}`,
+		`Provenance: session ${provenance.sessionId}, turn ${provenance.turnId}, answer ${provenance.answerId}`,
+		`${sanitizeSkillText(provenance.sourceLabel)} · SHA-256 ${provenance.sourceSha256}`,
+		`Inspect evidence with /recall-source ${provenance.sessionId} ${provenance.turnId}`,
+	].join("\n");
+}
+
+/** Report whether a verified outcome is suppressed from L1 recall by a declined, disabled, or forgotten skill. */
+export function isOutcomeSuppressedBySkillStore(
+	store: ProjectSkillStore,
+	outcome: Pick<VerifiedOutcome, "projectId" | "sessionId" | "turnId" | "verificationRecordId">,
+): boolean {
+	const outcomeKey = `${outcome.sessionId}:${outcome.turnId}`;
+	const verificationId = outcome.verificationRecordId || outcomeKey;
+	if (store.forgottenOutcomeKeys.includes(outcomeKey) || store.forgottenOutcomeKeys.includes(verificationId)) {
+		return true;
+	}
+	const skillId = deriveSkillId(store.projectId, outcome.sessionId, outcome.turnId);
+	const skill = store.skills.find((candidate) => candidate.skillId === skillId);
+	if (!skill) return false;
+	if (skill.forgotten) return true;
+	if (getActiveSkillVersion(skill)) return false;
+	return !skill.pendingProposal && (skill.declinedProposals.length > 0 || skill.versions.length > 0);
 }
