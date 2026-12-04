@@ -1,5 +1,11 @@
 # Changelog
 
+## [Unreleased]
+
+### Fixed
+
+- Fixed OpenFrost refusing to reopen a crashed Windows session when another process had reused the writer's process ID ([#79](https://github.com/ParasRana1729/openfrost/issues/79)).
+
 ## [1.7.0] - 2026-11-27
 
 ### New Features

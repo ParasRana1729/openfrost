@@ -37,16 +37,15 @@ Every prior acknowledged answer and all 20 post-commit answers survived. Reopeni
 
 At `facb50bd7` the clean-prefix installed candidate passed all five loopback scenarios under ConPTY: core, recall, skills, reuse and recovery. The runner used Windows NT 10.0.26100.0 AMD64, Node `26.14.0` x64 and `node-pty@1.1.0`. The tarball had SHA-256 `c6dbcd516e6fcc5652ba33fa246e4207a1baf966f40733afb56cf42e09976c9a`. [Windows CI log](https://github.com/ParasRana1729/openfrost/actions/runs/47323868776/job/145009917887)
 
-The Windows CI job measures ConPTY latency on the installed candidate and
+The opt-in Windows CI job measures ConPTY latency on the installed candidate and
 rehearses a same-prefix install of preview.2, upgrade, downgrade and re-upgrade.
-The rollback input is the exact tarball from the earlier Linux rehearsal,
-reproduced from pinned source and verified by SHA-256. The job logs the artifact
+The rollback input is rebuilt from pinned source and verified against the
+producing job's SHA-256 after transfer. The job logs the artifact
 hashes, runner details, raw timing samples, p95 values and round-trip outcome.
 The same job runs the repeated crash and injected storage-fault matrix.
 See the [Windows switching and rollback instructions](../../../docs/openfrost-core-preview.md#switch-versions-or-roll-back-on-windows).
 
-Hosted Windows timing, rollback and integrity evidence is pending. The Windows
-live-provider check requires a trusted Windows session with a configured
-credential. Use a fresh preview home there to save a live answer, reopen it
-with `/resume`, then confirm a live follow-up uses the restored context.
-Public rollout still depends on the release and learning gates above.
+The [Windows release rehearsal](../../../docs/openfrost-preview-verification.md#windows-release-rehearsal)
+records the main-branch smoke and local ConPTY results, artifact hashes and
+remaining release gates. A live turn and `/resume` follow-up on a trusted
+Windows session with a configured provider are still required.

@@ -182,6 +182,28 @@ describe("OpenFrost project storage lease and recovery", () => {
 			}
 		});
 
+		it.skipIf(process.platform !== "win32")("recovers a stale Windows lease after its PID is reused (#79)", () => {
+			const lease = openProjectStorage(homeDir, projectDir);
+			const lockDir = `${lease.directory}.lock`;
+			const token = readFileSync(join(lockDir, "owner"), "utf8");
+			lease.release();
+			expect(token).toMatch(/:openfrost-owner-[a-f0-9-]{36}$/);
+			mkdirSync(lockDir);
+			// The PID still resolves, but the previous process's pipe disappeared with it.
+			writeFileSync(
+				join(lockDir, "owner"),
+				token.replace(/[^:]+$/, "openfrost-owner-00000000-0000-0000-0000-000000000000"),
+			);
+			const staleTime = new Date(Date.now() - 20_000);
+			utimesSync(lockDir, staleTime, staleTime);
+			const recovered = openProjectStorage(homeDir, projectDir);
+			try {
+				expect(recovered.isActive()).toBe(true);
+			} finally {
+				recovered.release();
+			}
+		});
+
 		it("refuses to clean up a stale lock directory that contains unexpected user files", () => {
 			const storageDir = join(homeDir, "projects", projectId(projectDir));
 			mkdirSync(storageDir, { recursive: true });
