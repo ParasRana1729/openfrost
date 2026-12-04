@@ -1,8 +1,12 @@
-# OpenFrost PRD progress
+# OpenFrost progress
 
-**Current checkpoint** — The founder accepted core preview `0.1.0-preview.3` for learning-layer development on 4 December 2026 after confirming AMD Radeon Token Factory with `DeepSeek-V4-Flash` and `/resume` worked. Automated return visits passed. The other open production-readiness checks are tracked below.
+The founder accepted `0.1.0-preview.3` for learning-layer development on 4 December 2026. The installed Linux preview can recall existing verified outcomes within a project. Skill drafting and reuse are planned. Public release still requires verification on the platforms chosen for support.
 
-This tracker uses the requirement IDs and milestones from the [OpenFrost Pi Fork PRD](PRD.md) (founder review draft, 3 December 2026). Preview.3 merged at `581034539`. The preview guide records build instructions and test evidence for that checkpoint. [Core preview guide](docs/openfrost-core-preview.md) · [PR #68](https://github.com/ParasRana1729/openfrost/pull/68)
+This tracker uses the milestones, requirement IDs, and testing gates in
+[PRD.md](PRD.md). Current build, usage, and verification commands are in the
+[core preview guide](docs/openfrost-core-preview.md). Recorded test runs,
+checksums, latency measurements, and rehearsal results live in the
+[preview verification record](docs/openfrost-preview-verification.md).
 
 ## Milestones
 
@@ -10,33 +14,43 @@ This tracker uses the requirement IDs and milestones from the [OpenFrost Pi Fork
 | --- | --- | --- |
 | 0 · Establish the fork | Fork established | Pi v1.7.0 is pinned. The preview has a separate command and data home. Stock Pi streamed, canceled, and resumed under Windows ConPTY. Matched Linux PTY timings are recorded. |
 | 1 · Prove the core | Implemented | The packaged app supports project sessions, model turns, cancellation, and recovery. The C1–C6 matrix below tracks remaining production evidence. |
-| 2 · Core release candidate | Accepted by founder | The founder confirmed the installed model and session picker worked and approved starting the learning layer. |
-| 3 · Add the learning layer | L1 implemented | Fresh sessions can recall one verified outcome from the active project. L2 automatic skill drafts, L3 approved version reuse, L4 edit, disable, revert, and forget controls, and paired automated learning trials remain planned. |
-| 4 · Switch the public default | Planned | Publish supported combinations and switching instructions, retain a rollback artifact, and rehearse the rollback. |
+| 2 · Accept the core for learning development | Accepted by founder | The founder confirmed AMD Radeon Token Factory (`DeepSeek-V4-Flash`) and `/resume` worked, approved starting L1, and removed the manual attachment and outcome-entry workflow from the core. |
+| 3 · Prove project learning | L1 implemented | Fresh sessions can recall one verified outcome from the active project. L2 automatic skill drafts, L3 approved version reuse, L4 edit, disable, revert, and forget controls, and paired learning trials remain planned. |
+| 4 · Switch the public default | Planned | Close all production gates, publish supported combinations and switching instructions, retain a known-good installer, and rehearse rollback before changing the default. |
 
 ## Core requirements
 
 | ID | Verified so far | Remaining acceptance evidence |
 | --- | --- | --- |
-| C1 · Install and configure | Installed preview.3 on Windows and Linux. In a clean Linux fixture home, missing and rejected credentials preserved the draft and kept the fixture key out of terminal output and history. The current installed Linux candidate passed an AMD Radeon Token Factory turn in a fresh preview home. [Production verification](docs/openfrost-core-preview.md#production-checks-after-core-acceptance) | Record clean-account onboarding across the advertised platform combinations. |
-| C2 · Model turns | The packaged fixture streamed a response. The current candidate saved a live AMD answer and used the restored context in a live follow-up. [Production verification](docs/openfrost-core-preview.md#production-checks-after-core-acceptance) | Exercise direct questions and follow-ups across the advertised combinations. |
-| C3 · Keyboard and terminal behavior | The current Linux candidate passed Unicode and multiline paste, editing during resize, tmux scrollback and composer focus, plain-text status, and terminal restoration. Preview.3 passed earlier Windows resize and cancellation smoke. [Production verification](docs/openfrost-core-preview.md#production-checks-after-core-acceptance) | Repeat the current-candidate checks in the terminal emulators and platform combinations chosen for public support. |
-| C4 · Save, cancel, and recover | The current Linux candidate passed 20 forced exits at each of four applicable boundaries. Every prior acknowledged turn survived, reopening sent zero requests, and explicit retries created distinct turns. The package also passed concurrent-open rejection, cancellation, torn-tail backup, and header quarantine. [Production verification](docs/openfrost-core-preview.md#production-checks-after-core-acceptance) | Confirm applicable integrity checks for any additional advertised combination. The shipped preview has no tool-result boundary. |
-| C5 · Resume from project history | The founder confirmed `/resume` works. Six automated Hydrogen High visits recovered the intended conversation without replay or wrong-project history. [Automated return visits](docs/openfrost-core-preview.md#automated-return-visit-rehearsal) | Include history discovery and resume in the package checks for each advertised OS and terminal. |
-| C6 · Control context and failures | The Linux package verified project isolation, no ambient instructions or tools, provider-switch consent, provider failure guidance, and save failures for injected `ENOSPC` and `EROFS`. The packaged recovery scenario verified the 30-second timeout, retry with the retained draft, and actionable startup guidance for an unwritable preview home. [Linux verification](docs/openfrost-core-preview.md#linux-candidate-verification) · [Package scenarios](docs/openfrost-core-preview.md#verify-the-package) | Repeat the applicable package checks for each advertised platform and terminal. |
+| C1 · Install and configure | Installed preview.3 on Windows and Linux. In a clean Linux fixture home, missing and rejected credentials preserved the draft and kept the fixture key out of terminal output and history. The tested Linux candidate passed an AMD Radeon Token Factory turn in a fresh preview home. [Production verification](docs/openfrost-preview-verification.md#production-checks-after-core-acceptance) | Record clean-account onboarding across the advertised platform combinations. |
+| C2 · Model turns | The packaged fixture streamed a response. The tested Linux candidate saved a live AMD answer and used the restored context in a live follow-up. [Production verification](docs/openfrost-preview-verification.md#production-checks-after-core-acceptance) | Exercise direct questions and follow-ups across the advertised combinations. |
+| C3 · Keyboard and terminal behavior | The tested Linux candidate passed Unicode and multiline paste, editing during resize, tmux scrollback and composer focus, plain-text status, and terminal restoration. Preview.3 passed earlier Windows resize and cancellation smoke. [Production verification](docs/openfrost-preview-verification.md#production-checks-after-core-acceptance) | Repeat current-candidate checks in the terminal emulators and platform combinations chosen for public support. |
+| C4 · Save, cancel, and recover | The tested Linux candidate passed 20 forced exits at each of four applicable boundaries. Every prior acknowledged turn survived, reopening sent zero requests, and explicit retries created distinct turns. The package also passed concurrent-open rejection, cancellation, torn-tail backup, and header quarantine. [Production verification](docs/openfrost-preview-verification.md#production-checks-after-core-acceptance) | Confirm applicable integrity checks for any additional advertised combination, and add the tool-result boundary when tools are enabled. |
+| C5 · Resume from project history | The founder confirmed `/resume` works. Six automated Hydrogen High visits recovered the intended conversation without replay or wrong-project history. [Automated return visits](docs/openfrost-preview-verification.md#automated-return-visit-rehearsal) | Include history discovery, archiving, and resume in the package checks for each advertised OS and terminal. |
+| C6 · Control context and failures | The Linux package verified project isolation, no ambient instructions or tools, provider-switch consent, provider failure guidance, and save failures for injected `ENOSPC` and `EROFS`. The packaged recovery scenario verified the 30-second timeout, retry with the retained draft, and startup guidance for an unwritable preview home. [Linux verification](docs/openfrost-preview-verification.md#linux-candidate-verification) · [Package scenarios](docs/openfrost-core-preview.md#verify-the-package) | Repeat applicable package checks for each advertised platform and terminal. |
 
-## Acceptance and production-readiness checklist
+## Production gates
 
-- [ ] **Interactive response.** The candidate met all three PRD p95 targets on Linux PTY alongside stock Pi v1.7.0. Repeat for the advertised terminal combinations. [Linux PTY latency](docs/openfrost-core-preview.md#linux-pty-latency)
-- [x] **Session integrity.** The current installed Linux candidate passed all 80 forced exits with zero lost acknowledged turns and zero automatic replays. Torn-record recovery, concurrent-open rejection, and an injected disk-full error also passed. [Production verification](docs/openfrost-core-preview.md#production-checks-after-core-acceptance)
-- [ ] **Installation and compatibility.** Linux passed clean install, live AMD use and resume, a preview.2 ↔ preview.3 round trip, and terminal cleanup. Repeat interactive package checks for each advertised OS and terminal. [Production verification](docs/openfrost-core-preview.md#production-checks-after-core-acceptance)
-- [x] **Return visits.** Hydrogen High passed six of six automated visits on the installed Linux candidate, meeting the five-of-six target with zero unresolved session loss, wrong-session history, or unusable terminal states. [Automated return visits](docs/openfrost-core-preview.md#automated-return-visit-rehearsal)
-- [x] **Founder decision.** Accepted preview.3 as the basis for L1 on 4 December 2026. The founder confirmed that AMD Token Factory and `/resume` worked and chose to remove the manual attachment and outcome workflow from the core.
+These gates track public release readiness under the testing decisions in
+[PRD.md](PRD.md#testing-decisions).
 
-For each automated return visit, record the build, OS and terminal, task, whether the prior answer and relevant conversation were found unaided, and any fallback and its reason. Use the same fields when logging a failed visit. Update this tracker with the artifact version and verification link whenever a requirement advances.
+- [ ] **Interactive response (C3).** The tested Linux candidate met all three PRD p95 targets on Linux PTY alongside stock Pi v1.7.0. Repeat for the advertised terminal combinations. [Linux PTY latency](docs/openfrost-preview-verification.md#linux-pty-latency)
+- [x] **Session integrity (C4).** The tested Linux candidate passed all 80 forced exits with zero lost acknowledged turns and zero automatic replays. Torn-record recovery, concurrent-open rejection, and injected `ENOSPC` and `EROFS` errors also passed. [Production verification](docs/openfrost-preview-verification.md#production-checks-after-core-acceptance)
+- [ ] **Public compatibility (C1–C6).** Linux passed clean install, live AMD use and resume, a preview.2 and preview.3 round trip, and terminal cleanup. Repeat interactive package checks for each advertised OS and terminal, including a second OS family. [Production verification](docs/openfrost-preview-verification.md#production-checks-after-core-acceptance)
+- [x] **Return visits (C1, C2, C5).** Hydrogen High passed six of six automated visits on the tested Linux candidate, meeting the five-of-six target with zero unresolved session loss, wrong-session history, or unusable terminal states. [Automated return visits](docs/openfrost-preview-verification.md#automated-return-visit-rehearsal)
 
-## L1 project recall
+For each automated return visit, record the build, OS and terminal, task,
+whether the prior answer and relevant conversation were found unaided, and any
+fallback and its reason. Use the same fields when logging a failed visit. Update
+this tracker and the [preview verification record](docs/openfrost-preview-verification.md)
+whenever acceptance evidence changes.
 
-A normal prompt triggers a bounded, read-only lookup over the canonical project's active sessions. A result links an existing user-confirmed outcome to its saved turn, assistant answer, and matching source fingerprint. The dialog shows the result and model destination before sharing. The source command opens the original stored excerpt. [Recall workflow](docs/openfrost-core-preview.md#recall-an-earlier-result)
+## Learning requirements
 
-The installed Linux L1 candidate passed the loopback test. Two fresh sessions with the same `ERR_POOL_EXHAUSTED` prompt surfaced different verified fixes in their respective projects and opened the saved evidence. The fixture verified Escape, sending without recall, repeat prompts, provider-switch consent, and zero replay or history changes from the lookup. The previous preview reopened an L1 session and carried on without sending the recalled details. The workspace check and 38 focused tests passed.
+| ID | Status | Verified so far or remaining proof |
+| --- | --- | --- |
+| L1 · Project recall | Implemented | Fresh sessions run a bounded, read-only lookup over the canonical project's active sessions, display matching verified outcomes and source evidence before sharing, and open saved excerpts with `/recall-source`. The installed Linux L1 candidate passed the loopback test, workspace check, and 38 focused tests. [Recall workflow](docs/openfrost-core-preview.md#recall-an-earlier-result) · [L1 verification](docs/openfrost-preview-verification.md#l1-project-recall-verification) |
+| L2 · Draft reusable skill | Planned | Automatically draft a skill with trigger, prerequisites, steps, verification, and provenance from a verified outcome, and show diffs for proposed updates. |
+| L3 · Reuse approved version | Planned | Support one-time owner approval, apply approved skill versions on matching project requests with version disclosure, and enforce active tool permissions. |
+| L4 · Edit, disable, revert, forget | Planned | Add controls to edit, disable, revert, and forget skills or outcomes, flag prerequisite mismatches, and explain retained transcripts vs. forgotten search copies. |
+| Learning release gate | Planned | Run paired automated trials with learning enabled and disabled on recurring tasks before releasing the learning layer. |

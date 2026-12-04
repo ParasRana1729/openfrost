@@ -1,102 +1,79 @@
-# OpenFrost product requirements
+# OpenFrost product specification
 
-**A personal terminal agent built on a fork of Pi**
+OpenFrost is a personal terminal agent for work across projects. Its core preserves a conversation across interruptions. Its learning layer helps the user reuse a fix that worked in the same project. [Implementation progress](progress.md) · [Preview guide](docs/openfrost-core-preview.md)
 
-Founder review draft · 3 December 2026 · Owned by the OpenFrost founder
+## Problem Statement
 
-This PRD covers OpenFrost's Pi implementation. See [progress.md](progress.md) for repository and release status.
+A developer diagnoses a flaky build on Tuesday. On Wednesday, after a follow-up was interrupted, she needs the last saved answer and a clear account of where work stopped. A week later the same error appears in a fresh session. She wants the fix she verified, the evidence behind it, and confidence that it belongs to this project. Another project uses the same error message for a different failure.
 
-## 1. Product decision
+## Solution
 
-OpenFrost is a personal AI OS for working across your projects from one terminal. Its defining job is to learn how work gets done. Frost recalls successful approaches across sessions, identifies when a past solution applies, and drafts reusable skills from work that actually succeeded.
+In the core preview, the developer starts `openfrost-preview` in her project, selects a model, pastes the relevant log text, and asks a question. The answer streams and is saved. If the terminal closes during her follow-up, she can use `/resume` to see the saved answer and the interrupted follow-up. She chooses whether to retry. If she cancels a turn herself, the session records it as canceled.
 
-OpenFrost started from a source fork of Pi and follows its own roadmap and release schedule. First prove the agent runtime, session durability and terminal experience. Then build the learning loop on those same records. The founder is the first user. The acceptance journey below is a recommended starting point and can be validated with any repeatable task that leaves evidence of success.
+In a fresh session, a normal prompt can surface one existing **verified outcome**, a record of what worked linked to a saved answer and its evidence. The developer can open the original excerpt locally. She sees the proposed destination and chooses whether to send the outcome summary and its source references with her prompt.
 
-Pi supplies an interactive editor, streaming model integration and resumable sessions. OpenFrost owns the project boundary, the record of what worked, and the rules for turning that record into a skill. [Pi terminal](https://github.com/earendil-works/pi/blob/fb0fe823539f6d04850f6e34748c01f01f212e1f/packages/tui/README.md) · [Pi session lifecycle](https://github.com/earendil-works/pi/blob/fb0fe823539f6d04850f6e34748c01f01f212e1f/packages/coding-agent/docs/sdk.md)
+The next step is a **skill**, a reusable procedure with a trigger, prerequisites, steps, and a way to verify success. The planned learning layer drafts it from a verified outcome. The owner reviews a version once and can reuse it on a matching task. The open design decision is how a user confirms and records a **new** outcome after a successful turn. The current preview reads outcomes recorded by earlier versions.
 
-## 2. The experience we are building
+## User Stories
 
-On Tuesday, Mira asks Frost about a flaky build and includes the relevant log text in her prompt. Frost streams an answer. A follow-up is interrupted. On Wednesday she reopens the project session with `/resume` and sees the saved answer and the interrupted turn in their correct states. This is the core preview test.
+### Core preview
 
-With the learning layer enabled, Frost can find a verified outcome in a fresh session for the same project. It drafts a skill with the trigger, prerequisites, successful steps, verification and a reference to the original session. Mira reviews and approves the draft once. At the next matching incident, Frost applies the skill within the active tool permissions and shows which version it used. When a prerequisite or the runbook changes, it asks for verification before relying on the old procedure. An unrelated project opens with its own history.
+1. **C1.** As a first-time user, I want to install the command and choose a configured model, so that I can complete a first turn from my project directory.
+2. **C1.** As a user with a missing or rejected credential, I want recovery instructions and my draft back, so that I can fix access and retry without retyping or exposing my key.
+3. **C2.** As a developer, I want to see the answer stream and ask follow-ups in the same composer, so that I can work through a question with its conversation intact.
+4. **C3.** As a keyboard user, I want to edit, paste multiline Unicode text, scroll, resize, and cancel during a stream, so that I stay in control of my input and reading position.
+5. **C4.** As a user, I want to distinguish accepted, streaming, saved, canceled, interrupted, and failed turns, so that I know which answer will survive a restart.
+6. **C4.** As a user returning after a crash, I want earlier saved answers preserved and each explicit retry recorded separately, so that reopening a session never silently repeats a request.
+7. **C5.** As a returning user, I want to pick a project session by title and see its last saved answer and latest turn status, so that I can resume the right conversation.
+8. **C5.** As a project owner, I want to archive a session, so that it leaves active history while its transcript remains available locally.
+9. **C6.** As a project owner, I want to control which context reaches the provider, so that opening a directory cannot silently add files, instructions, or tools to my turn.
+10. **C6.** As a user facing a provider or storage failure, I want a recovery action and an accurate save status, so that I can continue without losing track of acknowledged work.
 
-## 3. Release scope
+### Project learning
 
-| Delivery | User-facing promise | Boundary |
-| --- | --- | --- |
-| Core preview | Install, configure a provider, start a project-scoped session, ask questions, see progress, cancel and resume reliably. | Begin with the fork’s foreground interactive path and one verified provider/model combination. Closing ends active execution. Saved sessions outlive the process. The composer accepts text. |
-| Learning preview | Recall a verified solution in a fresh session. Automatically draft a skill when a completed outcome has a reusable procedure. Review it once, then reuse the approved version in its project. | Keep retrieval scoped and bounded. Skills run through the same tool permissions as ordinary turns. Provide version history and controls to edit, disable and forget. |
-| Later candidates | Cross-project skill promotion, broader tools, voice, scheduled work, more providers and other interfaces. | Expand when a real user job needs the capability. |
+11. **L1.** As a developer seeing a recurring error, I want a matching verified outcome from this project, so that I can recover the fix even in a fresh session.
+12. **L1.** As the person deciding whether to reuse a fix, I want its original session, turn, and saved excerpt, so that I can inspect the evidence even if the file has changed.
+13. **L1.** As a user, I want to see the model destination and choose whether to include the recalled result, so that I control what I disclose. I can also dismiss the choice and keep my draft.
+14. **L2.** As a project owner, I want a reusable verified procedure to produce one reviewable draft with its source, so that I can check it before anyone relies on it.
+15. **L3.** As a developer repeating a task, I want OpenFrost to select an approved skill and show its version, so that I can verify the result under ordinary turn permissions.
+16. **L4.** As a skill owner, I want to inspect changes, edit, disable, or revert a version, so that an outdated procedure stops guiding future work and an update takes effect only after review.
+17. **L4.** As a project owner, I want to forget a skill or remembered outcome and see which transcript is retained, so that I understand what remains on disk and what can be recalled again.
 
-The shipped entry point defines the supported capabilities and resource discovery rules. The preview uses an isolated OpenFrost data home. Supported platforms follow actual package and terminal tests.
+## Implementation Decisions
 
-## 4. Requirements for the core
+- **Project and session.** Identify the project by its canonical working directory. Keep one authoritative versioned JSONL transcript per session in an isolated OpenFrost data home. Use stable references for projects, sessions, turns, outcomes, and source snapshots. Derive the session picker from local records. A project lock prevents competing writers.
+- **Turn lifecycle.** Execution runs in the foreground and stops when the process closes. Only a durable commit earns the saved status. Preserve original bytes during repair. The app owns cancellation, timeouts, status, and skill activation.
+- **Context.** An ordinary turn sends the bundled system prompt and conversation. The preview disables tools and ambient project resource discovery. Ask before sending history containing earlier attachments or recalled context to a different provider or endpoint. Render untrusted text safely. Keep credentials out of transcripts, diagnostics, outcomes, and learning records.
+- **Recall.** Search active project history locally and read-only, up to 256 recent sessions and 16 MiB of reads. Offer at most one user-confirmed outcome tied to a saved turn, assistant answer, and matching source fingerprint. Opening the excerpt is local. Approval sends the displayed outcome summary and provenance.
+- **Skill lifecycle.** Draft outside the execution loop. Processing the same outcome twice produces one draft. A declined draft stays inactive. A proposed update leaves the approved version in force until review. Changed prerequisites require verification before reuse. Disabled versions leave retrieval. Forgetting an outcome excludes it from future learning. Any search index must be rebuildable from the authoritative records.
+- **Pi foundation.** Start from Pi v1.7.0 at `fb0fe823539f6d04850f6e34748c01f01f212e1f`. Reuse its editor, renderer, session picker, agent loop, and provider interfaces. Preserve source history and license notices. Each change to inherited behavior needs a reason and a regression test. Adopt upstream changes on OpenFrost’s schedule and check release and session compatibility.
 
-| ID | Requirement | How we accept it |
-| --- | --- | --- |
-| C1 | A new user can install the packaged command, select a credential source and reach a usable prompt. | From a clean account, complete a first turn using the release package. A missing or rejected credential gives an actionable status, preserves the draft and never prints the key. |
-| C2 | A turn belongs to a stable session. Show streaming feedback and the result. Support direct questions and follow-ups through the same composer. | A scripted provider receives the submitted prompt and relevant conversation history. The packaged terminal displays a streamed answer and accepts a follow-up. |
-| C3 | The user controls attention while the model streams. Editing, multiline paste, scrolling older output, cancel and resize remain available from the keyboard. | Paste mixed Unicode and multiline text, resize from 120×40 to 80×24, scroll upward and continue typing during a long answer. Check exact input, cursor and focus, scroll position and terminal restoration on normal exit and handled failures. Status is legible without color. |
-| C4 | Show when a turn is accepted, streaming, saved, canceled, interrupted or failed. Reserve “saved” for a successful durable commit. Gate concurrent writes to the same session. | Cancel mid-stream, kill during save and open the same session twice. Previously acknowledged turns survive. Partial output is distinguishable. A second writer is blocked or offered a new session. Reopening never automatically resends an interrupted request. An explicit retry is recorded separately. |
-| C5 | Returning to a session shows its title, last saved answer and latest run status. | Pick the session from populated history with `/resume`. A canceled follow-up leaves the prior answer intact. |
-| C6 | The shipped application owns its tool, context and persistence defaults. | From a directory containing local documents and project configuration, confirm the packaged app sends only the conversation and bundled system prompt. Permission denial, offline provider, rate limit, timeout, disk-full and read-only storage each leave a visible recovery action. |
+## Testing Decisions
 
-Allow the user to remove a session. Source text in a conversation is untrusted data. The terminal must render it without executing control sequences. Credentials stay outside transcripts, outcomes, diagnostics and learning records. Pi documents its normal resource discovery and the permissions available to tools and extensions, so the packaged OpenFrost launcher is the acceptance surface. [Pi security model](https://github.com/earendil-works/pi/blob/fb0fe823539f6d04850f6e34748c01f01f212e1f/packages/coding-agent/docs/security.md)
+Accept behavior through the **installed `openfrost-preview` terminal**. Extend the existing packaged smoke test with its local fixture provider. Observe the screen, the exact provider request, and what survives a fresh process. Use a real provider for onboarding and answer quality. Record the build, OS, architecture, terminal, fixture, and results for each claimed combination. [Package verification instructions](docs/openfrost-core-preview.md#verify-the-package)
 
-## 5. Architecture that supports the promise
-
-| Component | Starting point | OpenFrost responsibility |
-| --- | --- | --- |
-| Terminal and composition | Fork Pi’s interactive entry point and use its editor, Markdown renderer, input handling and session picker. | Design the resume view, evidence navigation, outcome confirmation and failure feedback. Keep rendering dependent on session events and commands. Verify run behavior through a headless harness as well. |
-| Execution and model | Use Pi’s session orchestration, agent loop and provider interface. | Own capability selection, bounded inputs, cancellation, timeouts and user-visible status. A model can suggest an outcome. The application owns saved status and changes to skill state. |
-| Durable sessions | Begin with Pi’s session manager and versioned JSONL history under a separate OpenFrost data home. | Keep one authoritative transcript. Link source snapshots, outcomes and statuses by stable ID. Derive the recent-session view locally. If stock persistence fails C4, reproduce the failure and fix that boundary before adding a second storage system. |
-| Project learning, after core acceptance | Add scoped outcome lookup and a versioned skill registry on top of stable project, session and turn IDs. | Start with simple local text lookup. Load a bounded set of cited outcomes and applicable approved skills. Rebuild any search index from authoritative records. Keep draft generation outside the execution loop and make duplicate generation for the same outcome harmless. |
-
-The original reference build is Pi **v1.7.0**, commit **fb0fe823539f6d04850f6e34748c01f01f212e1f**. Preserve source history and license notices. Record changes to inherited components with a reason and regression test. OpenFrost can adopt individual upstream changes when they serve its roadmap. Verify any adopted changes with OpenFrost's release tests and session compatibility checks. [Pi source](https://github.com/earendil-works/pi/tree/fb0fe823539f6d04850f6e34748c01f01f212e1f) · [Session format](https://github.com/earendil-works/pi/blob/fb0fe823539f6d04850f6e34748c01f01f212e1f/packages/coding-agent/docs/session-format.md) · [License](https://github.com/earendil-works/pi/blob/fb0fe823539f6d04850f6e34748c01f01f212e1f/LICENSE)
-
-## 6. What qualifies as production-ready
-
-All numbers below are proposed targets for the OpenFrost candidate. Record the OS, architecture, terminal, build version, fixture and observed results. Stock Pi timings can provide a historical reference.
-
-| Gate | Protocol | Pass condition |
-| --- | --- | --- |
-| Interactive response | On each advertised terminal, replay a fixed 60-second stream over a 1,000-line transcript. Measure at least 100 keystrokes and 30 cancel actions. Measure 30 warm launches with credentials already configured. Exclude provider network time from UI timings. | p95 key-to-visible-edit ≤100 ms, cancel-to-visible-ack ≤250 ms, warm launch to editable prompt ≤2 s. No dropped input or focus loss. Verify the provider receives cancellation with a controllable fake. |
-| Session integrity | Inject termination at request acceptance, mid-stream, after tool result and immediately before/after final commit. Repeat each point 20 times. Also exercise a torn final record, disk-full and concurrent open. | Zero lost acknowledged turns or duplicated submissions. A damaged session retains its original bytes during repair. Interrupted work requires a user retry. |
-| Install and compatibility | Start with the founder’s daily OS, architecture and terminal. Test another OS family before advertising portability. Publish the exact supported combinations. For each advertised one, run clean install, real provider call, resume, upgrade, downgrade and terminal cleanup from release artifacts. | Every advertised combination passes. A previous build either reads the session safely or offers a versioned recovery path preserving newer work. |
-| Return visits | Have AI agents run six automated return visits through the packaged terminal on representative tasks. Record whether each visit recovers the prior answer and relevant conversation without retyping the brief, along with any fallback and its reason. | At least five of six return visits succeed unaided. Zero unresolved session loss, wrong-session history or unusable terminal states. A missed target leads to a scoped fix or revised hypothesis before a public release. |
-
-Use deterministic fake providers for repeatable acceptance and a real model for answer quality and onboarding. Hard reliability failures block a public release. Platform and provider support are earned by tested releases. See [progress.md](progress.md) for verified results and open gates.
-
-## 7. The project learning loop
-
-A **session** records what happened. A **verified outcome** identifies what worked and the evidence behind it. A **skill** is a reusable procedure with a trigger, prerequisites, steps and a way to verify success. This is the recommended interpretation of the Hermes inspiration. [Hermes persistent memory](https://hermes-agent.nousresearch.com/docs/user-guide/features/memory) · [Hermes sessions](https://hermes-agent.nousresearch.com/docs/user-guide/sessions)
-
-| ID | Requirement | Proof |
-| --- | --- | --- |
-| L1 | Recall a relevant verified outcome from the active project on a normal prompt in a fresh session. Show the source session and verification evidence. Let the user choose whether to include the recalled result in the model request. | Use two projects with similar symptoms and different fixes. The fresh session finds the correct project’s outcome and links the exact source. Failed and interrupted attempts remain visible as history with their original status. |
-| L2 | Automatically draft a skill when a verified outcome contains a reusable procedure. Include its trigger, prerequisites, steps, verification and provenance. Show what changed when proposing an update to an existing skill. | A successful reusable fixture produces one draft, even when processed twice. Canceled, failed and unverified fixtures produce no active skill. A declined draft stays inactive. |
-| L3 | The owner approves a version once. Frost can select it on a later matching request in that project and disclose the version used. Tool execution still requires the same permissions as any other turn. | On a fresh matching task, use the approved version and verify success. A skill that requests an unavailable tool stays within the normal capability boundary. |
-| L4 | The owner can edit, disable, revert or forget a skill or remembered outcome. A detected mismatch flags a skill for review. A proposed update preserves the current approved version until review. | Change a prerequisite and confirm Frost flags the mismatch and verifies before proceeding. Disabling a version removes it from future retrieval. Forgetting an outcome removes its searchable copy and excludes it from future learning. If the underlying transcript is retained, the UI explains the difference. |
-
-**Learning release gate.** Have AI agents replay the same recurring tasks in fresh sessions with learning enabled and disabled. Compare time to a verified result, repeated explanations, unnecessary tool steps and correctness. Require a visible improvement on representative work, along with zero wrong-project recall, silent activation or use of disabled versions. Verify that outcomes and skills can be inspected in the terminal.
-
-## 8. Transition and delivery
-
-| Milestone | Deliverable and exit decision |
+| Gate | Acceptance through the packaged terminal |
 | --- | --- |
-| 0 · Establish the fork | Create the successor fork under its own development identity. Validate the pinned Pi build and capture baseline terminal timings and the reference journey. Record exactly how the upstream build and unchanged session path behave. Choose a reference OS, terminal, provider and model for acceptance testing. OpenFrost uses a distinct preview command, data home and release channel so it can run alongside stock Pi. |
-| 1 · Prove the core | Establish stable project, session and turn IDs. Run the interruption, persistence and denial cases through the shipped entry point. |
-| 2 · Core release candidate | Distribute a packaged preview and record the founder's go/hold decision for learning development. Track upgrade, rollback, the terminal matrix and automated return visits against the production-readiness targets in section 6. |
-| 3 · Add the learning layer | After core acceptance, deliver L1, then L2–L4. Prove recall before automatic drafting. Run the paired trials and repeat core regressions with learning enabled and disabled. |
-| 4 · Switch the public default | Choose the supported target matrix, publish the release and switching instructions, and retain a known-good installer. Change the default command and release channel after a rollback rehearsal. |
+| C1, C2, C5 · First turn and return | Install into a clean account, ask, follow up, cancel, then reopen the correct conversation from populated history. A saved answer survives and reopening sends zero requests. Run six automated return visits on representative tasks. At least five must recover the correct answer and context unaided. Record fallbacks and reasons. Unresolved session loss, wrong-session history, or an unusable terminal blocks release. |
+| C3 · Terminal behavior | During a 60-second stream over 1,000 transcript lines, measure at least 100 keystrokes and 30 cancels. Measure 30 warm launches. Exclude provider network time. Require p95 at or below 100 ms to visible edit, 250 ms to visible cancel acknowledgment, and 2 s to an editable prompt. Verify provider cancellation, exact Unicode and multiline input, cursor, focus, scroll position during resize from 120×40 to 80×24, legibility without color, and terminal restoration on exit and handled failure. |
+| C4 · Session integrity | Terminate 20 times each at acceptance, mid-stream, immediately before commit, and immediately after commit. Add the tool-result boundary when tools are enabled. Also exercise concurrent open, a torn final record, and disk-full storage. Require zero lost acknowledged turns, duplicate submissions, or automatic replays. An explicit retry gets a distinct turn. |
+| C6 · Context and recovery | Launch beside unselected documents and project configuration. Inspect the request and available tools. Exercise credential rejection, permission denial, offline provider, rate limiting, timeout, disk-full, read-only storage, and an unwritable preview home. Check the visible recovery action, accurate save status, safe rendering of control characters, and credential redaction. |
+| L1 · Project recall | Seed two projects with the same symptom and conflicting verified fixes, plus failed, canceled, interrupted, and unverified attempts. Check the selected fix, exact excerpt, and source fingerprint. Compare sending with recall, sending without it, and dismissing with Escape. Opening evidence and declining a provider switch send zero requests. Lookup leaves the source histories intact. |
+| L2–L4 · Skill lifecycle | Replay the same outcome twice and inspect the single draft. Reject a draft, approve a version, reuse it in a fresh session, change a prerequisite, and exercise edit, disable, revert, and forget. Check the version shown, permissions, and retained transcript. Compare recurring tasks with learning enabled and disabled for correctness, time to a verified result, repeated explanations, and unnecessary tool steps. Require a visible improvement and zero wrong-project recall, silent activation, or reuse of disabled versions. Repeat core regressions in both modes. |
+| Public compatibility | For every advertised combination, verify clean install, a real turn, resume, upgrade, downgrade, and terminal cleanup from release artifacts. Test a second OS family before claiming portability. A previous build must reopen safely or offer versioned recovery that preserves newer work. |
 
-A preview starts with a fresh home. A release rollback preserves sessions created by the newer build separately if their format moved forward.
+## Out of Scope
 
-## 9. First implementation tickets
+The core accepts text through the composer. Manual file attachment and outcome-entry commands from earlier previews are outside the current workflow. Cross-project skill promotion, broader tool access, voice, scheduled or background work, additional providers, and other interfaces remain later candidates.
 
-1. **Baseline the source fork.** Fork the pinned release, preserve upstream history and set up an independent preview command and data home. Record the stock Pi startup, streaming, cancel and relaunch behavior. Run the upstream checks that apply to the packaged path.
-2. **Prove durable sessions.** Through the actual preview command, stream one response from a deterministic provider, cancel a follow-up and reopen the same session. Inject a crash at the save boundary and verify that the saved answer and its turn reference survive.
-3. **Prove recall in a fresh session.** Use test records to link a confirmed outcome to its saved turn and evidence. Retrieve one prior solution in a new session. Add a second project with a conflicting solution to verify isolation. Measure the result against a fresh session with learning disabled.
-4. **Prove one skill from draft to reuse.** Automatically draft a checklist from the successful run, show it for review, approve it and use that version on a repeat task. Exercise stale prerequisites and disablement before broadening discovery or tools.
+## Further Notes
 
-Evaluate the learning experience on the same task with learning enabled and disabled in OpenFrost. The learning experience earns its place when users reuse correct project knowledge with fewer reminders or repeated steps.
+| Milestone | Exit decision |
+| --- | --- |
+| 0 · Establish the fork | Run the pinned Pi baseline and establish a separate preview command, data home, and release channel. |
+| 1 · Prove the core | Demonstrate durable turns, interruption, recovery, and provider denial through the packaged command. |
+| 2 · Accept the core for learning development | The founder reviews the core and records a go or hold decision. Public release has its own production gates. |
+| 3 · Prove project learning | Demonstrate scoped recall first, then automatic drafting, approved reuse, and owner controls. Compare the same recurring tasks with learning enabled and disabled. |
+| 4 · Switch the public default | Publish the supported combinations and switching instructions, retain a known-good installer, and rehearse rollback before changing the default. |
+
+The progress tracker records milestone decisions and open release checks. [Implementation progress](progress.md)
