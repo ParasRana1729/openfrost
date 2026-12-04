@@ -437,8 +437,15 @@ describe("disabled shell-backed config commands", () => {
 					},
 				],
 			});
-			await runtime.refresh({ allowNetwork: false });
 			const registry = new modelRegistry.ModelRegistry(runtime);
+			// Registration rebuilds the model snapshot before its background refresh completes.
+			expect(
+				registry
+					.getAvailable()
+					.filter((model) => model.provider === "per-model-header")
+					.map((model) => model.id),
+			).toEqual(["allowed"]);
+			await runtime.refresh({ allowNetwork: false });
 
 			for (const providerId of ["literal-with-cmd-header", "keyless-with-cmd-header", "openai", "ext-cmd-header"]) {
 				expect(runtime.hasConfiguredAuth(providerId)).toBe(false);

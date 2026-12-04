@@ -543,6 +543,14 @@ function rawModelHeaders(
 	return Object.keys(headers).length > 0 ? headers : undefined;
 }
 
+export function hasDisabledModelHeaders(
+	model: AnyModel,
+	config: ModelsJsonProvider | undefined,
+	extension: ProviderConfigInput | undefined,
+): boolean {
+	return !isConfigCommandsEnabled() && hasDisabledCommandConfigValues(rawModelHeaders(model, config, extension));
+}
+
 export function validateExtensionProvider(
 	providerId: string,
 	base: Provider | undefined,
@@ -606,8 +614,7 @@ export function composeModelProvider(
 			: undefined);
 	const oauth = composeOAuthAuth(providerId, base, config, extension);
 	if (!apiKey && !oauth) throw new Error(`Provider ${providerId}: no authentication method configured.`);
-	const isModelSupported = (model: AnyModel): boolean =>
-		isConfigCommandsEnabled() || !hasDisabledCommandConfigValues(rawModelHeaders(model, config, currentExtension()));
+	const isModelSupported = (model: AnyModel): boolean => !hasDisabledModelHeaders(model, config, currentExtension());
 	const needsModelHeaderFilter =
 		!isConfigCommandsEnabled() ||
 		Boolean(
