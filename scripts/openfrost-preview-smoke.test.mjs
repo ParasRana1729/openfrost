@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { request as httpRequest } from "node:http";
 import test from "node:test";
-import { startProvider } from "./openfrost-preview-smoke.mjs";
+import { evaluateTrialRequest, parseCli, startProvider } from "./openfrost-preview-smoke.mjs";
 
 function sendRawRequest(url, { method = "GET", headers = {}, body } = {}) {
 	return new Promise((resolve, reject) => {
@@ -173,4 +173,39 @@ test("still fails assertions for unexpected provider traffic", async (t) => {
 			assert.equal(provider.requests.length, 0);
 		});
 	}
+});
+
+test("parseCli supports dual-mode core/recovery scenarios and learning trials", () => {
+	const allParsed = parseCli(["/tmp/bundle.js", "/tmp/node-pty"]);
+	assert.deepEqual(allParsed.scenarios, [
+		"core",
+		"core-no-learning",
+		"recall",
+		"skills",
+		"reuse",
+		"trials",
+		"recovery",
+		"recovery-no-learning",
+	]);
+
+	const subset = parseCli([
+		"/tmp/bundle.js",
+		"/tmp/node-pty",
+		"/tmp/prior.js",
+		"--scenario",
+		"core-no-learning,trials",
+		"--scenario",
+		"recovery-no-learning",
+	]);
+	assert.equal(subset.priorEntry, "/tmp/prior.js");
+	assert.deepEqual(subset.scenarios, ["core-no-learning", "trials", "recovery-no-learning"]);
+});
+
+test("the trial fixture requires one known procedure in user context", () => {
+	const request = (role, content) => ({ messages: [{ role, content }] });
+	const fix = "Close leaked test handles in afterEach.";
+	assert.equal(evaluateTrialRequest(request("user", "The failure occurs at alpha/pool.ts:42.")), "NEEDS_PROJECT_CONTEXT");
+	assert.equal(evaluateTrialRequest(request("system", fix)), "NEEDS_PROJECT_CONTEXT");
+	assert.equal(evaluateTrialRequest(request("user", fix)), "VERIFIED_RESULT: " + fix);
+	assert.throws(() => evaluateTrialRequest(request("user", fix + " Raise the pool connection limit to 8.")), /Conflicting/);
 });

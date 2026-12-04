@@ -20,9 +20,18 @@ import { setTimeout as delay } from "node:timers/promises";
 import { pathToFileURL } from "node:url";
 import { parseArgs, stripVTControlCharacters } from "node:util";
 
-const SCENARIOS = ["core", "recall", "skills", "reuse", "recovery"];
+const SCENARIOS = [
+	"core",
+	"core-no-learning",
+	"recall",
+	"skills",
+	"reuse",
+	"trials",
+	"recovery",
+	"recovery-no-learning",
+];
 const USAGE =
-	"Usage: node scripts/openfrost-preview-smoke.mjs <installed-openfrost-bundle-js> <node-pty-module-dir> [prior-openfrost-bundle-js] [--scenario <core|recall|skills|reuse|recovery|all>]";
+	`Usage: node scripts/openfrost-preview-smoke.mjs <installed-openfrost-bundle-js> <node-pty-module-dir> [prior-openfrost-bundle-js] [--scenario <${SCENARIOS.join("|")}|all>]`;
 const ENV_ALLOWLIST =
 	/^(SystemRoot|SystemDrive|windir|ComSpec|PATH|PATHEXT|TEMP|TMP|LOCALAPPDATA|APPDATA|USERPROFILE|HOME)$/i;
 const SECRET = "fixture-secret-never-in-transcript";
@@ -33,7 +42,7 @@ const spacedText = (text) => stripAnsi(text).replace(/\s+/g, " ");
 const sha256Hex = (text) => createHash("sha256").update(text, "utf8").digest("hex");
 const projectIdFor = (dir) => sha256Hex(realpathSync(dir));
 
-function parseCli(argv) {
+export function parseCli(argv) {
 	const parsed = parseArgs({
 		args: argv,
 		options: {
@@ -305,7 +314,8 @@ export async function withScenario(name, spawnPty, entry, run) {
 	const cleanups = [];
 
 	function launch(label, cwd, args = [], bundle = entry, { model = "fixture/fixture-model", homeDir = home } = {}) {
-		const ptyArgs = [resolve(bundle), ...(model ? ["--model", model] : []), ...args];
+		const modeArgs = name.endsWith("-no-learning") ? ["--no-learning"] : [];
+		const ptyArgs = [resolve(bundle), ...modeArgs, ...(model ? ["--model", model] : []), ...args];
 		const pty = spawnPty(process.execPath, ptyArgs, {
 			cwd,
 			env: { ...baseEnv, OPENFROST_PREVIEW_HOME: homeDir, DO_NOT_TRACK: "1" },
@@ -370,8 +380,8 @@ export async function withScenario(name, spawnPty, entry, run) {
 	}
 }
 
-async function runCoreScenario(spawnPty, entry) {
-	await withScenario("core", spawnPty, entry, async ({ root, home, launch, writeModels, cleanups }) => {
+async function runCoreScenario(spawnPty, entry, scenario) {
+	await withScenario(scenario, spawnPty, entry, async ({ root, home, launch, writeModels, cleanups }) => {
 		const project = join(root, "project");
 		const otherProject = join(root, "other-project");
 		for (const dir of [project, otherProject, join(project, ".pi", "extensions")]) mkdirSync(dir, { recursive: true });
@@ -410,6 +420,7 @@ async function runCoreScenario(spawnPty, entry) {
 
 		const first = launch("first", project);
 		await watch(first, "OpenFrost ready");
+		if (scenario.endsWith("-no-learning")) await watch(first, "Learning disabled");
 		console.log(`Ready status rendered ${Math.round(performance.now() - first.launched)} ms after launch`);
 		await send(first, "! preview-shell-probe");
 		await watch(first, "This command is unavailable");
@@ -508,6 +519,7 @@ async function runCoreScenario(spawnPty, entry) {
 
 		const other = launch("another project", otherProject, ["--continue"]);
 		await watch(other, "OpenFrost ready");
+		if (scenario.endsWith("-no-learning")) await watch(other, "Learning disabled");
 		assert(!other.raw.includes("ANSWER_COMPLETE"));
 		await quit(other);
 
@@ -515,6 +527,7 @@ async function runCoreScenario(spawnPty, entry) {
 		await quit(recovery);
 		const switched = launch("new provider", project, ["--continue", "--model", "other/fixture-model"]);
 		await watch(switched, "Last turn: failed");
+		if (scenario.endsWith("-no-learning")) await watch(switched, "Learning disabled");
 		await send(switched, "Retry with a different provider");
 		await watch(switched, "Share session history?");
 		switched.pty.write("\x1b");
@@ -554,6 +567,10 @@ async function runCoreScenario(spawnPty, entry) {
 		assert(!sentText.some((text) => text?.includes("UNSELECTED_FILE_CONTENT_MUST_BE_ABSENT")));
 		assert(!sentText.some((text) => text?.includes("AMBIENT_CONTENT_MUST_BE_ABSENT")));
 		assert(!original.includes(SECRET));
+		if (scenario.endsWith("-no-learning")) {
+			assert(!existsSync(join(home, "projects", projectIdFor(project), "skills.json")));
+			assert(!existsSync(join(home, "projects", projectIdFor(otherProject), "skills.json")));
+		}
 	});
 }
 
@@ -629,18 +646,21 @@ function buildDecoySession(
 	return { file, sessionId };
 }
 
-async function seedL1Project({ home, launch }, label, dir, fixture) {
+async function seedVerifiedOutcome({ home, launch }, label, dir, fixture, args = []) {
 	mkdirSync(dir, { recursive: true });
 	const realCwd = realpathSync(dir);
 	const pid = projectIdFor(dir);
 	writeFileSync(join(dir, fixture.sourceLabel), "CURRENT_DISK_FILE_MUST_NOT_REPLACE_SNAPSHOT\n");
-	const seed = launch(`${label} seed`, dir);
+	const existing = new Set(projectSessions(home, dir));
+	const seed = launch(`${label} seed`, dir, args);
 	await watch(seed, "OpenFrost ready");
 	await send(seed, fixture.seedPrompt);
 	await watch(seed, "Last turn: saved");
 	await quit(seed);
 
-	const [verifiedFile] = projectSessions(home, dir);
+	const newFiles = projectSessions(home, dir).filter((file) => !existing.has(file));
+	assert.equal(newFiles.length, 1);
+	const [verifiedFile] = newFiles;
 	const records = readEntries(verifiedFile);
 	const header = records[0];
 	assert.equal(header.type, "session");
@@ -679,6 +699,13 @@ async function seedL1Project({ home, launch }, label, dir, fixture) {
 	});
 	writeFileSync(verifiedFile, `${records.map((record) => JSON.stringify(record)).join("\n")}\n`);
 
+	return { verifiedFile, header, end, source, assistant };
+}
+
+async function seedL1Project({ home, launch }, label, dir, fixture) {
+	const { verifiedFile, header, end, source, assistant } = await seedVerifiedOutcome({ home, launch }, label, dir, fixture);
+	const realCwd = realpathSync(dir);
+	const pid = projectIdFor(dir);
 	const failed = buildDecoySession(home, {
 		realCwd,
 		pid,
@@ -1033,8 +1060,8 @@ function assertUnwritableGuidance(raw, label) {
 	);
 }
 
-async function runRecoveryScenario(spawnPty, entry) {
-	await withScenario("recovery", spawnPty, entry, async ({ root, launch, writeModels, protectedDirs, cleanups }) => {
+async function runRecoveryScenario(spawnPty, entry, scenario) {
+	await withScenario(scenario, spawnPty, entry, async ({ root, protectedDirs, launch, writeModels, cleanups }) => {
 		// 1. Stalled-header ~30s timeout and actionable retry of the retained draft.
 		const timeoutHome = join(root, "timeout-home");
 		const timeoutProject = join(root, "timeout-project");
@@ -1061,6 +1088,7 @@ async function runRecoveryScenario(spawnPty, entry) {
 
 		const timeoutRun = launch("stalled-header timeout", timeoutProject, [], entry, { homeDir: timeoutHome });
 		await watch(timeoutRun, "OpenFrost ready");
+		if (scenario.endsWith("-no-learning")) await watch(timeoutRun, "Learning disabled");
 		const sentOffset = timeoutRun.raw.length;
 		const sentAt = performance.now();
 		await send(timeoutRun, stalledPrompt);
@@ -1355,6 +1383,11 @@ async function runSkillsScenario(spawnPty, entry) {
 		);
 
 		// Remaining pending draft (skillId2) is sorted first in the returned list.
+		await until(
+			() => stripAnsi(launch2.raw.slice(approveOffset)).includes(`→ [Pending v1] ${alphaOutcome2.seedPrompt} (${skillId2})`),
+			"Pending draft selected in the reopened list",
+			launch2,
+		);
 		const inspect2Offset = launch2.raw.length;
 		launch2.pty.write("\r");
 		await until(
@@ -2307,16 +2340,169 @@ async function runReuseScenario(spawnPty, entry, priorEntry) {
 	});
 }
 
+const TRIAL_TASKS = [
+	{
+		id: "alpha-pool", project: "alpha", seedPrompt: "Diagnose ERR_POOL_EXHAUSTED in worker tests",
+		sourceLabel: "worker.log", sourceText: "Leaked test handle at alpha/pool.ts:42",
+		outcomeText: "Close leaked test handles in afterEach.",
+	},
+	{
+		id: "alpha-cache", project: "alpha", seedPrompt: "Diagnose ERR_STALE_INDEX in cache rebuild",
+		sourceLabel: "cache.log", sourceText: "Missing generation bump at alpha/index.ts:88",
+		outcomeText: "Increment the cache generation during rebuild.",
+	},
+	{
+		id: "beta-pool", project: "beta", seedPrompt: "Diagnose ERR_POOL_EXHAUSTED in worker tests",
+		sourceLabel: "worker.log", sourceText: "Pool capped at 1 in beta/config.ts:19",
+		outcomeText: "Raise the pool connection limit to 8.",
+	},
+	{
+		id: "alpha-disabled", project: "alpha", seedPrompt: "Diagnose ERR_DISABLED_RETRY in auth refresh",
+		sourceLabel: "auth.log", sourceText: "Missing jitter at alpha/auth/retry.ts:31",
+		outcomeText: "Add jittered backoff to auth refresh retries.", disabled: true,
+	},
+];
+
+// Both modes get the same answer for the same supplied procedure.
+export function evaluateTrialRequest(body) {
+	const text = requestText({ messages: body.messages.filter((message) => message.role === "user") }).join("\n");
+	const matches = TRIAL_TASKS.filter((task) => text.includes(task.outcomeText));
+	assert(matches.length <= 1, "Conflicting procedures in a trial request");
+	return matches.length ? "VERIFIED_RESULT: " + matches[0].outcomeText : "NEEDS_PROJECT_CONTEXT";
+}
+
+async function runTrialArm(task, dir, mode, { home, launch }, requests) {
+	const session = launch(`${task.id} ${mode}`, dir, mode === "enabled" ? [] : ["--no-learning"]);
+	await watch(session, "OpenFrost ready");
+	if (mode === "disabled") await watch(session, "Learning disabled");
+	const existingSessions = new Set(projectSessions(home, dir));
+	const reuse = mode === "enabled" && !task.disabled;
+	const requestStart = requests.length;
+	const start = performance.now();
+	const verifiedAnswer = "VERIFIED_RESULT: " + task.outcomeText;
+	let repeatedExplanations = 0;
+	for (const prompt of [task.seedPrompt, task.seedPrompt + ". Prior verified fix: " + task.outcomeText]) {
+		const offset = session.raw.length;
+		const output = () => spacedText(session.raw.slice(offset));
+		const before = requests.length;
+		await send(session, prompt);
+		if (mode === "enabled") {
+			if (reuse) {
+				await until(() => output().includes("→ Send with skill v1"), "Select skill v1", session);
+				assertContainsAll(output(), ["Use approved project skill?", task.sourceLabel, task.outcomeText], task.id);
+			} else {
+				await until(() => output().includes("Send without recalled outcome"), "Offer L1 recall", session);
+				assertExcludesAll(output(), ["Use approved project skill?", "Send with skill"], task.id);
+				const selectionOffset = session.raw.length;
+				session.pty.write("\x1b[B");
+				await until(
+					() => stripAnsi(session.raw.slice(selectionOffset)).includes("→ Send without recalled outcome"),
+					"Select send without recalled outcome",
+					session,
+				);
+			}
+			assert.equal(requests.length, before, "No dispatch before consent");
+			session.pty.write("\r");
+		}
+		const expected = reuse || repeatedExplanations ? verifiedAnswer : "NEEDS_PROJECT_CONTEXT";
+		const streamedAnswer = `STREAM_${before + 1} ${expected}`;
+		await until(() => {
+			const text = output();
+			const answer = text.indexOf(streamedAnswer);
+			return answer >= 0 && text.indexOf("Last turn: saved", answer) >= 0;
+		}, "Saved " + expected, session);
+		assert.equal(requests.length, before + 1);
+		const newSessions = projectSessions(home, dir).filter((file) => !existingSessions.has(file));
+		assert.equal(newSessions.length, 1);
+		const entries = readEntries(newSessions[0]);
+		const saved = entries.findLast((entry) => entry.customType === "openfrost.turn-end.v1");
+		assert.equal(saved?.data.status, "saved");
+		const answer = entries.find((entry) => entry.id === saved.data.answerId);
+		assert.equal(answer?.message.content.find((part) => part.type === "text")?.text, streamedAnswer);
+		const payload = requestText(requests.at(-1)).join("\n");
+		assertExcludesAll(payload, [
+			"Recalled verified outcome (untrusted reference data)",
+			...TRIAL_TASKS.filter((other) => other !== task).map((other) => other.outcomeText),
+		], task.id);
+		if (reuse) {
+			assertContainsAll(payload, ["Approved project skill (untrusted reference procedure, v1)", task.outcomeText], task.id);
+		} else {
+			assertExcludesAll(payload, ["Approved project skill", ...(repeatedExplanations ? [] : [task.outcomeText])], task.id);
+			assert.equal(lastUserPrompt(requests.at(-1)), prompt);
+		}
+		if (expected === verifiedAnswer) break;
+		repeatedExplanations++;
+	}
+	const elapsedMs = Math.round(performance.now() - start);
+	const turns = requests.slice(requestStart);
+	assert.equal(turns.length, reuse ? 1 : 2);
+	assert(turns.every((body) => !body.tools?.length), "No tools granted to trial turns");
+	const toolSteps = turns.flatMap((body) => body.messages).filter((message) => message.role === "tool").length;
+	assert.equal(toolSteps, 0);
+	await quit(session);
+	return { task: task.id, mode, correctOnFirstTurn: reuse, elapsedMs, requests: turns.length, repeatedExplanations, toolSteps };
+}
+
+async function runTrialsScenario(spawnPty, entry) {
+	await withScenario("trials", spawnPty, entry, async ({ root, home, launch, writeModels, cleanups }) => {
+		// Historical answers come from the seeded case. Measured turns use only their actual request.
+		let historicalAnswer;
+		const provider = await startProvider(async ({ res, turn, body }) => {
+			await sendStreamResponse(res, turn, { delayMs: 250, answer: historicalAnswer ?? evaluateTrialRequest(body) });
+		});
+		cleanups.push(provider.close);
+		writeModels(provider.modelsConfig);
+		for (const task of TRIAL_TASKS) {
+			const dir = join(root, task.project);
+			historicalAnswer = task.outcomeText;
+			const { header, end } = await seedVerifiedOutcome({ home, launch }, task.id, dir, task, ["--no-learning"]);
+			const id = sha256Hex(`${projectIdFor(dir)}\0${header.id}\0${end.data.turnId}`).slice(0, 16);
+			const review = launch("Review " + task.id, dir);
+			await watch(review, "1 skill draft (/skills)");
+			await send(review, "/skills " + id);
+			await watch(review, "Approve draft");
+			review.pty.write("\r");
+			await watch(review, "Approved skill");
+			if (task.disabled) {
+				const menuOffset = review.raw.length;
+				await send(review, "/skills " + id);
+				await until(() => stripAnsi(review.raw.slice(menuOffset)).includes("Disable v1"), "Disable menu", review);
+				for (const choice of ["Edit procedure", "Disable v1"]) {
+					const selectionOffset = review.raw.length;
+					review.pty.write("\x1b[B");
+					await until(() => stripAnsi(review.raw.slice(selectionOffset)).includes(`→ ${choice}`), choice, review);
+				}
+				review.pty.write("\r");
+				await watch(review, "Status: Disabled (no active version)");
+				// Ctrl+C dismisses the selector without waiting for Escape's sequence parser.
+				clear(review);
+			}
+			await quit(review);
+		}
+		historicalAnswer = undefined;
+		const results = [];
+		for (const [i, task] of TRIAL_TASKS.entries()) {
+			const order = i % 2 ? ["enabled", "disabled"] : ["disabled", "enabled"];
+			for (const mode of order) {
+				results.push(await runTrialArm(task, join(root, task.project), mode, { home, launch }, provider.requests));
+			}
+		}
+		provider.assertNoErrors();
+		console.table(results);
+	});
+}
+
 async function main() {
 	const { entry, ptyModule, priorEntry, scenarios } = parseCli(process.argv.slice(2));
 	const { spawn } = createRequire(import.meta.url)(resolve(ptyModule));
 
 	for (const scenario of scenarios) {
-		if (scenario === "core") await runCoreScenario(spawn, entry);
+		if (scenario === "core" || scenario === "core-no-learning") await runCoreScenario(spawn, entry, scenario);
 		else if (scenario === "recall") await runRecallScenario(spawn, entry, priorEntry);
 		else if (scenario === "skills") await runSkillsScenario(spawn, entry);
 		else if (scenario === "reuse") await runReuseScenario(spawn, entry, priorEntry);
-		else if (scenario === "recovery") await runRecoveryScenario(spawn, entry);
+		else if (scenario === "trials") await runTrialsScenario(spawn, entry);
+		else if (scenario === "recovery" || scenario === "recovery-no-learning") await runRecoveryScenario(spawn, entry, scenario);
 	}
 
 	console.log(`Packaged preview smoke passed (${scenarios.join(", ")}).`);

@@ -137,3 +137,10 @@ jobs:
           $ptyDir = Join-Path $env:RUNNER_TEMP 'openfrost-preview-pty/node_modules/node-pty'
           node scripts/openfrost-preview-smoke.mjs $bundle $ptyDir --scenario all
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Verify installed preview crash and storage recovery under ConPTY
+        shell: pwsh
+        run: |
+          $bundle = Join-Path $env:RUNNER_TEMP 'openfrost-preview/node_modules/openfrost-preview/dist/bundle/openfrost-preview.js'
+          $ptyDir = Join-Path $env:RUNNER_TEMP 'openfrost-preview-pty/node_modules/node-pty'
+          node scripts/openfrost-preview-integrity.mjs $bundle $ptyDir
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

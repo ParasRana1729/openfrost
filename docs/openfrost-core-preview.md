@@ -71,6 +71,33 @@ they could affect terminal rendering. The approved model request includes the
 outcome and its provenance. Sessions containing recalled context ask before
 sharing that history with a different provider or endpoint.
 
+### Review and reuse a project skill
+
+When OpenFrost finds an existing verified outcome, it can turn that outcome into
+a draft procedure with a trigger, prerequisites, steps, a verification check,
+and the source. Use `/skills` to inspect the draft and its saved evidence, then
+approve or decline it. The workflow starts from outcomes recorded by earlier
+previews.
+
+When a matching request would add a skill to the session, **Use approved
+project skill?** shows the version, procedure, source, and model destination.
+Choose **Send with skill vN** to include the procedure, **Send without skill**
+to leave it out of the turn, or Escape to keep the draft. Changed prerequisites
+require an additional confirmation. Reuse follows the preview's ordinary tool
+permissions.
+
+Use `/skills` to edit a procedure, disable a version, or revert to a reviewed
+version. Edits await review while the current approved version stays active.
+Disabling a version can still leave the original outcome available through the
+separate recall prompt. **Forget skill** clears the procedure and its drafts.
+**Forget outcome** also excludes the underlying result from recall and future
+drafts. Both actions show where the local transcript is retained.
+
+Launch with `openfrost-preview --no-learning` to suspend automatic recall,
+drafting, and skill reuse for that invocation. The status line displays
+**Learning disabled**. Normal prompts, resume, and protected history consent
+remain available.
+
 ## Switch versions or roll back on Windows
 
 Keep the installer for each build you use. The CI artifact
@@ -127,22 +154,29 @@ node scripts/openfrost-preview-smoke.mjs <installed-openfrost-bundle-js> <node-p
 Pass the previous installed bundle as a third argument to also verify that it
 can reopen the new session and continue without sharing recalled details.
 
-The smoke test runs `core`, `recall`, and `recovery` in isolated preview homes
-with loopback providers. Pass `--scenario core`, `--scenario recall`, or
-`--scenario recovery` to run one scenario. The core scenario checks
+The smoke test runs all scenarios in isolated preview homes with loopback
+providers. Use `--scenario` with one name or a comma-separated list. The
+`core` and `core-no-learning` scenarios check
 plain prompts, streamed output, the `/resume` picker, concurrent access,
 cancellation, process termination, torn-tail recovery, and project isolation. It
 also reopens a healthy session beside a damaged header and verifies consent when
 a session containing an earlier attachment changes providers.
 
-The L1 cases seed two projects with a shared symptom and conflicting fixes. The
+`recall` seeds two projects with a shared symptom and conflicting fixes. The
 smoke verifies that each fresh session offers the correct outcome, opens the
 saved evidence, and excludes failed or interrupted attempts. It also verifies
 sending without recall and re-consent on a provider switch.
 
-The recovery scenario withholds provider response headers and checks that
-OpenFrost times out after about 30 seconds, keeps the draft, and saves a new
-turn when you retry. It also verifies startup guidance for an unusable
+`skills` and `reuse` exercise the full draft, review, reuse, and owner-control
+workflow. `trials` compares the same prompts in fresh sessions with learning
+enabled and disabled across two projects. It includes an intentionally
+disabled skill and records saved answers, time to the expected result,
+repeated explanations, and tool steps. The fixture returns a scripted answer
+when the request contains the expected procedure.
+
+`recovery` and `recovery-no-learning` withhold provider response headers and
+check that OpenFrost times out after about 30 seconds, keeps the draft, and
+saves a new turn when you retry. They also verify startup guidance for an unusable
 preview home. A permission check runs when the host enforces read-only
 directory permissions for the test process.
 
