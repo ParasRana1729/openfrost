@@ -1,0 +1,339 @@
+import { createHash } from "node:crypto";
+import type { AgentMessage } from "@earendil-works/pi-agent-core";
+import type { Api, Model } from "@earendil-works/pi-ai";
+import type {
+	BeforeAgentStartEvent,
+	BeforeAgentStartEventResult,
+	ContextEventResult,
+} from "../core/extensions/types.ts";
+import type { SessionEntry, SessionManager } from "../core/session-manager.ts";
+import { SOURCE_MARKER, TURN_END_TYPE, TURN_START_TYPE } from "./verified-outcomes.ts";
+
+export const RECALLED_OUTCOME_TYPE = "openfrost.recalled-outcome.v1";
+export const LOCAL_RECALL_NOTICE = "A prior outcome was recalled from local project history.";
+export const CONSENT_REQUIRED_MESSAGE =
+	"Evidence sharing was blocked. Retry to approve the current provider or start a new session.";
+export const STORAGE_FAILED_MESSAGE = "Storage failed. Check disk space and reopen this session.";
+export const LEASE_LOST_MESSAGE = "Project access was lost. Reopen OpenFrost before continuing.";
+
+export type TurnStartRecord = {
+	turnId: string;
+	provider: string;
+	model: string;
+	// Earlier previews stored the selected snapshot here on the recipient's approved turn.
+	source?: { label: string; text: string; sha256: string };
+	recipient?: string;
+	approvedSourceTurns?: string[];
+};
+
+export type TurnEndStatus = "saved" | "canceled" | "failed";
+
+export type TurnEndRecord = {
+	turnId: string;
+	status: TurnEndStatus;
+	answerId?: string;
+};
+
+export type TurnPreparation = {
+	recipient: string;
+	previousTurnId: string | undefined;
+	history: string[];
+	newlyApproved: string[];
+	alreadyRecalled: (details: string) => boolean;
+};
+
+export type InputGateResult = { kind: "ready" } | { kind: "blocked"; reason: "storage-failed" | "busy" };
+
+export type DispatchCheckResult = { kind: "started"; turnId: string } | { kind: "already-started"; turnId: string };
+
+export type SettlementResult =
+	| { kind: "skipped-storage-failed" }
+	| { kind: "save-failed" }
+	| { kind: "settled"; status: TurnEndStatus; turnId: string | undefined; restoreDraft: string | undefined };
+
+type PreparedTurn = {
+	recipient: string;
+	history: string[];
+	newlyApproved: string[];
+	previousTurnId?: string;
+	recall?: string;
+	draft: string;
+};
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+	return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function parseTurnStartApproval(
+	data: unknown,
+): { turnId?: string; recipient: string; hasSource: boolean; approvedSourceTurns: string[] } | undefined {
+	if (!isRecord(data) || typeof data.recipient !== "string" || !data.recipient) return undefined;
+	const turnId = typeof data.turnId === "string" ? data.turnId : undefined;
+	const hasSource = isRecord(data.source);
+	const approvedSourceTurns = Array.isArray(data.approvedSourceTurns)
+		? data.approvedSourceTurns.filter((id): id is string => typeof id === "string")
+		: [];
+	return { turnId, recipient: data.recipient, hasSource, approvedSourceTurns };
+}
+
+function parseTurnEnd(data: unknown): TurnEndRecord | undefined {
+	if (!isRecord(data) || typeof data.turnId !== "string") return undefined;
+	if (data.status !== "saved" && data.status !== "canceled" && data.status !== "failed") return undefined;
+	if (data.answerId !== undefined && typeof data.answerId !== "string") return undefined;
+	return {
+		turnId: data.turnId,
+		status: data.status,
+		...(data.answerId !== undefined ? { answerId: data.answerId } : {}),
+	};
+}
+
+function lastUserTurnId(branch: SessionEntry[]): string | undefined {
+	return branch.findLast((entry) => entry.type === "message" && entry.message.role === "user")?.id;
+}
+
+/** Hash provider and base URL to identify an approved model endpoint destination. */
+export function recipientFor(model: Model<Api>): string {
+	return createHash("sha256").update(model.provider).update("\0").update(model.baseUrl).digest("hex");
+}
+
+/** Return entry IDs on the branch that contain protected source or recalled evidence. */
+export function protectedHistoryIds(branch: SessionEntry[]): string[] {
+	return branch.flatMap((entry) => {
+		if (entry.type === "custom_message" && entry.customType === RECALLED_OUTCOME_TYPE) return [entry.id];
+		if (entry.type !== "message" || entry.message.role !== "user") return [];
+		const { content } = entry.message;
+		// A failed or interrupted request may have already saved the user message without a START entry.
+		const hasEvidence =
+			typeof content === "string"
+				? content.includes(SOURCE_MARKER)
+				: content.some((part) => part.type === "text" && part.text.includes(SOURCE_MARKER));
+		return hasEvidence ? [entry.id] : [];
+	});
+}
+
+/** Derive the latest user turn ID and its durable outcome status from the current branch. */
+export function lastTurnState(
+	branch: SessionEntry[],
+): { turnId: string; status: TurnEndStatus | "interrupted" } | undefined {
+	let status: TurnEndStatus | undefined;
+	let userId: string | undefined;
+	for (const entry of branch) {
+		if (entry.type === "message" && entry.message.role === "user") {
+			userId = entry.id;
+			status = undefined;
+		}
+		if (entry.type === "custom" && entry.customType === TURN_END_TYPE) {
+			const end = parseTurnEnd(entry.data);
+			if (end && end.turnId === userId) status = end.status;
+		}
+	}
+	return userId ? { turnId: userId, status: status ?? "interrupted" } : undefined;
+}
+
+/** Stateful OpenFrost turn lifecycle covering identity, consent verification, idempotent dispatch, and settlement. */
+export class TurnLifecycle {
+	private readonly session: SessionManager;
+	private readonly assertLease: () => void;
+	private running: TurnStartRecord | undefined;
+	private answerId: string | undefined;
+	private succeeded = false;
+	private storageFailed = false;
+	private preparing = false;
+	private prepared: PreparedTurn | undefined;
+
+	constructor(session: SessionManager, assertLease: () => void) {
+		this.session = session;
+		this.assertLease = assertLease;
+	}
+
+	/** Report whether a durable write has already failed in this session. */
+	isStorageFailed(): boolean {
+		return this.storageFailed;
+	}
+
+	/** Check whether a new user input can enter turn preparation. */
+	checkInputGate(isIdle: boolean, hasStreamingBehavior: boolean): InputGateResult {
+		if (this.storageFailed) return { kind: "blocked", reason: "storage-failed" };
+		if (this.preparing || !isIdle || hasStreamingBehavior) return { kind: "blocked", reason: "busy" };
+		return { kind: "ready" };
+	}
+
+	/** Snapshot protected history and destination approval state while preparing a turn. */
+	beginPreparation(model: Model<Api>): TurnPreparation {
+		if (this.storageFailed) throw new Error(STORAGE_FAILED_MESSAGE);
+		if (this.preparing) throw new Error("Wait for the current turn to settle.");
+		this.prepared = undefined;
+		this.preparing = true;
+		const recipient = recipientFor(model);
+		const branch = this.session.getBranch();
+		const previousTurnId = lastUserTurnId(branch);
+		const history = protectedHistoryIds(branch);
+		const previouslyApproved = new Set<string>();
+		for (const entry of branch) {
+			if (entry.type !== "custom" || entry.customType !== TURN_START_TYPE) continue;
+			const start = parseTurnStartApproval(entry.data);
+			if (!start || start.recipient !== recipient) continue;
+			if (start.hasSource && start.turnId) previouslyApproved.add(start.turnId);
+			for (const id of start.approvedSourceTurns) previouslyApproved.add(id);
+		}
+		const newlyApproved = history.filter((id) => !previouslyApproved.has(id));
+		return {
+			recipient,
+			previousTurnId,
+			history,
+			newlyApproved,
+			alreadyRecalled: (details: string) =>
+				branch.some(
+					(entry) =>
+						entry.type === "custom_message" &&
+						entry.customType === RECALLED_OUTCOME_TYPE &&
+						entry.details === details,
+				),
+		};
+	}
+
+	/** Record approved turn preparation and draft text once interactive checks complete. */
+	commitPreparation(preparation: TurnPreparation, draft: string, recall?: string): void {
+		this.prepared = {
+			recipient: preparation.recipient,
+			history: preparation.history,
+			newlyApproved: preparation.newlyApproved,
+			previousTurnId: preparation.previousTurnId,
+			recall,
+			draft,
+		};
+		this.preparing = false;
+	}
+
+	/** Release the preparation lock if preparation ended before commit. */
+	endPreparation(): void {
+		this.preparing = false;
+	}
+
+	/** Build the rollback-safe custom recall message injected before an approved user turn starts. */
+	getBeforeAgentStartMessage(
+		messageType: BeforeAgentStartEvent["messageType"],
+	): BeforeAgentStartEventResult | undefined {
+		if (messageType !== "user" || !this.prepared?.recall) return undefined;
+		// Earlier previews replay content but do not know to ask before sharing recalled details.
+		return {
+			message: {
+				customType: RECALLED_OUTCOME_TYPE,
+				content: LOCAL_RECALL_NOTICE,
+				details: this.prepared.recall,
+				display: true,
+			},
+		};
+	}
+
+	/** Expand recalled outcome details into LLM context only when this turn holds consent. */
+	projectContext(messages: AgentMessage[]): ContextEventResult | undefined {
+		if (!this.prepared?.recall && !this.prepared?.history.length) return undefined;
+		return {
+			messages: messages.map((message) =>
+				message.role === "custom" &&
+				message.customType === RECALLED_OUTCOME_TYPE &&
+				typeof message.details === "string"
+					? { ...message, content: message.details }
+					: message,
+			),
+		};
+	}
+
+	/** Record the persisted assistant entry ID and whether the turn stopped cleanly. */
+	recordAssistantTurn(answerId: string, succeeded: boolean): void {
+		this.answerId = answerId;
+		this.succeeded = succeeded;
+	}
+
+	/** Enforce lease, protected history, and endpoint consent, then durably record TURN_START once. */
+	authorizeDispatch(model: Model<Api>): DispatchCheckResult {
+		try {
+			this.assertLease();
+		} catch (cause) {
+			throw new Error(LEASE_LOST_MESSAGE, { cause });
+		}
+		if (this.storageFailed) throw new Error(STORAGE_FAILED_MESSAGE);
+		const branch = this.session.getBranch();
+		const userId = lastUserTurnId(branch);
+		if (!userId) throw new Error("The user message could not be recorded.");
+
+		const evidence = protectedHistoryIds(branch);
+		let approvedNewRecall: string | undefined;
+		if (evidence.length > 0 || this.prepared?.recall) {
+			if (!this.prepared || this.prepared.recipient !== recipientFor(model)) {
+				throw new Error(CONSENT_REQUIRED_MESSAGE);
+			}
+			const { recall, history } = this.prepared;
+			if (recall) {
+				const recalled = branch.findLast(
+					(entry) =>
+						entry.type === "custom_message" &&
+						entry.customType === RECALLED_OUTCOME_TYPE &&
+						entry.parentId === userId &&
+						entry.details === recall,
+				);
+				if (!recalled) throw new Error(CONSENT_REQUIRED_MESSAGE);
+				approvedNewRecall = recalled.id;
+			}
+			const approved = approvedNewRecall ? [...history, approvedNewRecall] : history;
+			if (evidence.length !== approved.length || evidence.some((id, index) => id !== approved[index])) {
+				throw new Error(CONSENT_REQUIRED_MESSAGE);
+			}
+		}
+
+		if (this.running) {
+			if (this.running.turnId !== userId) throw new Error(CONSENT_REQUIRED_MESSAGE);
+			return { kind: "already-started", turnId: this.running.turnId };
+		}
+
+		const newApprovals = this.prepared?.newlyApproved ?? [];
+		const approvedSourceTurns = approvedNewRecall ? [...newApprovals, approvedNewRecall] : newApprovals;
+		const startRecord: TurnStartRecord = {
+			turnId: userId,
+			provider: model.provider,
+			model: model.id,
+			recipient: this.prepared?.recipient,
+			approvedSourceTurns: approvedSourceTurns.length > 0 ? approvedSourceTurns : undefined,
+		};
+		this.save(TURN_START_TYPE, startRecord);
+		this.running = startRecord;
+		return { kind: "started", turnId: startRecord.turnId };
+	}
+
+	/** Durably settle the current turn (if persisted), report draft recovery, and clear turn state. */
+	settle(aborted: boolean): SettlementResult {
+		const status: TurnEndStatus = aborted ? "canceled" : this.succeeded && this.running ? "saved" : "failed";
+		try {
+			if (this.storageFailed) return { kind: "skipped-storage-failed" };
+			const latestTurnId = lastUserTurnId(this.session.getBranch());
+			// A failed user-message append leaves the previous turn as the branch's last user message.
+			const turnId =
+				this.running?.turnId ??
+				(this.prepared && latestTurnId !== this.prepared.previousTurnId ? latestTurnId : undefined);
+			if (turnId) this.save(TURN_END_TYPE, { turnId, status, answerId: this.answerId });
+			return {
+				kind: "settled",
+				status,
+				turnId,
+				restoreDraft: status === "failed" ? this.prepared?.draft : undefined,
+			};
+		} catch {
+			return { kind: "save-failed" };
+		} finally {
+			this.running = undefined;
+			this.answerId = undefined;
+			this.succeeded = false;
+			this.prepared = undefined;
+		}
+	}
+
+	private save(type: string, data: TurnStartRecord | TurnEndRecord): void {
+		try {
+			this.session.appendCustomEntry(type, data);
+		} catch (error) {
+			this.storageFailed = true;
+			throw new Error(STORAGE_FAILED_MESSAGE, { cause: error });
+		}
+	}
+}

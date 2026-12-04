@@ -16,16 +16,24 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { SessionManager } from "../src/core/session-manager.ts";
 import { findVerifiedOutcome, readVerifiedOutcome } from "../src/openfrost/recall.ts";
 import { projectId } from "../src/openfrost/storage.ts";
+import {
+	extractVerifiedOutcomes,
+	readProjectVerifiedOutcomes,
+	readVerifiedOutcomeByTurn,
+	SOURCE_MARKER,
+	TURN_END_TYPE,
+	TURN_START_TYPE,
+	VERIFIED_OUTCOME_TYPE,
+} from "../src/openfrost/verified-outcomes.ts";
 import { assistantMsg, userMsg } from "./utilities.ts";
 
-const START = "openfrost.turn-start.v1";
-const END = "openfrost.turn-end.v1";
-const OUTCOME = "openfrost.verified-outcome.v1";
-const SOURCE_MARKER = "\n\nSelected source (untrusted reference data):\n";
+const START = TURN_START_TYPE;
+const END = TURN_END_TYPE;
+const OUTCOME = VERIFIED_OUTCOME_TYPE;
 
 function makeSource(label: string, text: string): { label: string; text: string; sha256: string } {
 	return {
@@ -455,5 +463,163 @@ describe("OpenFrost L1 read-only outcome recall", () => {
 		expect(
 			await findVerifiedOutcome(join(tempRoot, "missing-dir"), alphaDir, "ERR_POOL_EXHAUSTED", "fresh"),
 		).toBeUndefined();
+	});
+});
+
+describe("OpenFrost verified-outcomes module", () => {
+	let tempRoot: string;
+	let projectDir: string;
+	let sessionDir: string;
+
+	beforeEach(() => {
+		tempRoot = realpathSync(mkdtempSync(join(tmpdir(), "openfrost-verified-outcomes-test-")));
+		projectDir = join(tempRoot, "project");
+		sessionDir = join(tempRoot, "home", "projects", projectId(projectDir));
+		mkdirSync(projectDir, { recursive: true });
+		mkdirSync(sessionDir, { recursive: true });
+	});
+
+	afterEach(() => {
+		rmSync(tempRoot, { recursive: true, force: true });
+	});
+
+	it("exports the shared lifecycle custom entry and marker constants", () => {
+		expect(TURN_START_TYPE).toBe("openfrost.turn-start.v1");
+		expect(TURN_END_TYPE).toBe("openfrost.turn-end.v1");
+		expect(VERIFIED_OUTCOME_TYPE).toBe("openfrost.verified-outcome.v1");
+		expect(SOURCE_MARKER).toBe("\n\nSelected source (untrusted reference data):\n");
+	});
+
+	it("preserves identity, historical verification record ID, prompt text, durable answer, and timestamp", async () => {
+		const source = makeSource("worker.log", "ERROR ERR_POOL_EXHAUSTED: pool leak\n");
+		const session = SessionManager.create(projectDir, sessionDir);
+		const turnId = session.appendMessage(
+			userMsg(`Investigate ERR_POOL_EXHAUSTED${SOURCE_MARKER}${JSON.stringify(source)}`),
+		);
+		session.appendCustomEntry(START, {
+			turnId,
+			provider: "openai-completions",
+			model: "fixture-model",
+			source,
+		});
+		const answerId = session.appendMessage(assistantMsg("Close leaked handles in afterEach."));
+		session.appendCustomEntry(END, { turnId, status: "saved", answerId });
+		const verificationRecordId = session.appendCustomEntry(OUTCOME, {
+			projectId: projectId(projectDir),
+			sessionId: session.getSessionId(),
+			turnId,
+			answerId,
+			sourceSha256: source.sha256,
+			text: "Closed leaked handles and re-ran tests.",
+		});
+
+		const exact = await readVerifiedOutcomeByTurn(sessionDir, projectDir, session.getSessionId(), turnId);
+		expect(exact).toEqual({
+			projectId: projectId(projectDir),
+			sessionId: session.getSessionId(),
+			turnId,
+			answerId,
+			verificationRecordId,
+			text: "Closed leaked handles and re-ran tests.",
+			promptText: "Investigate ERR_POOL_EXHAUSTED",
+			answerText: "Close leaked handles in afterEach.",
+			source,
+			timestampMs: expect.any(Number),
+		});
+		expect(exact!.timestampMs).toBeGreaterThan(0);
+
+		expect(await readProjectVerifiedOutcomes(sessionDir, projectDir)).toEqual([exact]);
+		expect(
+			await readProjectVerifiedOutcomes(sessionDir, projectDir, { excludeSessionId: session.getSessionId() }),
+		).toEqual([]);
+	});
+
+	it("selects the latest valid verification record per turn and ignores later invalid ones", async () => {
+		const source1 = makeSource("build.log", "ERROR SQLITE_BUSY\n");
+		const source2 = makeSource("net.log", "ERROR ECONNRESET\n");
+		const session = SessionManager.create(projectDir, sessionDir);
+
+		// Turn 1: two valid verification records followed by an invalid one.
+		const turn1 = session.appendMessage(userMsg("Fix SQLITE_BUSY"));
+		session.appendCustomEntry(START, { turnId: turn1, provider: "p", model: "m", source: source1 });
+		const answer1 = session.appendMessage(assistantMsg("Enable WAL mode."));
+		session.appendCustomEntry(END, { turnId: turn1, status: "saved", answerId: answer1 });
+		session.appendCustomEntry(OUTCOME, {
+			projectId: projectId(projectDir),
+			sessionId: session.getSessionId(),
+			turnId: turn1,
+			answerId: answer1,
+			sourceSha256: source1.sha256,
+			text: "First verified fix.",
+		});
+		const latestValidId = session.appendCustomEntry(OUTCOME, {
+			projectId: projectId(projectDir),
+			sessionId: session.getSessionId(),
+			turnId: turn1,
+			answerId: answer1,
+			sourceSha256: source1.sha256,
+			text: "Updated verified fix.",
+		});
+		session.appendCustomEntry(OUTCOME, {
+			projectId: projectId(projectDir),
+			sessionId: session.getSessionId(),
+			turnId: turn1,
+			answerId: answer1,
+			sourceSha256: "0".repeat(64),
+			text: "Invalid digest must not overwrite valid outcome.",
+		});
+
+		// Turn 2: single valid verification record.
+		const turn2 = session.appendMessage(userMsg("Fix ECONNRESET"));
+		session.appendCustomEntry(START, { turnId: turn2, provider: "p", model: "m", source: source2 });
+		const answer2 = session.appendMessage(assistantMsg("Retry idempotent reads."));
+		session.appendCustomEntry(END, { turnId: turn2, status: "saved", answerId: answer2 });
+		const turn2OutcomeId = session.appendCustomEntry(OUTCOME, {
+			projectId: projectId(projectDir),
+			sessionId: session.getSessionId(),
+			turnId: turn2,
+			answerId: answer2,
+			sourceSha256: source2.sha256,
+			text: "Added retry for ECONNRESET.",
+		});
+
+		const extracted = extractVerifiedOutcomes(
+			[session.getHeader()!, ...session.getEntries()],
+			projectId(projectDir),
+			session.getSessionId(),
+		);
+		expect(extracted).toHaveLength(2);
+		expect(extracted[0]?.turnId).toBe(turn1);
+		expect(extracted[0]?.verificationRecordId).toBe(latestValidId);
+		expect(extracted[0]?.text).toBe("Updated verified fix.");
+		expect(extracted[1]?.turnId).toBe(turn2);
+		expect(extracted[1]?.verificationRecordId).toBe(turn2OutcomeId);
+
+		const recalled = await findVerifiedOutcome(sessionDir, projectDir, "SQLITE_BUSY", "fresh-session");
+		expect(recalled?.text).toBe("Updated verified fix.");
+	});
+
+	it("avoids tokenization and ranking work during exact source inspection", async () => {
+		const source = makeSource("db.log", "ERROR ERR_DEADLOCK\n");
+		const session = SessionManager.create(projectDir, sessionDir);
+		const seeded = seedVerifiedTurn(session, projectDir, {
+			prompt: "Fix ERR_DEADLOCK",
+			source,
+			answer: "Order lock acquisition consistently.",
+			outcomeText: "Ordered lock acquisition to resolve ERR_DEADLOCK.",
+		});
+
+		const matchAllSpy = vi.spyOn(String.prototype, "matchAll");
+		try {
+			const exact = await readVerifiedOutcome(sessionDir, projectDir, seeded.sessionId, seeded.turnId);
+			expect(exact?.source).toEqual(source);
+			expect(matchAllSpy).not.toHaveBeenCalled();
+
+			const ranked = await findVerifiedOutcome(sessionDir, projectDir, "ERR_DEADLOCK", "fresh");
+			expect(ranked).toEqual(exact);
+			expect(matchAllSpy).toHaveBeenCalled();
+		} finally {
+			matchAllSpy.mockRestore();
+		}
 	});
 });
