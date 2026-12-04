@@ -23,12 +23,19 @@ import { forgetOutcome, forgetSkill, syncProjectSkills } from "../src/openfrost/
 import { projectId } from "../src/openfrost/storage.ts";
 import {
 	extractVerifiedOutcomes,
+	inspectLatestTurnForVerification,
+	MAX_OUTCOME_CODE_UNITS,
+	MAX_SESSION_FILE_BYTES,
+	MAX_SOURCE_BYTES,
 	readProjectVerifiedOutcomes,
 	readVerifiedOutcomeByTurn,
+	recordVerifiedOutcomeV2,
 	SOURCE_MARKER,
 	TURN_END_TYPE,
 	TURN_START_TYPE,
+	VERIFICATION_SOURCE_LABEL,
 	VERIFIED_OUTCOME_TYPE,
+	VERIFIED_OUTCOME_V2_TYPE,
 } from "../src/openfrost/verified-outcomes.ts";
 import { assistantMsg, userMsg } from "./utilities.ts";
 
@@ -677,6 +684,241 @@ describe("OpenFrost verified-outcomes module", () => {
 			expect(matchAllSpy).toHaveBeenCalled();
 		} finally {
 			matchAllSpy.mockRestore();
+		}
+	});
+
+	it("decodes v2 text-only outcomes, keeps v1 strict on start source, and enforces precedence and duplicate rules", async () => {
+		const evidenceText = "✓ line one\nline two — café Ω";
+		const evidenceSource = makeSource(VERIFICATION_SOURCE_LABEL, evidenceText);
+
+		// 1. A text-only turn with a v1 outcome alone must NOT resolve, while v2 with turnEndId resolves cleanly.
+		const session = SessionManager.create(projectDir, sessionDir);
+		const textTurn1 = session.appendMessage(userMsg("Fix text-only turn"));
+		session.appendCustomEntry(TURN_START_TYPE, {
+			turnId: textTurn1,
+			provider: "openai-completions",
+			model: "fixture-model",
+		});
+		const textAnswer1 = session.appendMessage(assistantMsg("Run npm run check."));
+		const textEnd1 = session.appendCustomEntry(TURN_END_TYPE, {
+			turnId: textTurn1,
+			status: "saved",
+			answerId: textAnswer1,
+		});
+		session.appendCustomEntry(VERIFIED_OUTCOME_TYPE, {
+			projectId: projectId(projectDir),
+			sessionId: session.getSessionId(),
+			turnId: textTurn1,
+			answerId: textAnswer1,
+			sourceSha256: evidenceSource.sha256,
+			text: "Legacy v1 cannot verify text-only turn",
+		});
+		expect(
+			await readVerifiedOutcomeByTurn(sessionDir, projectDir, session.getSessionId(), textTurn1),
+		).toBeUndefined();
+
+		const v2RecordId = session.appendCustomEntry(VERIFIED_OUTCOME_V2_TYPE, {
+			projectId: projectId(projectDir),
+			sessionId: session.getSessionId(),
+			turnId: textTurn1,
+			answerId: textAnswer1,
+			turnEndId: textEnd1,
+			text: "First valid v2 outcome",
+			source: evidenceSource,
+		});
+		// Duplicate v2 record on same turn must NOT replace the first valid v2 record.
+		session.appendCustomEntry(VERIFIED_OUTCOME_V2_TYPE, {
+			projectId: projectId(projectDir),
+			sessionId: session.getSessionId(),
+			turnId: textTurn1,
+			answerId: textAnswer1,
+			turnEndId: textEnd1,
+			text: "Duplicate second v2 outcome must be ignored",
+			source: evidenceSource,
+		});
+
+		const decodedV2 = await readVerifiedOutcomeByTurn(sessionDir, projectDir, session.getSessionId(), textTurn1);
+		expect(decodedV2).toEqual({
+			projectId: projectId(projectDir),
+			sessionId: session.getSessionId(),
+			turnId: textTurn1,
+			answerId: textAnswer1,
+			verificationRecordId: v2RecordId,
+			text: "First valid v2 outcome",
+			promptText: "Fix text-only turn",
+			answerText: "Run npm run check.",
+			source: evidenceSource,
+			timestampMs: expect.any(Number),
+		});
+
+		// 2. If both valid v1 and valid v2 exist on a legacy attachment turn, valid v1 takes precedence.
+		const legacySource = makeSource("worker.log", "ERROR ERR_LEGACY_PRECEDENCE\n");
+		const mixedTurn = session.appendMessage(userMsg("Fix ERR_LEGACY_PRECEDENCE"));
+		session.appendCustomEntry(TURN_START_TYPE, {
+			turnId: mixedTurn,
+			provider: "openai-completions",
+			model: "fixture-model",
+			source: legacySource,
+		});
+		const mixedAnswer = session.appendMessage(assistantMsg("Legacy fix answer."));
+		const mixedEnd = session.appendCustomEntry(TURN_END_TYPE, {
+			turnId: mixedTurn,
+			status: "saved",
+			answerId: mixedAnswer,
+		});
+		const v1Id = session.appendCustomEntry(VERIFIED_OUTCOME_TYPE, {
+			projectId: projectId(projectDir),
+			sessionId: session.getSessionId(),
+			turnId: mixedTurn,
+			answerId: mixedAnswer,
+			sourceSha256: legacySource.sha256,
+			text: "Legacy v1 precedence outcome",
+		});
+		session.appendCustomEntry(VERIFIED_OUTCOME_V2_TYPE, {
+			projectId: projectId(projectDir),
+			sessionId: session.getSessionId(),
+			turnId: mixedTurn,
+			answerId: mixedAnswer,
+			turnEndId: mixedEnd,
+			text: "V2 must yield to valid v1",
+			source: evidenceSource,
+		});
+
+		const mixedResolved = await readVerifiedOutcomeByTurn(sessionDir, projectDir, session.getSessionId(), mixedTurn);
+		expect(mixedResolved?.verificationRecordId).toBe(v1Id);
+		expect(mixedResolved?.text).toBe("Legacy v1 precedence outcome");
+		expect(mixedResolved?.source).toEqual(legacySource);
+	});
+
+	it("rejects invalid v2 lineage, branch ancestry, digests, controls, and sizes", () => {
+		const evidence = makeSource(VERIFICATION_SOURCE_LABEL, "ok output");
+		const session = SessionManager.create(projectDir, sessionDir);
+		const turn1 = session.appendMessage(userMsg("Question 1"));
+		const start1 = session.appendCustomEntry(TURN_START_TYPE, {
+			turnId: turn1,
+			provider: "p",
+			model: "m",
+		});
+		const answer1 = session.appendMessage(assistantMsg("Answer 1"));
+		const end1 = session.appendCustomEntry(TURN_END_TYPE, {
+			turnId: turn1,
+			status: "saved",
+			answerId: answer1,
+		});
+
+		// Sibling branch off answer1 (does NOT descend from end1): must be rejected.
+		session.branch(answer1);
+		session.appendCustomEntry(VERIFIED_OUTCOME_V2_TYPE, {
+			projectId: projectId(projectDir),
+			sessionId: session.getSessionId(),
+			turnId: turn1,
+			answerId: answer1,
+			turnEndId: end1,
+			text: "Branched before turn_end",
+			source: evidence,
+		});
+
+		// Back on valid leaf descending from end1, test invalid controls, oversized outcome, oversized evidence, and bad digest.
+		session.branch(end1);
+		session.appendCustomEntry(VERIFIED_OUTCOME_V2_TYPE, {
+			projectId: projectId(projectDir),
+			sessionId: session.getSessionId(),
+			turnId: turn1,
+			answerId: answer1,
+			turnEndId: end1,
+			text: "Bad control\x1b[31m",
+			source: evidence,
+		});
+		session.appendCustomEntry(VERIFIED_OUTCOME_V2_TYPE, {
+			projectId: projectId(projectDir),
+			sessionId: session.getSessionId(),
+			turnId: turn1,
+			answerId: answer1,
+			turnEndId: end1,
+			text: "x".repeat(MAX_OUTCOME_CODE_UNITS + 1),
+			source: evidence,
+		});
+		session.appendCustomEntry(VERIFIED_OUTCOME_V2_TYPE, {
+			projectId: projectId(projectDir),
+			sessionId: session.getSessionId(),
+			turnId: turn1,
+			answerId: answer1,
+			turnEndId: end1,
+			text: "Valid summary",
+			source: makeSource(VERIFICATION_SOURCE_LABEL, "a".repeat(MAX_SOURCE_BYTES + 1)),
+		});
+		session.appendCustomEntry(VERIFIED_OUTCOME_V2_TYPE, {
+			projectId: projectId(projectDir),
+			sessionId: session.getSessionId(),
+			turnId: turn1,
+			answerId: answer1,
+			turnEndId: end1,
+			text: "Valid summary",
+			source: { ...evidence, sha256: "f".repeat(64) },
+		});
+		// Also test missing turnStart provider metadata.
+		const turn2 = session.appendMessage(userMsg("Question 2"));
+		session.appendCustomEntry(TURN_START_TYPE, { turnId: turn2, provider: "", model: "" });
+		const answer2 = session.appendMessage(assistantMsg("Answer 2"));
+		const end2 = session.appendCustomEntry(TURN_END_TYPE, { turnId: turn2, status: "saved", answerId: answer2 });
+		session.appendCustomEntry(VERIFIED_OUTCOME_V2_TYPE, {
+			projectId: projectId(projectDir),
+			sessionId: session.getSessionId(),
+			turnId: turn2,
+			answerId: answer2,
+			turnEndId: end2,
+			text: "Missing provider metadata",
+			source: evidence,
+		});
+		void start1;
+
+		const extracted = extractVerifiedOutcomes(
+			[session.getHeader()!, ...session.getEntries()],
+			projectId(projectDir),
+			session.getSessionId(),
+		);
+		expect(extracted).toEqual([]);
+	});
+
+	it("enforces synchronous recheck, 4 MiB session file limit, and lease on recordVerifiedOutcomeV2", () => {
+		const session = SessionManager.create(projectDir, sessionDir);
+		const turnId = session.appendMessage(userMsg("Check size limit"));
+		session.appendCustomEntry(TURN_START_TYPE, {
+			turnId,
+			provider: "openai-completions",
+			model: "fixture-model",
+		});
+		const answerId = session.appendMessage(assistantMsg("Saved answer."));
+		session.appendCustomEntry(TURN_END_TYPE, { turnId, status: "saved", answerId });
+
+		const eligibility = inspectLatestTurnForVerification(session, projectDir);
+		expect(eligibility.kind).toBe("eligible");
+		if (eligibility.kind !== "eligible") return;
+
+		// Pad the session file near MAX_SESSION_FILE_BYTES without affecting the active branch's latest turn.
+		const sessionFile = session.getSessionFile()!;
+		const currentSize = readFileSync(sessionFile).length;
+		const padBytes = MAX_SESSION_FILE_BYTES - currentSize - 256;
+		appendFileSync(
+			sessionFile,
+			`${JSON.stringify({ type: "custom", customType: "pad", data: "x".repeat(padBytes), id: "pad1", parentId: eligibility.candidate.turnEndId, timestamp: new Date().toISOString() })}\n`,
+		);
+
+		const tooLarge = recordVerifiedOutcomeV2({
+			session,
+			cwd: projectDir,
+			expected: eligibility.candidate,
+			outcomeText: "Summary",
+			evidenceText: "y".repeat(512),
+			assertLease: () => {},
+			isStorageFailed: () => false,
+			appendCustomEntry: (type, data) => session.appendCustomEntry(type, data),
+		});
+		expect(tooLarge.kind).toBe("rejected");
+		if (tooLarge.kind === "rejected") {
+			expect(tooLarge.reason).toBe("too-large-session");
+			expect(tooLarge.message).toMatch(/4 MiB/i);
+			expect(tooLarge.message).toMatch(/shorter excerpt|new session/i);
 		}
 	});
 });

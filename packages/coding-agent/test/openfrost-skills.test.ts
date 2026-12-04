@@ -28,7 +28,13 @@ import {
 	syncProjectSkills,
 } from "../src/openfrost/skills.ts";
 import { projectId } from "../src/openfrost/storage.ts";
-import { TURN_END_TYPE, TURN_START_TYPE, VERIFIED_OUTCOME_TYPE } from "../src/openfrost/verified-outcomes.ts";
+import {
+	TURN_END_TYPE,
+	TURN_START_TYPE,
+	VERIFICATION_SOURCE_LABEL,
+	VERIFIED_OUTCOME_TYPE,
+	VERIFIED_OUTCOME_V2_TYPE,
+} from "../src/openfrost/verified-outcomes.ts";
 import { assistantMsg, userMsg } from "./utilities.ts";
 
 function makeSource(label: string, text: string): { label: string; text: string; sha256: string } {
@@ -667,6 +673,54 @@ describe("OpenFrost L2 skill drafting and review store", () => {
 		expect((await readVerifiedOutcome(betaSessionDir, betaDir, betaSeeded.sessionId, betaSeeded.turnId))?.text).toBe(
 			"Beta lock retries.",
 		);
+	});
+
+	it("drafts one inactive skill from a v2 text-only outcome without raw evidence and forgets cleanly", async () => {
+		const session = SessionManager.create(alphaDir, alphaSessionDir);
+		const turnId = session.appendMessage(userMsg("Fix ERR_V2_SKILL in worker"));
+		session.appendCustomEntry(TURN_START_TYPE, {
+			turnId,
+			provider: "openai-completions",
+			model: "fixture-model",
+		});
+		const answerId = session.appendMessage(assistantMsg("1. Set poolTimeoutMs=5000.\n2. Re-run worker tests."));
+		const turnEndId = session.appendCustomEntry(TURN_END_TYPE, { turnId, status: "saved", answerId });
+		const rawEvidence = "RAW_EVIDENCE_PRIVATE_EXCERPT: worker passed 12/12 in 140ms\n";
+		const v2RecordId = session.appendCustomEntry(VERIFIED_OUTCOME_V2_TYPE, {
+			projectId: projectId(alphaDir),
+			sessionId: session.getSessionId(),
+			turnId,
+			answerId,
+			turnEndId,
+			text: "Set poolTimeoutMs=5000 and verified 12/12 worker tests pass.",
+			source: {
+				label: VERIFICATION_SOURCE_LABEL,
+				text: rawEvidence,
+				sha256: createHash("sha256").update(rawEvidence, "utf8").digest("hex"),
+			},
+		});
+		const originalBytes = readFileSync(session.getSessionFile()!);
+
+		const synced1 = await syncProjectSkills(alphaSessionDir, alphaDir, () => {});
+		expect(synced1.addedDrafts).toBe(1);
+		expect(synced1.store.skills).toHaveLength(1);
+		const skill = synced1.store.skills[0]!;
+		expect(skill.activeVersion).toBeUndefined();
+		expect(skill.pendingProposal?.provenance.verificationRecordId).toBe(v2RecordId);
+		expect(skill.pendingProposal?.provenance.sourceLabel).toBe(VERIFICATION_SOURCE_LABEL);
+
+		const storeDisk = readFileSync(join(alphaSessionDir, SKILL_STORE_FILENAME), "utf8");
+		expect(storeDisk).not.toContain("RAW_EVIDENCE_PRIVATE_EXCERPT");
+
+		const synced2 = await syncProjectSkills(alphaSessionDir, alphaDir, () => {});
+		expect(synced2.changed).toBe(false);
+		expect(synced2.addedDrafts).toBe(0);
+
+		await forgetOutcome(alphaSessionDir, alphaDir, session.getSessionId(), turnId, () => {});
+		expect(await readVerifiedOutcome(alphaSessionDir, alphaDir, session.getSessionId(), turnId)).toBeUndefined();
+		const syncedAfterForget = await syncProjectSkills(alphaSessionDir, alphaDir, () => {});
+		expect(syncedAfterForget.addedDrafts).toBe(0);
+		expect(readFileSync(session.getSessionFile()!)).toEqual(originalBytes);
 	});
 });
 

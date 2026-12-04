@@ -3,7 +3,7 @@ import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { parseArgs } from "node:util";
 import type { Api, Model } from "@earendil-works/pi-ai";
-import { ENV_AGENT_DIR, ENV_SESSION_DIR } from "../config.ts";
+import { ENV_AGENT_DIR, ENV_SESSION_DIR, PACKAGE_NAME, VERSION } from "../config.ts";
 import { type CreateAgentSessionRuntimeFactory, createAgentSessionRuntime } from "../core/agent-session-runtime.ts";
 import { createEventBus } from "../core/event-bus.ts";
 import { createExtensionRuntime, loadExtensionFromFactory } from "../core/extensions/index.ts";
@@ -22,6 +22,7 @@ import { openProjectStorage, recoverProjectSessions } from "./storage.ts";
 import { LEASE_LOST_MESSAGE } from "./turn-lifecycle.ts";
 
 const PI_BASE = "fb0fe823539f6d04850f6e34748c01f01f212e1f";
+const OPENFROST_VERSION = PACKAGE_NAME === "openfrost-preview" ? VERSION : "0.1.0";
 const STORAGE_ACCESS_CODES = new Set(["EACCES", "EPERM", "EROFS", "ENOTDIR", "EEXIST"]);
 
 async function withProjectStorageError<T>(agentDir: string, fn: () => T | Promise<T>): Promise<T> {
@@ -39,12 +40,13 @@ async function withProjectStorageError<T>(agentDir: string, fn: () => T | Promis
 	}
 }
 
-const HELP = `OpenFrost Core Preview 0.1.0-preview.3
+const HELP = `OpenFrost ${OPENFROST_VERSION}
 
 Usage: openfrost-preview [--continue | --session ID] [--model provider/model] [--no-learning]
 
 Run from the project directory. Use /model to choose from configured providers.
 /recall-source <session-id> <turn-id> opens the evidence for a recalled outcome.
+/verify-outcome records a verified outcome and evidence for the latest saved turn.
 /skills inspects, reviews, edits, disables, reverts, and forgets project skills.
 --no-learning disables outcome recall, skill drafting, and approved skill reuse.
 /resume opens project history. /new starts a session, /name renames it,
@@ -69,7 +71,7 @@ export async function startOpenFrost(args: string[]): Promise<void> {
 	});
 	const learningEnabled = !values["no-learning"];
 	if (values.help) return void console.log(HELP);
-	if (values.version) return void console.log(`OpenFrost 0.1.0-preview.3 · Pi ${PI_BASE}`);
+	if (values.version) return void console.log(`OpenFrost ${OPENFROST_VERSION} · Pi ${PI_BASE}`);
 	if (!process.stdin.isTTY || !process.stdout.isTTY)
 		throw new Error("Launch the preview from an interactive terminal.");
 	if (values.continue && values.session !== undefined) throw new Error("Choose --continue or --session.");
@@ -177,6 +179,7 @@ export async function startOpenFrost(args: string[]): Promise<void> {
 				"quit",
 				"recall-source",
 				"skills",
+				"verify-outcome",
 			]),
 		});
 		const lostLease = Promise.withResolvers<never>();

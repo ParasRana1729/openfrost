@@ -27,6 +27,7 @@ const SCENARIOS = [
 	"skills",
 	"reuse",
 	"trials",
+	"verify-outcome",
 	"recovery",
 	"recovery-no-learning",
 ];
@@ -313,12 +314,18 @@ export async function withScenario(name, spawnPty, entry, run) {
 	const protectedDirs = [];
 	const cleanups = [];
 
-	function launch(label, cwd, args = [], bundle = entry, { model = "fixture/fixture-model", homeDir = home } = {}) {
+	function launch(
+		label,
+		cwd,
+		args = [],
+		bundle = entry,
+		{ model = "fixture/fixture-model", homeDir = home, nodeArgs = [], env = {} } = {},
+	) {
 		const modeArgs = name.endsWith("-no-learning") ? ["--no-learning"] : [];
-		const ptyArgs = [resolve(bundle), ...modeArgs, ...(model ? ["--model", model] : []), ...args];
+		const ptyArgs = [...nodeArgs, resolve(bundle), ...modeArgs, ...(model ? ["--model", model] : []), ...args];
 		const pty = spawnPty(process.execPath, ptyArgs, {
 			cwd,
-			env: { ...baseEnv, OPENFROST_PREVIEW_HOME: homeDir, DO_NOT_TRACK: "1" },
+			env: { ...baseEnv, OPENFROST_PREVIEW_HOME: homeDir, DO_NOT_TRACK: "1", ...env },
 			name: "xterm-256color",
 			cols: 120,
 			rows: 40,
@@ -2596,6 +2603,838 @@ async function runTrialsScenario(spawnPty, entry) {
 	});
 }
 
+async function runVerifyOutcomeScenario(spawnPty, entry, priorEntry) {
+	await withScenario("verify-outcome", spawnPty, entry, async ({ root, home, launch, writeModels, cleanups }) => {
+		const alphaDir = join(root, "alpha");
+		const betaDir = join(root, "beta");
+		const guardDir = join(root, "guards");
+		const limitDir = join(root, "limit");
+		const faultDir = join(root, "append-fault");
+		const tornDir = join(root, "torn-fault");
+		const unackedDir = join(root, "unacked-fault");
+		const syncFailDir = join(root, "sync-fail");
+		const noLearnDir = join(root, "no-learn-saved");
+		for (const dir of [alphaDir, betaDir, guardDir, limitDir, faultDir, tornDir, unackedDir, syncFailDir, noLearnDir]) {
+			mkdirSync(dir, { recursive: true });
+		}
+
+		const ambientToken = "UNSELECTED_FILE_CONTENT_MUST_BE_ABSENT";
+		writeFileSync(join(alphaDir, "AGENTS.md"), "AMBIENT_CONTENT_MUST_BE_ABSENT");
+		writeFileSync(join(alphaDir, "notes.txt"), ambientToken);
+		writeFileSync(join(betaDir, "notes.txt"), ambientToken);
+
+		const alphaPrompt = "Investigate ERR_VERIFY_V2_POOL in alpha worker";
+		const alphaAnswer = "ALPHA_SAVED_ANSWER_CLOSE_IDLE_HANDLES";
+		const alphaSummary = "ALPHA_VERIFIED_OUTCOME_SUMMARY: Closed idle handles and verified drain.";
+		const alphaExcerpt = "alpha/pool.ts:42 ✓ café Ω\nsecond line — drain=0";
+		const alphaSha = sha256Hex(alphaExcerpt);
+
+		const betaPrompt = "Investigate ERR_VERIFY_V2_POOL in beta worker";
+		const betaAnswer = "BETA_SAVED_ANSWER_INCREASE_POOL";
+		const betaSummary = "BETA_VERIFIED_OUTCOME_SUMMARY: Raised beta pool limit to 16.";
+		const betaExcerpt = "beta/pool.ts:19 ✓ pool_limit=16\nbeta drain ok";
+		const betaSha = sha256Hex(betaExcerpt);
+
+		const fixedLabel = "User-pasted verification evidence";
+		const appendFaultPreload = new URL("./fixtures/openfrost-append-fault.mjs", import.meta.url).href;
+		const outcomeFaultPreload = new URL("./fixtures/openfrost-outcome-fault.mjs", import.meta.url).href;
+
+		let heartbeatStreamClosed = false;
+		const provider = await startProvider(async ({ res, turn, prompt }) => {
+			const text = prompt.trim();
+			if (text === "Busy stream for verify guard") {
+				sendHeartbeatStream(res, turn, () => {
+					heartbeatStreamClosed = !res.writableEnded;
+				});
+				return;
+			}
+			if (text === "Fail provider for verify guard") {
+				sendUnauthorized(res, `Rejected ${SECRET}`);
+				return;
+			}
+			if (text === alphaPrompt) {
+				await sendStreamResponse(res, turn, { delayMs: 50, answer: alphaAnswer });
+				return;
+			}
+			if (text === betaPrompt) {
+				await sendStreamResponse(res, turn, { delayMs: 50, answer: betaAnswer });
+				return;
+			}
+			await sendStreamResponse(res, turn, { delayMs: 50, answer: "GUARD_SAVED_ANSWER" });
+		});
+		cleanups.push(provider.close);
+		writeModels(provider.modelsConfig);
+		const { requests, fixtureProvider } = provider;
+
+		async function pasteAndSubmit(state, text) {
+			state.pty.write(`\x1b[200~${text}\x1b[201~`);
+			await delay(text.length > 500 ? 150 : 40);
+			state.pty.write("\r");
+		}
+
+		async function openOutcomeEditor(state) {
+			const offset = state.raw.length;
+			await send(state, "/verify-outcome");
+			await until(
+				() => spacedText(state.raw.slice(offset)).includes("What worked and how did you check it?"),
+				"Outcome editor opened",
+				state,
+			);
+			return offset;
+		}
+
+		async function verifyViaTerminal(state, summary, excerpt, { confirm = true } = {}) {
+			await openOutcomeEditor(state);
+			const evOffset = state.raw.length;
+			await pasteAndSubmit(state, summary);
+			await until(
+				() => spacedText(state.raw.slice(evOffset)).includes(fixedLabel),
+				"Evidence editor opened",
+				state,
+			);
+			const reviewOffset = state.raw.length;
+			await pasteAndSubmit(state, excerpt);
+			await until(
+				() =>
+					spacedText(state.raw.slice(reviewOffset)).includes("Save verified outcome locally?") &&
+					stripAnsi(state.raw.slice(reviewOffset)).includes("→ Cancel"),
+				"Final review opened with Cancel default",
+				state,
+			);
+			const reviewText = spacedText(state.raw.slice(reviewOffset));
+			assertContainsAll(
+				reviewText,
+				[summary, fixedLabel, "stays in the local transcript"],
+				"Final verification review",
+			);
+			assertExcludesAll(reviewText, [SECRET], "Final review redacts credentials");
+			if (!confirm) {
+				state.pty.write("\r");
+				await delay(100);
+				return reviewOffset;
+			}
+			const selectOffset = state.raw.length;
+			state.pty.write("\x1b[B");
+			await until(
+				() => stripAnsi(state.raw.slice(selectOffset)).includes("→ Save verified outcome locally"),
+				"Selected Save verified outcome locally",
+				state,
+			);
+			const saveOffset = state.raw.length;
+			state.pty.write("\r");
+			return saveOffset;
+		}
+
+		// 1. Primary terminal flow in alphaDir (zero transcript seeding or edits) + empty session guard.
+		let reqCount = requests.length;
+		const alpha1 = launch("alpha empty & save", alphaDir);
+		await watch(alpha1, "OpenFrost ready");
+		const emptyOffset = alpha1.raw.length;
+		await send(alpha1, "/verify-outcome");
+		await until(
+			() => spacedText(alpha1.raw.slice(emptyOffset)).includes("Complete and save a turn"),
+			"Empty session refused",
+			alpha1,
+		);
+		assert.equal(requests.length, reqCount, "Empty session /verify-outcome must send zero requests");
+
+		const turnOffset = alpha1.raw.length;
+		await send(alpha1, alphaPrompt);
+		await until(() => alpha1.raw.slice(turnOffset).includes("Last turn: saved"), "Alpha saved turn", alpha1);
+		assert.equal(requests.length, reqCount + 1);
+		const [alphaSessionFile] = projectSessions(home, alphaDir);
+		assert(alphaSessionFile, "Expected alpha session file");
+		const alphaBeforeVerifyBytes = readFileSync(alphaSessionFile);
+		const alphaBeforeEntries = readEntries(alphaSessionFile);
+		assert(
+			!alphaBeforeEntries.some((e) => e.customType?.startsWith("openfrost.verified-outcome")),
+			"No verification exists before /verify-outcome",
+		);
+		const alphaPid = projectIdFor(alphaDir);
+		const alphaStoreFile = join(home, "projects", alphaPid, "skills.json");
+		assert(!existsSync(alphaStoreFile), "No skills.json before verification");
+		const alphaSessionId = alphaBeforeEntries[0].id;
+		const alphaEnd = alphaBeforeEntries.find((e) => e.customType === "openfrost.turn-end.v1");
+		const alphaTurnId = alphaEnd.data.turnId;
+		const alphaAnswerId = alphaEnd.data.answerId;
+		await quit(alpha1);
+
+		// Resume with no --model and zero new prompts; exercise Escape, Cancel default, empty/oversized checks, then save.
+		reqCount = requests.length;
+		const alphaResume = launch("alpha resume verify", alphaDir, ["--continue"], entry, { model: null });
+		await watch(alphaResume, "Last turn: saved");
+		assert.equal(requests.length, reqCount, "Resume must send zero requests");
+
+		// Escape at outcome editor.
+		const esc1Offset = await openOutcomeEditor(alphaResume);
+		assertContainsAll(
+			spacedText(alphaResume.raw.slice(esc1Offset)),
+			[alphaTurnId, alphaAnswerId, alphaAnswer],
+			"Outcome editor identifies saved answer",
+		);
+		alphaResume.pty.write("\x1b");
+		await delay(120);
+
+		// Empty and oversized outcome, then valid outcome, empty and oversized evidence, then Escape at evidence editor.
+		await openOutcomeEditor(alphaResume);
+		const emptyOutOffset = alphaResume.raw.length;
+		alphaResume.pty.write("\r");
+		await until(
+			() => spacedText(alphaResume.raw.slice(emptyOutOffset)).includes("Enter what worked"),
+			"Empty outcome returned to editor",
+			alphaResume,
+		);
+		const overOutOffset = alphaResume.raw.length;
+		await pasteAndSubmit(alphaResume, "x".repeat(601));
+		await until(
+			() => spacedText(alphaResume.raw.slice(overOutOffset)).includes("at most 600"),
+			"Oversized outcome returned to editor",
+			alphaResume,
+		);
+		// Clear prefilled oversized text and submit valid summary.
+		alphaResume.pty.write("\x01\x0b");
+		await delay(40);
+		const ev2Offset = alphaResume.raw.length;
+		await pasteAndSubmit(alphaResume, alphaSummary);
+		await until(
+			() => spacedText(alphaResume.raw.slice(ev2Offset)).includes(fixedLabel),
+			"Evidence editor opened after outcome retry",
+			alphaResume,
+		);
+		const emptyEvOffset = alphaResume.raw.length;
+		alphaResume.pty.write("\r");
+		await until(
+			() => spacedText(alphaResume.raw.slice(emptyEvOffset)).includes("Paste a short supporting"),
+			"Empty evidence returned to editor",
+			alphaResume,
+		);
+		const overEvOffset = alphaResume.raw.length;
+		await pasteAndSubmit(alphaResume, "z".repeat(16 * 1024 + 1));
+		await until(
+			() => spacedText(alphaResume.raw.slice(overEvOffset)).includes("at most 16384 bytes"),
+			"Oversized evidence returned to editor",
+			alphaResume,
+		);
+		alphaResume.pty.write("\x1b");
+		await delay(120);
+		assert(readFileSync(alphaSessionFile).equals(alphaBeforeVerifyBytes), "Escape must leave transcript unchanged");
+
+		// Decline at final review (Cancel is default).
+		await verifyViaTerminal(alphaResume, alphaSummary, alphaExcerpt, { confirm: false });
+		assert(readFileSync(alphaSessionFile).equals(alphaBeforeVerifyBytes), "Declining Cancel must leave transcript unchanged");
+
+		// Confirm once.
+		const confirmedOffset = await verifyViaTerminal(alphaResume, alphaSummary, alphaExcerpt, { confirm: true });
+		await until(
+			() => spacedText(alphaResume.raw.slice(confirmedOffset)).includes("Verified outcome saved locally"),
+			"Verified outcome saved notification",
+			alphaResume,
+		);
+		assert.equal(requests.length, reqCount, "Local verification flow must send zero requests");
+
+		const alphaAfterBytes = readFileSync(alphaSessionFile);
+		assert(alphaAfterBytes.subarray(0, alphaBeforeVerifyBytes.length).equals(alphaBeforeVerifyBytes));
+		const alphaEntriesAfter = readEntries(alphaSessionFile);
+		const v2Rows = alphaEntriesAfter.filter((e) => e.customType === "openfrost.verified-outcome.v2");
+		assert.equal(v2Rows.length, 1);
+		assert.equal(v2Rows[0].parentId, alphaEnd.id);
+		assert.deepEqual(v2Rows[0].data, {
+			projectId: alphaPid,
+			sessionId: alphaSessionId,
+			turnId: alphaTurnId,
+			answerId: alphaAnswerId,
+			turnEndId: alphaEnd.id,
+			text: alphaSummary,
+			source: {
+				label: fixedLabel,
+				text: alphaExcerpt,
+				sha256: alphaSha,
+			},
+		});
+
+		// Repeat /verify-outcome -> refused, no second row or draft.
+		const repeatVerifyOffset = alphaResume.raw.length;
+		await send(alphaResume, "/verify-outcome");
+		await until(
+			() => spacedText(alphaResume.raw.slice(repeatVerifyOffset)).includes("already has a verified outcome"),
+			"Duplicate /verify-outcome refused",
+			alphaResume,
+		);
+		assert.equal(readEntries(alphaSessionFile).filter((e) => e.customType === "openfrost.verified-outcome.v2").length, 1);
+		await quit(alphaResume);
+
+		// Relaunch: open /recall-source locally, inspect inactive skill draft across repeated sync, verify original answer retained.
+		const alphaRelaunch = launch("alpha relaunch inspect", alphaDir, ["--continue"]);
+		await watch(alphaRelaunch, "Last turn: saved");
+		await watch(alphaRelaunch, "1 skill draft (/skills)");
+		assert.equal(requests.length, reqCount, "Relaunch must send zero requests");
+		const recallSrcOffset = alphaRelaunch.raw.length;
+		await send(alphaRelaunch, `/recall-source ${alphaSessionId} ${alphaTurnId}`);
+		await until(
+			() =>
+				compactText(alphaRelaunch.raw.slice(recallSrcOffset)).includes("alpha/pool.ts:42 ✓ café Ω") &&
+				compactText(alphaRelaunch.raw.slice(recallSrcOffset)).includes("second line — drain=0"),
+			"/recall-source opens v2 multiline Unicode excerpt",
+			alphaRelaunch,
+		);
+		assertContainsAll(
+			compactText(alphaRelaunch.raw.slice(recallSrcOffset)),
+			[fixedLabel, alphaSha],
+			"/recall-source v2 metadata",
+		);
+		alphaRelaunch.pty.write("\x1b");
+		await delay(120);
+		assert.equal(requests.length, reqCount);
+		const storeAfterRelaunch = JSON.parse(readFileSync(alphaStoreFile, "utf8"));
+		assert.equal(storeAfterRelaunch.skills.length, 1);
+		assert.equal(storeAfterRelaunch.skills[0].activeVersion, undefined);
+		assert.deepEqual(storeAfterRelaunch.skills[0].versions, []);
+		assert.equal(storeAfterRelaunch.skills[0].pendingProposal.provenance.verificationRecordId, v2Rows[0].id);
+		assertExcludesAll(readFileSync(alphaStoreFile, "utf8"), [alphaExcerpt, "alpha/pool.ts:42"], "Raw evidence excluded from skill store");
+		await quit(alphaRelaunch);
+
+		// 2. Guards (busy, canceled, failed, interrupted), 4 MiB limit, append fail, torn tail, unacked complete write, skill sync fail.
+		const guards = launch("verify guards", guardDir);
+		await watch(guards, "OpenFrost ready");
+		await send(guards, "Save baseline turn in guards");
+		await watch(guards, "Last turn: saved");
+		const [guardFile] = projectSessions(home, guardDir);
+		const guardSessionId = readEntries(guardFile)[0].id;
+
+		// Busy turn -> /verify-outcome refused during stream, then cancel -> refused on canceled latest turn.
+		await send(guards, "Busy stream for verify guard");
+		await until(() => guards.raw.includes("STREAM_"), "Busy stream started", guards);
+		const busyVerifyOffset = guards.raw.length;
+		await send(guards, "/verify-outcome");
+		await until(
+			() => spacedText(guards.raw.slice(busyVerifyOffset)).includes("Wait for the current turn to settle"),
+			"Busy turn refused /verify-outcome",
+			guards,
+		);
+		guards.pty.write("\x1b");
+		await until(() => heartbeatStreamClosed, "Busy stream canceled", guards);
+		await watch(guards, "Last turn: canceled");
+		const canceledVerifyOffset = guards.raw.length;
+		await send(guards, "/verify-outcome");
+		await until(
+			() => spacedText(guards.raw.slice(canceledVerifyOffset)).includes("Latest turn was canceled"),
+			"Canceled latest turn refused /verify-outcome",
+			guards,
+		);
+
+		// Provider failure -> refused on failed latest turn.
+		const failTurnOffset = guards.raw.length;
+		await send(guards, "Fail provider for verify guard");
+		await until(
+			() => guards.raw.slice(failTurnOffset).includes("Last turn: failed"),
+			"Failed turn recorded",
+			guards,
+		);
+		clear(guards);
+		await delay(40);
+		const failedVerifyOffset = guards.raw.length;
+		await send(guards, "/verify-outcome");
+		await until(
+			() => spacedText(guards.raw.slice(failedVerifyOffset)).includes("Latest turn was failed"),
+			"Failed latest turn refused /verify-outcome",
+			guards,
+		);
+		await quit(guards);
+
+		// Process killed after acceptance -> reopen -> interrupted latest turn refused (never targets earlier saved turn).
+		const killAfterAcc = launch("kill after acceptance", guardDir, ["--session", guardSessionId], entry, {
+			nodeArgs: ["--import", appendFaultPreload],
+			env: { OPENFROST_FIXTURE_FAULT: "acceptance" },
+		});
+		await watch(killAfterAcc, "Last turn: failed");
+		await send(killAfterAcc, "Save baseline before acceptance kill");
+		await watch(killAfterAcc, "Last turn: saved");
+		await send(killAfterAcc, "Trigger acceptance kill");
+		await until(() => killAfterAcc.exit !== undefined, "Killed after acceptance", killAfterAcc);
+		await delay(10500);
+		const afterAccReopen = launch("reopen after acceptance kill", guardDir, ["--session", guardSessionId]);
+		await watch(afterAccReopen, "Last turn: interrupted");
+		const interruptedOffset = afterAccReopen.raw.length;
+		await send(afterAccReopen, "/verify-outcome");
+		await until(
+			() => spacedText(afterAccReopen.raw.slice(interruptedOffset)).includes("Latest turn was interrupted"),
+			"Interrupted latest turn refused /verify-outcome",
+			afterAccReopen,
+		);
+		assert(
+			!readEntries(guardFile).some((e) => e.customType?.startsWith("openfrost.verified-outcome")),
+			"No outcome created across guard refusals",
+		);
+		await quit(afterAccReopen);
+
+		// 4 MiB session file size limit rejection.
+		const limitRun = launch("limit session save", limitDir);
+		await watch(limitRun, "OpenFrost ready");
+		await send(limitRun, "Save turn before padding");
+		await watch(limitRun, "Last turn: saved");
+		await quit(limitRun);
+		const [limitFile] = projectSessions(home, limitDir);
+		const limitEntries = readEntries(limitFile);
+		const limitEnd = limitEntries.find((e) => e.customType === "openfrost.turn-end.v1");
+		const currentLimitSize = readFileSync(limitFile).length;
+		const padLen = 4 * 1024 * 1024 - currentLimitSize - 512;
+		appendFileSync(
+			limitFile,
+			`${JSON.stringify({
+				type: "custom",
+				customType: "openfrost.test-pad",
+				data: "p".repeat(padLen),
+				id: "pad00001",
+				parentId: limitEnd.id,
+				timestamp: new Date().toISOString(),
+			})}\n`,
+		);
+		const limitVerify = launch("limit verify rejected", limitDir, ["--continue"]);
+		await watch(limitVerify, "Last turn: saved");
+		const limitRejectOffset = await verifyViaTerminal(limitVerify, "Limit summary", "e".repeat(1024), { confirm: true });
+		await until(
+			() => spacedText(limitVerify.raw.slice(limitRejectOffset)).includes("4 MiB"),
+			"4 MiB session limit rejected write",
+			limitVerify,
+		);
+		assert(
+			!readEntries(limitFile).some((e) => e.customType === "openfrost.verified-outcome.v2"),
+			"4 MiB rejection wrote no outcome",
+		);
+		await quit(limitVerify);
+
+		// Outcome append failure (ENOSPC) -> latches storageFailed, blocks retry until reopen, then succeeds on reopen.
+		const appendFail1 = launch("append fail initial", faultDir);
+		await watch(appendFail1, "OpenFrost ready");
+		await send(appendFail1, "Save turn for append fail");
+		await watch(appendFail1, "Last turn: saved");
+		await quit(appendFail1);
+		const [faultFile] = projectSessions(home, faultDir);
+		const faultBaseline = readFileSync(faultFile);
+
+		const appendFail2 = launch("append fail fault", faultDir, ["--continue"], entry, {
+			nodeArgs: ["--import", outcomeFaultPreload],
+			env: { OPENFROST_FIXTURE_FAULT: "outcome-append-fail" },
+		});
+		await watch(appendFail2, "Last turn: saved");
+		const appendFailOffset = await verifyViaTerminal(appendFail2, "Fail summary", "fail evidence", { confirm: true });
+		await until(
+			() => spacedText(appendFail2.raw.slice(appendFailOffset)).includes("Storage failed"),
+			"Append failure notified safe message",
+			appendFail2,
+		);
+		const blockedRetryOffset = appendFail2.raw.length;
+		await send(appendFail2, "/verify-outcome");
+		await until(
+			() => spacedText(appendFail2.raw.slice(blockedRetryOffset)).includes("Storage failed"),
+			"Second verification blocked after storage failure",
+			appendFail2,
+		);
+		await quit(appendFail2);
+		assert(readFileSync(faultFile).equals(faultBaseline), "Append failure left earlier transcript untouched");
+
+		reqCount = requests.length;
+		const appendFailRecover = launch("append fail recover", faultDir, ["--continue"]);
+		await watch(appendFailRecover, "Last turn: saved");
+		assert.equal(requests.length, reqCount);
+		const recoverSaveOffset = await verifyViaTerminal(appendFailRecover, "Recovered save summary", "recovered evidence", {
+			confirm: true,
+		});
+		await until(
+			() => spacedText(appendFailRecover.raw.slice(recoverSaveOffset)).includes("Verified outcome saved locally"),
+			"Explicit resubmission after append failure succeeded",
+			appendFailRecover,
+		);
+		await quit(appendFailRecover);
+
+		// Torn final outcome record -> tail repaired on reopen, earlier answer preserved, resubmission succeeds.
+		const torn1 = launch("torn initial", tornDir);
+		await watch(torn1, "OpenFrost ready");
+		await send(torn1, "Save turn for torn outcome");
+		await watch(torn1, "Last turn: saved");
+		await quit(torn1);
+		const [tornFile] = projectSessions(home, tornDir);
+		const torn2 = launch("torn fault", tornDir, ["--continue"], entry, {
+			nodeArgs: ["--import", outcomeFaultPreload],
+			env: { OPENFROST_FIXTURE_FAULT: "outcome-torn-append" },
+		});
+		await watch(torn2, "Last turn: saved");
+		const tornOffset = await verifyViaTerminal(torn2, "Torn summary", "torn evidence", { confirm: true });
+		await until(
+			() => spacedText(torn2.raw.slice(tornOffset)).includes("Storage failed"),
+			"Torn append reported safe failure",
+			torn2,
+		);
+		await quit(torn2);
+		reqCount = requests.length;
+		const tornRecover = launch("torn recover", tornDir, ["--continue"]);
+		await watch(tornRecover, "Recovered a torn session tail");
+		await watch(tornRecover, "Last turn: saved");
+		assert.equal(requests.length, reqCount, "Torn recovery must send zero requests");
+		assert(!readEntries(tornFile).some((e) => e.customType === "openfrost.verified-outcome.v2"));
+		const tornResubmitOffset = await verifyViaTerminal(tornRecover, "Resubmitted summary", "resubmitted evidence", {
+			confirm: true,
+		});
+		await until(
+			() => spacedText(tornRecover.raw.slice(tornResubmitOffset)).includes("Verified outcome saved locally"),
+			"Explicit resubmission after torn repair succeeded",
+			tornRecover,
+		);
+		await quit(tornRecover);
+
+		// Unacknowledged complete write -> Save failed reported, reopen honors valid recovered record ONCE.
+		const unacked1 = launch("unacked initial", unackedDir);
+		await watch(unacked1, "OpenFrost ready");
+		await send(unacked1, "Save turn for unacked complete write");
+		await watch(unacked1, "Last turn: saved");
+		await quit(unacked1);
+		const [unackedFile] = projectSessions(home, unackedDir);
+		const unackedSessionId = readEntries(unackedFile)[0].id;
+		const unackedTurnId = readEntries(unackedFile).find((e) => e.customType === "openfrost.turn-end.v1").data.turnId;
+		const unacked2 = launch("unacked fault", unackedDir, ["--continue"], entry, {
+			nodeArgs: ["--import", outcomeFaultPreload],
+			env: { OPENFROST_FIXTURE_FAULT: "outcome-unacked-complete" },
+		});
+		await watch(unacked2, "Last turn: saved");
+		const unackedOffset = await verifyViaTerminal(unacked2, "Unacked summary", "unacked evidence", { confirm: true });
+		await until(
+			() => spacedText(unacked2.raw.slice(unackedOffset)).includes("Storage failed"),
+			"Unacked complete write reported safe failure",
+			unacked2,
+		);
+		await quit(unacked2);
+		reqCount = requests.length;
+		const unackedReopen = launch("unacked reopen", unackedDir, ["--continue"]);
+		await watch(unackedReopen, "Recovered a torn session tail");
+		await watch(unackedReopen, "1 skill draft (/skills)");
+		assert.equal(requests.length, reqCount);
+		const unackedDupOffset = unackedReopen.raw.length;
+		await send(unackedReopen, "/verify-outcome");
+		await until(
+			() => spacedText(unackedReopen.raw.slice(unackedDupOffset)).includes("already has a verified outcome"),
+			"Unacked recovered record honored once (refuses duplicate)",
+			unackedReopen,
+		);
+		const unackedSrcOffset = unackedReopen.raw.length;
+		await send(unackedReopen, `/recall-source ${unackedSessionId} ${unackedTurnId}`);
+		await until(
+			() => compactText(unackedReopen.raw.slice(unackedSrcOffset)).includes("unacked evidence"),
+			"Unacked recovered evidence readable via /recall-source",
+			unackedReopen,
+		);
+		unackedReopen.pty.write("\x1b");
+		await delay(100);
+		await quit(unackedReopen);
+
+		// Skill store failure after successful append -> later sync creates exactly one draft.
+		const syncFail1 = launch("sync fail initial", syncFailDir);
+		await watch(syncFail1, "OpenFrost ready");
+		await send(syncFail1, "Save turn for skill sync fail");
+		await watch(syncFail1, "Last turn: saved");
+		await quit(syncFail1);
+		const syncFail2 = launch("sync fail verify", syncFailDir, ["--continue"], entry, {
+			nodeArgs: ["--import", outcomeFaultPreload],
+			env: { OPENFROST_FIXTURE_FAULT: "skill-store-fail" },
+		});
+		await watch(syncFail2, "Last turn: saved");
+		const syncFailOffset = await verifyViaTerminal(syncFail2, "Sync fail summary", "sync fail evidence", { confirm: true });
+		await until(
+			() => spacedText(syncFail2.raw.slice(syncFailOffset)).includes("Skill drafting failed"),
+			"Skill sync failure preserved saved outcome",
+			syncFail2,
+		);
+		const syncFailStoreFile = join(home, "projects", projectIdFor(syncFailDir), "skills.json");
+		assert(!existsSync(syncFailStoreFile), "Failed skill sync left no skills.json");
+		await quit(syncFail2);
+		const syncRecover = launch("sync fail recover", syncFailDir, ["--continue"]);
+		await watch(syncRecover, "1 skill draft (/skills)");
+		assert.equal(JSON.parse(readFileSync(syncFailStoreFile, "utf8")).skills.length, 1);
+		await quit(syncRecover);
+
+		// 3. Second project (beta) verified through terminal -> project-scoped recall, skip vs approve, provider switch, skill reuse.
+		const beta1 = launch("beta save and verify", betaDir);
+		await watch(beta1, "OpenFrost ready");
+		await send(beta1, betaPrompt);
+		await watch(beta1, "Last turn: saved");
+		const [betaSessionFile] = projectSessions(home, betaDir);
+		const betaEntries = readEntries(betaSessionFile);
+		const betaSessionId = betaEntries[0].id;
+		const betaTurnId = betaEntries.find((e) => e.customType === "openfrost.turn-end.v1").data.turnId;
+		const betaSaveOffset = await verifyViaTerminal(beta1, betaSummary, betaExcerpt, { confirm: true });
+		await until(
+			() => spacedText(beta1.raw.slice(betaSaveOffset)).includes("Verified outcome saved locally"),
+			"Beta v2 verified",
+			beta1,
+		);
+		await quit(beta1);
+
+		const recallPrompt = "How do we fix ERR_VERIFY_V2_POOL in worker?";
+		reqCount = requests.length;
+		const alphaFresh = launch("alpha fresh recall v2", alphaDir);
+		await watch(alphaFresh, "OpenFrost ready");
+		await send(alphaFresh, recallPrompt);
+		await watch(alphaFresh, "Share recalled outcome?");
+		await until(() => stripAnsi(alphaFresh.raw).includes("Send without recalled outcome"), "Alpha v2 recall options", alphaFresh);
+		const alphaOfferText = compactText(alphaFresh.raw);
+		assertContainsAll(alphaOfferText, [alphaSummary, fixedLabel, alphaSessionId, alphaTurnId, alphaSha.slice(0, 12)], "Alpha recall offer");
+		assertExcludesAll(alphaOfferText, [betaSummary, betaSessionId, alphaExcerpt, ambientToken, SECRET], "Alpha recall exclusions");
+		alphaFresh.pty.write("\x1b");
+		await delay(150);
+		assert.equal(requests.length, reqCount, "Dismissing recall sends zero requests");
+		// Skip recall -> sends plain prompt only.
+		const reopenRecallOffset = alphaFresh.raw.length;
+		alphaFresh.pty.write("\r");
+		await until(
+			() => stripAnsi(alphaFresh.raw.slice(reopenRecallOffset)).includes("Send without recalled outcome"),
+			"Retained draft reopened recall select",
+			alphaFresh,
+		);
+		const selectSkipOffset = alphaFresh.raw.length;
+		alphaFresh.pty.write("\x1b[B");
+		await until(
+			() => stripAnsi(alphaFresh.raw.slice(selectSkipOffset)).includes("→ Send without recalled outcome"),
+			"Selected send without recalled outcome",
+			alphaFresh,
+		);
+		const skipSaveOffset = alphaFresh.raw.length;
+		alphaFresh.pty.write("\r");
+		await until(() => alphaFresh.raw.slice(skipSaveOffset).includes("Last turn: saved"), "Alpha skip recall saved", alphaFresh);
+		assert.equal(requests.length, reqCount + 1);
+		assertExcludesAll(requestText(requests.at(-1)).join("\n"), [alphaSummary, alphaExcerpt, alphaSha], "Skip recall payload");
+		await quit(alphaFresh);
+
+		// Beta fresh session sees ONLY beta's conflicting v2 outcome.
+		const betaFresh = launch("beta fresh recall v2", betaDir);
+		await watch(betaFresh, "OpenFrost ready");
+		await send(betaFresh, recallPrompt);
+		await watch(betaFresh, "Share recalled outcome?");
+		assertContainsAll(compactText(betaFresh.raw), [betaSummary, betaSessionId, betaTurnId, betaSha.slice(0, 12)], "Beta recall offer");
+		assertExcludesAll(compactText(betaFresh.raw), [alphaSummary, alphaSessionId, betaExcerpt, SECRET], "Beta recall exclusions");
+		betaFresh.pty.write("\x1b");
+		await delay(120);
+		clear(betaFresh);
+		await delay(50);
+		await quit(betaFresh);
+
+		// Alpha fresh session approves recall -> only displayed summary & provenance sent; provider switch asks consent.
+		reqCount = requests.length;
+		const alphaApproveRecall = launch("alpha approve recall v2", alphaDir);
+		await watch(alphaApproveRecall, "OpenFrost ready");
+		await send(alphaApproveRecall, recallPrompt);
+		await watch(alphaApproveRecall, "Share recalled outcome?");
+		const approveRecallOffset = alphaApproveRecall.raw.length;
+		alphaApproveRecall.pty.write("\r");
+		await until(() => alphaApproveRecall.raw.slice(approveRecallOffset).includes("Last turn: saved"), "Alpha approved recall saved", alphaApproveRecall);
+		assert.equal(requests.length, reqCount + 1);
+		const approvedPayload = requestText(requests.at(-1)).join("\n");
+		assertContainsAll(approvedPayload, [recallPrompt, alphaSummary, fixedLabel, alphaSessionId, alphaTurnId, alphaSha], "Approved recall payload");
+		assertExcludesAll(approvedPayload, [alphaExcerpt, ambientToken, SECRET, betaSummary], "Approved recall exclusions");
+		assert(!requests.at(-1).tools?.length, "No tools in recall request");
+		const recallSessionFile = projectSessions(home, alphaDir).find((file) =>
+			readEntries(file).some((e) => e.customType === "openfrost.recalled-outcome.v1"),
+		);
+		const recallSessionId = readEntries(recallSessionFile)[0].id;
+		await quit(alphaApproveRecall);
+
+		// Resume approved recipient session against other/fixture-model -> decline then approve.
+		const switchSession = launch("alpha v2 recall provider switch", alphaDir, [
+			"--session", recallSessionId, "--model", "other/fixture-model",
+		]);
+		await watch(switchSession, "Last turn: saved");
+		reqCount = requests.length;
+		await send(switchSession, "Follow up on other provider");
+		await watch(switchSession, "Share session history?");
+		switchSession.pty.write("\x1b");
+		await delay(150);
+		assert.equal(requests.length, reqCount, "Declining provider switch sends zero requests");
+		const retrySwitchOffset = switchSession.raw.length;
+		switchSession.pty.write("\r");
+		await until(() => switchSession.raw.slice(retrySwitchOffset).includes("Share session history?"), "Draft reopened switch consent", switchSession);
+		switchSession.pty.write("\r");
+		await until(() => switchSession.raw.slice(retrySwitchOffset).includes("Last turn: saved"), "Approved provider switch saved", switchSession);
+		assert.equal(requests.length, reqCount + 1);
+		const switchPayload = requestText(requests.at(-1)).join("\n");
+		assertContainsAll(switchPayload, [alphaSummary, alphaSha], "Provider switch includes summary");
+		assertExcludesAll(switchPayload, [alphaExcerpt, ambientToken, SECRET], "Provider switch excludes raw excerpt");
+		await quit(switchSession);
+
+		// Approve skill in alpha via /skills and reuse in a fresh session with per-use confirmation.
+		const alphaSkillId = sha256Hex(`${alphaPid}\0${alphaSessionId}\0${alphaTurnId}`).slice(0, 16);
+		const approveSkill = launch("alpha approve v2 skill", alphaDir);
+		await watch(approveSkill, "1 skill draft (/skills)");
+		await send(approveSkill, `/skills ${alphaSkillId}`);
+		await watch(approveSkill, "Approve draft");
+		const approveSkillOffset = approveSkill.raw.length;
+		approveSkill.pty.write("\r");
+		await until(() => stripAnsi(approveSkill.raw.slice(approveSkillOffset)).includes("Approved skill"), "Alpha v2 skill approved", approveSkill);
+		await quit(approveSkill);
+
+		reqCount = requests.length;
+		const reuseSkill = launch("alpha reuse v2 skill", alphaDir);
+		await watch(reuseSkill, "1 approved skill (/skills)");
+		await send(reuseSkill, recallPrompt);
+		await watch(reuseSkill, "Use approved project skill?");
+		assertContainsAll(compactText(reuseSkill.raw), ["Send with skill v1", alphaSkillId, alphaSummary], "Skill reuse disclosure");
+		const reuseSaveOffset = reuseSkill.raw.length;
+		reuseSkill.pty.write("\r");
+		await until(() => reuseSkill.raw.slice(reuseSaveOffset).includes("Last turn: saved"), "Alpha skill reuse saved", reuseSkill);
+		assert.equal(requests.length, reqCount + 1);
+		const reusePayload = requestText(requests.at(-1)).join("\n");
+		assertContainsAll(reusePayload, ["(v1)", alphaSkillId, alphaSummary, alphaSessionId, alphaTurnId, alphaSha], "Skill reuse payload");
+		assertExcludesAll(reusePayload, [alphaExcerpt, ambientToken, SECRET], "Skill reuse exclusions");
+		assert(!requests.at(-1).tools?.length);
+		await quit(reuseSkill);
+
+		// 4. Forget the v2 outcome, restart, verify exclusions, and exercise --no-learning.
+		const forgetRun = launch("alpha forget v2 outcome", alphaDir);
+		await watch(forgetRun, "1 approved skill (/skills)");
+		await send(forgetRun, `/skills ${alphaSkillId}`);
+		await watch(forgetRun, "Forget outcome");
+		for (let i = 0; i < 4; i++) {
+			forgetRun.pty.write("\x1b[B");
+			await delay(40);
+		}
+		await until(() => stripAnsi(forgetRun.raw).includes("→ Forget outcome"), "Selected Forget outcome", forgetRun);
+		forgetRun.pty.write("\r");
+		await watch(forgetRun, "Retained local transcript");
+		forgetRun.pty.write("\r");
+		await until(() => spacedText(forgetRun.raw).includes("Forgot outcome (session"), "V2 outcome forgotten", forgetRun);
+		await quit(forgetRun);
+
+		const afterForgetBytes = readFileSync(alphaSessionFile);
+		const forgetVerify = launch("alpha verify exclusions after forget", alphaDir, ["--session", alphaSessionId]);
+		await watch(forgetVerify, "Last turn: saved");
+		const fSrcOffset = forgetVerify.raw.length;
+		await send(forgetVerify, `/recall-source ${alphaSessionId} ${alphaTurnId}`);
+		await until(() => stripAnsi(forgetVerify.raw.slice(fSrcOffset)).includes("No verified source for that turn"), "Forgotten v2 excluded from /recall-source", forgetVerify);
+		const fVerOffset = forgetVerify.raw.length;
+		await send(forgetVerify, "/verify-outcome");
+		await until(() => spacedText(forgetVerify.raw.slice(fVerOffset)).includes("forgotten"), "Forgotten v2 refused re-verification", forgetVerify);
+		await quit(forgetVerify);
+		assert(readFileSync(alphaSessionFile).subarray(0, afterForgetBytes.length).equals(afterForgetBytes), "Original v2 transcript retained on disk");
+		assert(
+			readEntries(alphaSessionFile).some(
+				(e) => e.customType === "openfrost.verified-outcome.v2" && e.data?.source?.text === alphaExcerpt,
+			),
+			"Evidence retained in local JSONL",
+		);
+
+		// Learned-history replay excluded for forgotten v2 outcome and fresh recall / draft recreation excluded.
+		reqCount = requests.length;
+		const forgetReplay = launch("alpha forget replay check", alphaDir, ["--session", recallSessionId, "--model", "other/fixture-model"]);
+		await watch(forgetReplay, "Last turn: saved");
+		const fReplayOffset = forgetReplay.raw.length;
+		await send(forgetReplay, "Continue after forget");
+		await until(() => forgetReplay.raw.slice(fReplayOffset).includes("Last turn: saved"), "Forgotten replay turn saved", forgetReplay);
+		assert.equal(requests.length, reqCount + 1);
+		assertExcludesAll(requestText(requests.at(-1)).join("\n"), [alphaSummary, alphaSha], "Forgotten learned history omitted");
+		await quit(forgetReplay);
+
+		reqCount = requests.length;
+		const forgetFresh = launch("alpha fresh after forget", alphaDir);
+		await watch(forgetFresh, "OpenFrost ready");
+		assertExcludesAll(compactText(forgetFresh.raw), ["skill draft", "approved skill"], "Forgotten draft not recreated on restart");
+		const fFreshOffset = forgetFresh.raw.length;
+		await send(forgetFresh, recallPrompt);
+		await until(() => forgetFresh.raw.slice(fFreshOffset).includes("Last turn: saved"), "Fresh prompt after forget saved without offer", forgetFresh);
+		assert.equal(requests.length, reqCount + 1);
+		assertExcludesAll(forgetFresh.raw.slice(fFreshOffset), ["Share recalled outcome?", "Use approved project skill?"], "No recall or skill offered after forget");
+		assertExcludesAll(requestText(requests.at(-1)).join("\n"), [alphaSummary, alphaSha, alphaExcerpt], "Forgotten outcome omitted from fresh request");
+		await quit(forgetFresh);
+
+		// --no-learning against an unverified saved turn and against a session with prior learned context.
+		const noLearnSeed = launch("seed unverified saved turn for no-learning", noLearnDir);
+		await watch(noLearnSeed, "OpenFrost ready");
+		await send(noLearnSeed, "Save unverified turn for no-learning check");
+		await watch(noLearnSeed, "Last turn: saved");
+		await quit(noLearnSeed);
+		const [noLearnFile] = projectSessions(home, noLearnDir);
+		const noLearnBytesBefore = readFileSync(noLearnFile);
+
+		const noLearnUnverified = launch("no-learning on unverified saved turn", noLearnDir, ["--continue", "--no-learning"]);
+		await watch(noLearnUnverified, "Last turn: saved");
+		await watch(noLearnUnverified, "Learning disabled");
+		reqCount = requests.length;
+		const nlOffset = noLearnUnverified.raw.length;
+		await send(noLearnUnverified, "/verify-outcome");
+		await until(() => spacedText(noLearnUnverified.raw.slice(nlOffset)).includes("--no-learning"), "--no-learning refused /verify-outcome", noLearnUnverified);
+		assert.equal(requests.length, reqCount, "--no-learning /verify-outcome sends zero requests");
+		assert(!existsSync(join(home, "projects", projectIdFor(noLearnDir), "skills.json")), "--no-learning wrote no skills.json");
+		await quit(noLearnUnverified);
+		assert(readFileSync(noLearnFile).subarray(0, noLearnBytesBefore.length).equals(noLearnBytesBefore));
+		assert(!readEntries(noLearnFile).some((e) => e.customType?.startsWith("openfrost.verified-outcome")));
+
+		// Seed an unforgotten beta skill reuse session, then resume it with --no-learning.
+		const betaSkillId = sha256Hex(`${projectIdFor(betaDir)}\0${betaSessionId}\0${betaTurnId}`).slice(0, 16);
+		const betaApprove = launch("beta approve skill for no-learning/downgrade", betaDir);
+		await watch(betaApprove, "1 skill draft (/skills)");
+		await send(betaApprove, `/skills ${betaSkillId}`);
+		await watch(betaApprove, "Approve draft");
+		betaApprove.pty.write("\r");
+		await watch(betaApprove, "Approved skill");
+		await quit(betaApprove);
+
+		const betaReuse = launch("beta reuse session", betaDir);
+		await watch(betaReuse, "1 approved skill (/skills)");
+		await send(betaReuse, recallPrompt);
+		await watch(betaReuse, "Use approved project skill?");
+		const bReuseSave = betaReuse.raw.length;
+		betaReuse.pty.write("\r");
+		await until(() => betaReuse.raw.slice(bReuseSave).includes("Last turn: saved"), "Beta reuse saved", betaReuse);
+		await quit(betaReuse);
+		const betaReuseFile = projectSessions(home, betaDir).find((f) =>
+			readEntries(f).some((e) => e.customType === "openfrost.applied-skill.v1"),
+		);
+		const betaReuseSessionId = readEntries(betaReuseFile)[0].id;
+		const betaStoreBeforeNl = readFileSync(join(home, "projects", projectIdFor(betaDir), "skills.json"));
+
+		reqCount = requests.length;
+		const nlLearned = launch("beta no-learning learned context", betaDir, ["--session", betaReuseSessionId, "--no-learning"]);
+		await watch(nlLearned, "Learning disabled");
+		const nlFollowOffset = nlLearned.raw.length;
+		await send(nlLearned, "Follow up under --no-learning");
+		await until(() => nlLearned.raw.slice(nlFollowOffset).includes("Last turn: saved"), "--no-learning follow-up saved", nlLearned);
+		assert.equal(requests.length, reqCount + 1);
+		assertExcludesAll(requestText(requests.at(-1)).join("\n"), [betaSummary, betaSkillId, betaSha], "--no-learning omits learned context");
+		assert(readFileSync(join(home, "projects", projectIdFor(betaDir), "skills.json")).equals(betaStoreBeforeNl));
+		await quit(nlLearned);
+
+		// 5. Downgrade beta v2 session to priorEntry, send ordinary follow-up, then re-upgrade and recover evidence.
+		if (priorEntry) {
+			reqCount = requests.length;
+			const downgraded = launch("beta v2 session downgraded", betaDir, ["--session", betaSessionId], priorEntry);
+			await watch(downgraded, "Last turn: saved");
+			const dgOffset = downgraded.raw.length;
+			await send(downgraded, "Ordinary follow-up on previous preview");
+			await until(() => downgraded.raw.slice(dgOffset).includes("Last turn: saved"), "Downgraded follow-up saved", downgraded);
+			assert.equal(requests.length, reqCount + 1);
+			assertExcludesAll(
+				requestText(requests.at(-1)).join("\n"),
+				[betaSummary, betaExcerpt, betaSha],
+				"Previous preview omits v2 summary, excerpt, and digest",
+			);
+			await quit(downgraded);
+
+			const reupgraded = launch("beta v2 session re-upgraded", betaDir, ["--session", betaSessionId]);
+			await watch(reupgraded, "Last turn: saved");
+			const reupSrcOffset = reupgraded.raw.length;
+			await send(reupgraded, `/recall-source ${betaSessionId} ${betaTurnId}`);
+			await until(
+				() => compactText(reupgraded.raw.slice(reupSrcOffset)).includes("beta/pool.ts:19 ✓ pool_limit=16"),
+				"Re-upgraded preview recovers v2 evidence via /recall-source",
+				reupgraded,
+			);
+			reupgraded.pty.write("\x1b");
+			await delay(100);
+			await quit(reupgraded);
+		}
+
+		provider.assertNoErrors();
+		assert(requests.every((body) => !body.tools?.length), "No tools granted");
+		assert(requests.flatMap(requestText).every((text) => !text?.includes(SECRET) && !text?.includes(ambientToken)));
+	});
+}
+
 async function main() {
 	const { entry, ptyModule, priorEntry, scenarios } = parseCli(process.argv.slice(2));
 	const { spawn } = createRequire(import.meta.url)(resolve(ptyModule));
@@ -2606,6 +3445,7 @@ async function main() {
 		else if (scenario === "skills") await runSkillsScenario(spawn, entry);
 		else if (scenario === "reuse") await runReuseScenario(spawn, entry, priorEntry);
 		else if (scenario === "trials") await runTrialsScenario(spawn, entry);
+		else if (scenario === "verify-outcome") await runVerifyOutcomeScenario(spawn, entry, priorEntry);
 		else if (scenario === "recovery" || scenario === "recovery-no-learning") await runRecoveryScenario(spawn, entry, scenario);
 	}
 

@@ -20,7 +20,7 @@ npm run check:model-data
 npm run build:offline
 $frostStage = node scripts/stage-openfrost-preview.mjs
 npm pack $frostStage --pack-destination .artifacts --ignore-scripts
-npm install -g --ignore-scripts ./.artifacts/openfrost-preview-0.1.0-preview.3.tgz
+npm install -g --ignore-scripts ./.artifacts/openfrost-preview-0.1.0.tgz
 openfrost-preview --version
 ```
 
@@ -68,13 +68,16 @@ machine that owns the **local** preview home:
 
 1. Close previews using this home. From PowerShell in the original project,
    identify its lock and record the **entire** owner token and preview home.
-   These commands use the same canonical project path and hash as the preview:
+   These commands use the preview's project hash and resolve the project data
+   directory before locating its sibling lock.
 
    ```powershell
    $previewHome = if ($env:OPENFROST_PREVIEW_HOME) { (Resolve-Path -LiteralPath $env:OPENFROST_PREVIEW_HOME).Path } else { Join-Path $HOME '.openfrost-preview' }
    $id = node -p "require('node:crypto').createHash('sha256').update(require('node:fs').realpathSync(process.cwd())).digest('hex')"
    if ($LASTEXITCODE -ne 0 -or $id -notmatch '^[a-f0-9]{64}$') { throw 'Cannot identify project' }
    $projectData = Join-Path (Join-Path $previewHome 'projects') $id
+   $projectData = node -p "require('node:fs').realpathSync(process.argv[1])" -- "$projectData"
+   if ($LASTEXITCODE -ne 0 -or -not $projectData) { throw 'Cannot resolve project data directory' }
    $lock = "$projectData.lock"
    $owner = Join-Path $lock 'owner'
    Get-Content -LiteralPath $owner -Raw -ErrorAction Stop
@@ -109,6 +112,20 @@ machine that owns the **local** preview home:
    another prompt. Keep the backup and renamed lock until you have confirmed
    the transcript. Reopening does not retry an interrupted turn.
 
+### Record a result you verified
+
+After trying the latest saved answer, run `/verify-outcome` in that session.
+Describe what worked and how you checked it, then paste a short excerpt of
+the evidence. Redact credentials and other sensitive information before
+pasting. Review the turn reference and result, then confirm the local save.
+Escape closes the dialog without recording a result.
+
+OpenFrost saves the outcome and evidence in the project transcript. The
+command sends zero provider requests. It requires a saved latest turn, works
+after `/resume`, and records one outcome per turn. A later matching prompt
+can offer the summary and provenance for sharing. Open the evidence locally
+with `/recall-source` or review the drafted procedure with `/skills`.
+
 ### Recall an earlier result
 
 Ask your question in a fresh session. If the project's active history contains
@@ -117,8 +134,8 @@ session, turn, and source fingerprint. The dialog names the destination and
 offers to send the prompt with or without the recalled outcome. Escape keeps
 the draft.
 
-Recall uses verified outcomes already recorded in the project. It searches up to
-256 recent active sessions within a read budget of 16 MiB.
+Recall uses recorded outcomes from this preview and earlier versions. It
+searches up to 256 recent active sessions within a read budget of 16 MiB.
 
 Use the displayed `/recall-source <session-id> <turn-id>` command to inspect the
 saved excerpt locally. The viewer displays control characters as escapes where
@@ -131,8 +148,8 @@ sharing that history with a different provider or endpoint.
 When OpenFrost finds an existing verified outcome, it can turn that outcome into
 a draft procedure with a trigger, prerequisites, steps, a verification check,
 and the source. Use `/skills` to inspect the draft and its saved evidence, then
-approve or decline it. The workflow starts from outcomes recorded by earlier
-previews.
+approve or decline it. The workflow starts from a verified outcome recorded
+in the project.
 
 When a matching request would add a skill to the session, **Use approved
 project skill?** shows the version, procedure, source, and model destination.

@@ -14,8 +14,8 @@ if (!existsSync(join(agent, bin["openfrost-preview"]))) {
 
 const manifest = {
 	name: "openfrost-preview",
-	version: "0.1.0-preview.3",
-	description: "OpenFrost personal terminal agent core preview",
+	version: "0.1.0",
+	description: "OpenFrost personal terminal agent",
 	type: "module",
 	bin,
 	piConfig: { name: "openfrost-preview", configDir: ".openfrost-preview" },

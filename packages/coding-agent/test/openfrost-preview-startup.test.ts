@@ -350,4 +350,34 @@ describe("OpenFrost preview startup", () => {
 		setStatusSpy.mockRestore();
 		expect(learningDisabledStatus).toBe("Learning disabled");
 	});
+
+	it("reports the OpenFrost 0.1.0 version and help text without leaking Pi's workspace version", async () => {
+		const logSpy = vi.spyOn(console, "log").mockImplementation(() => {});
+
+		await startOpenFrost(["--version"]);
+		expect(logSpy).toHaveBeenCalledWith("OpenFrost 0.1.0 · Pi fb0fe823539f6d04850f6e34748c01f01f212e1f");
+
+		logSpy.mockClear();
+		await startOpenFrost(["--help"]);
+		expect(logSpy).toHaveBeenCalledTimes(1);
+		const helpOutput = String(logSpy.mock.calls[0]?.[0] ?? "");
+		expect(helpOutput).toContain("OpenFrost 0.1.0");
+		expect(helpOutput).toContain("Usage: openfrost-preview");
+		expect(helpOutput).toContain("/verify-outcome");
+		expect(helpOutput).not.toContain("1.7.0");
+	});
+
+	it("allowlists /verify-outcome", async () => {
+		let allowedCommands: ReadonlySet<string> | undefined;
+		vi.spyOn(InteractiveMode.prototype, "run").mockImplementation(async function (this: InteractiveMode) {
+			const internal = this as unknown as {
+				options: { allowedSlashCommands?: ReadonlySet<string> };
+				stop: () => void;
+			};
+			allowedCommands = internal.options.allowedSlashCommands;
+			internal.stop();
+		});
+		await startOpenFrost([]);
+		expect(allowedCommands?.has("verify-outcome")).toBe(true);
+	});
 });

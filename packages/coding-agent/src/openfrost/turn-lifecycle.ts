@@ -7,7 +7,7 @@ import type {
 	ContextEventResult,
 } from "../core/extensions/types.ts";
 import type { ProjectedSessionEntry, SessionEntry, SessionManager } from "../core/session-manager.ts";
-import { SOURCE_MARKER, TURN_END_TYPE, TURN_START_TYPE } from "./verified-outcomes.ts";
+import { SOURCE_MARKER, TURN_END_TYPE, TURN_START_TYPE, type VerifiedOutcomeV2Data } from "./verified-outcomes.ts";
 
 export const RECALLED_OUTCOME_TYPE = "openfrost.recalled-outcome.v1";
 export const APPLIED_SKILL_TYPE = "openfrost.applied-skill.v1";
@@ -49,6 +49,8 @@ export type TurnPreparation = {
 };
 
 export type InputGateResult = { kind: "ready" } | { kind: "blocked"; reason: "storage-failed" | "busy" };
+
+export type VerifyGateResult = { kind: "ready" } | { kind: "blocked"; reason: "storage-failed" | "busy" | "verifying" };
 
 export type DispatchCheckResult = { kind: "started"; turnId: string } | { kind: "already-started"; turnId: string };
 
@@ -156,6 +158,7 @@ export class TurnLifecycle {
 	private succeeded = false;
 	private storageFailed = false;
 	private preparing = false;
+	private verifying = false;
 	private prepared: PreparedTurn | undefined;
 	private canReplayEvidence: CanReplayEvidence | undefined;
 
@@ -172,8 +175,27 @@ export class TurnLifecycle {
 	/** Check whether a new user input can enter turn preparation. */
 	checkInputGate(isIdle: boolean, hasStreamingBehavior: boolean): InputGateResult {
 		if (this.storageFailed) return { kind: "blocked", reason: "storage-failed" };
-		if (this.preparing || !isIdle || hasStreamingBehavior) return { kind: "blocked", reason: "busy" };
+		if (this.verifying || this.preparing || !isIdle || hasStreamingBehavior)
+			return { kind: "blocked", reason: "busy" };
 		return { kind: "ready" };
+	}
+
+	/** Check whether /verify-outcome can open its exclusive local verification dialog. */
+	checkVerifyGate(isIdle: boolean): VerifyGateResult {
+		if (this.storageFailed) return { kind: "blocked", reason: "storage-failed" };
+		if (this.verifying) return { kind: "blocked", reason: "verifying" };
+		if (this.preparing || !isIdle || this.running !== undefined) return { kind: "blocked", reason: "busy" };
+		return { kind: "ready" };
+	}
+
+	/** Mark the exclusive outcome-verification dialog active or inactive. */
+	setVerifying(active: boolean): void {
+		this.verifying = active;
+	}
+
+	/** Durably append a verified outcome record, latching storage failure if persistence throws. */
+	appendVerifiedOutcome(customType: string, data: VerifiedOutcomeV2Data): string {
+		return this.save(customType, data);
 	}
 
 	/** Snapshot protected history and destination approval state while preparing a turn. */
@@ -380,9 +402,9 @@ export class TurnLifecycle {
 		}
 	}
 
-	private save(type: string, data: TurnStartRecord | TurnEndRecord): void {
+	private save(type: string, data: TurnStartRecord | TurnEndRecord | VerifiedOutcomeV2Data): string {
 		try {
-			this.session.appendCustomEntry(type, data);
+			return this.session.appendCustomEntry(type, data);
 		} catch (error) {
 			this.storageFailed = true;
 			throw new Error(STORAGE_FAILED_MESSAGE, { cause: error });

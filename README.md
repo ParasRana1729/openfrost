@@ -11,14 +11,15 @@ projects. Its codebase started from
 - [Preview guide](docs/openfrost-core-preview.md) explains how to build, install, and use the command.
 - [Verification record](docs/openfrost-preview-verification.md) lists the artifacts tested and the results for each.
 
-## Core preview
+## Install OpenFrost
 
-Build and install the preview using the
-[setup guide](docs/openfrost-core-preview.md#build-and-pack-on-windows). Run
-`openfrost-preview` from your project directory and choose a configured model
-with `/model`.
+OpenFrost 0.1.0 supports Linux x86_64 in an interactive PTY or tmux. See the
+[install and rollback guide](docs/openfrost-release.md) for the verified
+installer and checksum. Run `openfrost-preview` from your project directory
+and choose a configured model with `/model`.
 
 - Ask a question or follow up in the composer. Press Escape to cancel a response.
+- After checking a saved answer, use `/verify-outcome` to record what worked.
 - When an earlier verified result matches, choose whether to share it with
   the selected model.
 - Use `/resume` to reopen a project session or `openfrost-preview --continue`
