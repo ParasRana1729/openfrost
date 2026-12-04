@@ -180,8 +180,8 @@ lease exits with a diagnostic. The POSIX directory flush and error propagation
 were verified with filesystem fault injection.
 
 The founder accepted preview.3 for learning development after confirming
-AMD Token Factory and `/resume` worked. The invited-user pilot and remaining
-production-readiness checks are tracked in [progress.md](../progress.md).
+AMD Token Factory and `/resume` worked. The automated return-visit results
+and remaining production-readiness checks are tracked in [progress.md](../progress.md).
 
 ### Linux candidate verification
 
@@ -297,7 +297,7 @@ picker to recover the saved answer and conversation.
 
 All six visits recovered the intended answer and context. Reopening sent
 zero requests, no other project's sessions appeared, and each visit exited
-cleanly. The founder and invited-user pilot with real work remains open.
+cleanly. This run meets the PRD’s automated return-visit target on Linux.
 
 #### Regression tests
 
