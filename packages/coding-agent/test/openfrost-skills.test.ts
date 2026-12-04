@@ -8,10 +8,17 @@ import {
 	approveSkillProposal,
 	declineSkillProposal,
 	diffSkillProcedures,
+	disableSkillVersion,
+	findSessionTranscriptPath,
+	forgetOutcome,
+	forgetSkill,
+	formatEditableProcedure,
 	formatSkillInspection,
 	getActiveSkillVersion,
+	parseEditableProcedure,
 	proposeSkillUpdate,
 	readProjectSkillStore,
+	revertSkillVersion,
 	SKILL_STORE_FILENAME,
 	syncProjectSkills,
 } from "../src/openfrost/skills.ts";
@@ -323,6 +330,191 @@ describe("OpenFrost L2 skill drafting and review store", () => {
 		expect(promoted.skills[0]!.activeVersion).toBe(2);
 		expect(promoted.skills[0]!.versions.map((v) => v.version)).toEqual([1, 2]);
 		expect(readFileSync(seeded.file)).toEqual(originalBytesAfterUpdate);
+	});
+
+	it("disables versions, reverts to reviewed versions, and blocks reverting to disabled versions", async () => {
+		const session = SessionManager.create(alphaDir, alphaSessionDir);
+		const seeded = seedVerifiedOutcome(session, alphaDir, {
+			prompt: "Fix SQLITE_BUSY",
+			source: makeSource("sqlite.log", "ERROR SQLITE_BUSY\n"),
+			answer: "Enable WAL mode.",
+			outcomeText: "Enabled WAL mode.",
+		});
+		const originalBytes = readFileSync(seeded.file);
+
+		const synced = await syncProjectSkills(alphaSessionDir, alphaDir, () => {});
+		const skillId = synced.store.skills[0]!.skillId;
+		const v1Store = approveSkillProposal(alphaSessionDir, alphaDir, skillId, () => {});
+		const v1 = getActiveSkillVersion(v1Store.skills[0]!)!;
+
+		proposeSkillUpdate(
+			alphaSessionDir,
+			alphaDir,
+			skillId,
+			{
+				...v1.procedure,
+				steps: [...v1.procedure.steps, "Set synchronous=NORMAL."],
+				verification: "Confirm WAL mode and synchronous=NORMAL.",
+			},
+			() => {},
+		);
+		const v2Store = approveSkillProposal(alphaSessionDir, alphaDir, skillId, () => {});
+		expect(v2Store.skills[0]!.activeVersion).toBe(2);
+
+		// Disable active v2 -> no active version remains; v1 is not silently re-activated.
+		const disabledStore = disableSkillVersion(alphaSessionDir, alphaDir, skillId, 2, () => {});
+		const afterDisable = disabledStore.skills[0]!;
+		expect(afterDisable.activeVersion).toBeUndefined();
+		expect(getActiveSkillVersion(afterDisable)).toBeUndefined();
+		expect(afterDisable.versions.find((v) => v.version === 2)?.status).toBe("disabled");
+		expect(afterDisable.versions.find((v) => v.version === 2)?.disabledAt).toEqual(expect.any(String));
+		expect(afterDisable.versions.find((v) => v.version === 1)?.status).toBe("approved");
+
+		// Disabled version cannot be reverted to.
+		expect(() => revertSkillVersion(alphaSessionDir, alphaDir, skillId, 2, () => {})).toThrow(/disabled/i);
+
+		// Proposing an edit while all active versions are disabled advances targetVersion past maxVersion (v3, not v1).
+		const editedWhileDisabled = proposeSkillUpdate(
+			alphaSessionDir,
+			alphaDir,
+			skillId,
+			{
+				...v1.procedure,
+				verification: "Verify busy_timeout=5000.",
+			},
+			() => {},
+		);
+		expect(editedWhileDisabled.skills[0]!.pendingProposal?.targetVersion).toBe(3);
+
+		// Reverting to reviewed v1 restores v1 as active, updates pending proposal baseVersion, and survives restart.
+		const revertedStore = revertSkillVersion(alphaSessionDir, alphaDir, skillId, 1, () => {});
+		const afterRevert = revertedStore.skills[0]!;
+		expect(afterRevert.activeVersion).toBe(1);
+		expect(getActiveSkillVersion(afterRevert)?.version).toBe(1);
+		expect(afterRevert.pendingProposal?.baseVersion).toBe(1);
+		expect(formatSkillInspection(afterRevert)).toContain("Changes from approved v1:");
+
+		const reloaded = readProjectSkillStore(alphaSessionDir, alphaDir);
+		expect(reloaded).toEqual(revertedStore);
+		expect(readFileSync(seeded.file)).toEqual(originalBytes);
+
+		// Lease loss rejects disable and revert without changing disk state.
+		const diskBefore = readFileSync(join(alphaSessionDir, SKILL_STORE_FILENAME));
+		expect(() =>
+			disableSkillVersion(alphaSessionDir, alphaDir, skillId, 1, () => {
+				throw new Error("Lease lost");
+			}),
+		).toThrow(/Lease lost/);
+		expect(() =>
+			revertSkillVersion(alphaSessionDir, alphaDir, skillId, 1, () => {
+				throw new Error("Lease lost");
+			}),
+		).toThrow(/Lease lost/);
+		expect(readFileSync(join(alphaSessionDir, SKILL_STORE_FILENAME))).toEqual(diskBefore);
+	});
+
+	it("forgets skills and outcomes without leaving searchable material, prevents revival, and isolates projects", async () => {
+		const session = SessionManager.create(alphaDir, alphaSessionDir);
+		const firstOutcome = seedVerifiedOutcome(session, alphaDir, {
+			prompt: "Fix ERR_ALPHA_ONE",
+			source: makeSource("one.log", "ERROR ERR_ALPHA_ONE\n"),
+			answer: "1. Clear lock one.\n2. Restart service one.",
+			outcomeText: "UNIQUE_SKILL_SECRET_ONE: Cleared lock one.",
+		});
+		const secondOutcome = seedVerifiedOutcome(session, alphaDir, {
+			prompt: "Fix ERR_ALPHA_TWO",
+			source: makeSource("two.log", "ERROR ERR_ALPHA_TWO\n"),
+			answer: "1. Clear lock two.\n2. Restart service two.",
+			outcomeText: "UNIQUE_OUTCOME_SECRET_TWO: Cleared lock two.",
+		});
+		const betaSession = SessionManager.create(betaDir, betaSessionDir);
+		const betaSeed = seedVerifiedOutcome(betaSession, betaDir, {
+			prompt: "Fix ERR_BETA_ONLY",
+			source: makeSource("beta.log", "ERROR ERR_BETA_ONLY\n"),
+			answer: "Restart beta.",
+			outcomeText: "BETA_SECRET_NEVER_FORGOTTEN_BY_ALPHA",
+		});
+		const alphaTranscriptBytes = readFileSync(firstOutcome.file);
+		const betaTranscriptBytes = readFileSync(betaSeed.file);
+
+		const synced = await syncProjectSkills(alphaSessionDir, alphaDir, () => {});
+		const skillOne = synced.store.skills.find((s) => s.originTurnId === firstOutcome.turnId)!;
+		const skillTwo = synced.store.skills.find((s) => s.originTurnId === secondOutcome.turnId)!;
+		approveSkillProposal(alphaSessionDir, alphaDir, skillOne.skillId, () => {});
+		approveSkillProposal(alphaSessionDir, alphaDir, skillTwo.skillId, () => {});
+
+		// Forget skill one explicitly: clears procedure/versions/proposals from skills.json, leaves transcript intact.
+		const afterForgetSkill = forgetSkill(alphaSessionDir, alphaDir, skillOne.skillId, () => {});
+		const forgottenOne = afterForgetSkill.skills.find((s) => s.skillId === skillOne.skillId)!;
+		expect(forgottenOne.forgotten).toBe(true);
+		expect(forgottenOne.activeVersion).toBeUndefined();
+		expect(forgottenOne.versions).toEqual([]);
+		expect(forgottenOne.pendingProposal).toBeUndefined();
+		expect(forgottenOne.declinedProposals).toEqual([]);
+		expect(getActiveSkillVersion(forgottenOne)).toBeUndefined();
+
+		const storeTextAfterSkillForget = readFileSync(join(alphaSessionDir, SKILL_STORE_FILENAME), "utf8");
+		expect(storeTextAfterSkillForget).not.toContain("UNIQUE_SKILL_SECRET_ONE");
+		expect(storeTextAfterSkillForget).not.toContain("Clear lock one.");
+		expect(storeTextAfterSkillForget).not.toContain("one.log");
+
+		// Forget outcome two explicitly: clears derived skill AND records outcome keys in forgottenOutcomeKeys.
+		const afterForgetOutcome = await forgetOutcome(
+			alphaSessionDir,
+			alphaDir,
+			secondOutcome.sessionId,
+			secondOutcome.turnId,
+			() => {},
+		);
+		const forgottenTwo = afterForgetOutcome.skills.find((s) => s.skillId === skillTwo.skillId)!;
+		expect(forgottenTwo.forgotten).toBe(true);
+		expect(forgottenTwo.versions).toEqual([]);
+		expect(afterForgetOutcome.forgottenOutcomeKeys).toContain(`${secondOutcome.sessionId}:${secondOutcome.turnId}`);
+		expect(afterForgetOutcome.forgottenOutcomeKeys).toContain(secondOutcome.verificationRecordId);
+
+		const storeTextAfterOutcomeForget = readFileSync(join(alphaSessionDir, SKILL_STORE_FILENAME), "utf8");
+		expect(storeTextAfterOutcomeForget).not.toContain("UNIQUE_OUTCOME_SECRET_TWO");
+		expect(storeTextAfterOutcomeForget).not.toContain("Clear lock two.");
+		expect(storeTextAfterOutcomeForget).not.toContain("two.log");
+
+		// Cross-project forgetOutcome is refused and leaves alpha store untouched.
+		await expect(
+			forgetOutcome(alphaSessionDir, alphaDir, betaSeed.sessionId, betaSeed.turnId, () => {}),
+		).rejects.toThrow(/No verified outcome found/);
+
+		// Reopening and resyncing after restart never revives forgotten skill or outcome.
+		const resyncAfterRestart = await syncProjectSkills(alphaSessionDir, alphaDir, () => {});
+		expect(resyncAfterRestart.changed).toBe(false);
+		expect(resyncAfterRestart.addedDrafts).toBe(0);
+		expect(resyncAfterRestart.store.skills.every((s) => s.forgotten === true)).toBe(true);
+
+		// Transcript files remain untouched on disk and discoverable by sessionId.
+		expect(findSessionTranscriptPath(alphaSessionDir, firstOutcome.sessionId)).toBe(firstOutcome.file);
+		expect(readFileSync(firstOutcome.file)).toEqual(alphaTranscriptBytes);
+		expect(readFileSync(betaSeed.file)).toEqual(betaTranscriptBytes);
+
+		// Corrupt forgottenOutcomeKeys fails closed.
+		writeFileSync(
+			join(alphaSessionDir, SKILL_STORE_FILENAME),
+			JSON.stringify({ version: 1, projectId: projectId(alphaDir), skills: [], forgottenOutcomeKeys: "bad" }),
+		);
+		expect(() => readProjectSkillStore(alphaSessionDir, alphaDir)).toThrow();
+	});
+
+	it("round-trips editable procedures and rejects malformed procedure edits", () => {
+		const procedure = {
+			title: "Fix SQLITE_BUSY",
+			trigger: "When encountering: Fix SQLITE_BUSY",
+			prerequisites: ["In canonical project workspace", "SQLite >= 3.35"],
+			steps: ["Enable WAL mode.", "Set busy_timeout=5000."],
+			verification: "Confirm concurrent writes succeed.",
+		};
+		const formatted = formatEditableProcedure(procedure);
+		expect(parseEditableProcedure(formatted)).toEqual({ ok: true, procedure });
+		expect(parseEditableProcedure("Title: Only title")).toEqual({
+			ok: false,
+			error: expect.stringContaining("Trigger"),
+		});
 	});
 });
 

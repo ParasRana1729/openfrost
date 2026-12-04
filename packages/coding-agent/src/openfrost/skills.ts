@@ -1,9 +1,27 @@
 import { createHash, randomUUID } from "node:crypto";
-import { closeSync, constants, fstatSync, lstatSync, openSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import {
+	closeSync,
+	constants,
+	type Dirent,
+	fstatSync,
+	lstatSync,
+	openSync,
+	readdirSync,
+	readFileSync,
+	readSync,
+	renameSync,
+	unlinkSync,
+	writeFileSync,
+} from "node:fs";
 import { dirname, join } from "node:path";
 import { canonicalizePath, resolvePath } from "../utils/paths.ts";
 import { fsyncDirectory, projectId } from "./storage.ts";
-import { readProjectVerifiedOutcomes, type VerifiedOutcome } from "./verified-outcomes.ts";
+import {
+	compareNewestFirst,
+	readProjectVerifiedOutcomes,
+	readVerifiedOutcomeByTurn,
+	type VerifiedOutcome,
+} from "./verified-outcomes.ts";
 
 export const SKILL_STORE_FILENAME = "skills.json";
 
@@ -424,9 +442,18 @@ function parseSkillStore(raw: unknown, expectedProjectId: string): ProjectSkillS
 		if (!parsed) throw new Error("OpenFrost skill store contains an invalid skill record.");
 		skills.push(parsed);
 	}
-	const forgottenOutcomeKeys = Array.isArray(raw.forgottenOutcomeKeys)
-		? raw.forgottenOutcomeKeys.filter((key): key is string => typeof key === "string")
-		: [];
+	const forgottenOutcomeKeys: string[] = [];
+	if (raw.forgottenOutcomeKeys !== undefined) {
+		if (!Array.isArray(raw.forgottenOutcomeKeys)) {
+			throw new Error("OpenFrost skill store contains invalid forgottenOutcomeKeys.");
+		}
+		for (const key of raw.forgottenOutcomeKeys) {
+			if (typeof key !== "string" || key.length === 0) {
+				throw new Error("OpenFrost skill store contains an invalid forgotten outcome key.");
+			}
+			forgottenOutcomeKeys.push(key);
+		}
+	}
 	return {
 		version: 1,
 		projectId: expectedProjectId,
@@ -500,8 +527,17 @@ function writeProjectSkillStore(sessionDir: string, store: ProjectSkillStore, as
 	const tmpPath = `${target}.${randomUUID()}.tmp`;
 	const serialized = `${JSON.stringify(store, null, 2)}\n`;
 	writeFileSync(tmpPath, serialized, { flag: "wx", mode: 0o600, flush: true });
-	assertLease();
-	renameSync(tmpPath, target);
+	try {
+		assertLease();
+		renameSync(tmpPath, target);
+	} catch (error) {
+		try {
+			unlinkSync(tmpPath);
+		} catch {
+			// Best-effort cleanup of staged temp file when lease check or rename fails.
+		}
+		throw error;
+	}
 	fsyncDirectory(dirname(target));
 }
 
@@ -599,7 +635,7 @@ export async function syncProjectSkills(
 		existing.pendingProposal = {
 			proposalId: randomUUID(),
 			...(active ? { baseVersion: active.version } : {}),
-			targetVersion: active ? maxVersion + 1 : 1,
+			targetVersion: maxVersion + 1,
 			procedure: drafted.procedure,
 			provenance: drafted.provenance,
 			sourceVerificationId: drafted.sourceVerificationId,
@@ -622,6 +658,18 @@ export function getActiveSkillVersion(skill: SkillRecord): SkillVersion | undefi
 	if (skill.forgotten || skill.activeVersion === undefined) return undefined;
 	const version = skill.versions.find((candidate) => candidate.version === skill.activeVersion);
 	return version?.status === "approved" ? version : undefined;
+}
+
+/** Return true when a verified outcome has been explicitly forgotten in the project skill store. */
+export function isOutcomeForgotten(
+	store: ProjectSkillStore,
+	sessionId: string,
+	turnId: string,
+	verificationRecordId?: string,
+): boolean {
+	const forgottenKeys = new Set(store.forgottenOutcomeKeys);
+	if (forgottenKeys.has(`${sessionId}:${turnId}`)) return true;
+	return verificationRecordId !== undefined && forgottenKeys.has(verificationRecordId);
 }
 
 /** Approve the pending draft or update proposal for a skill and persist durably. */
@@ -726,7 +774,11 @@ export function proposeSkillUpdate(
 	}
 	const active = getActiveSkillVersion(skill);
 	const latest = skill.versions.at(-1);
-	const provenance = skill.pendingProposal?.provenance ?? active?.provenance ?? latest?.provenance;
+	const provenance =
+		skill.pendingProposal?.provenance ??
+		active?.provenance ??
+		latest?.provenance ??
+		skill.declinedProposals.at(-1)?.provenance;
 	if (!provenance) {
 		throw new Error("Skill provenance is missing.");
 	}
@@ -735,11 +787,14 @@ export function proposeSkillUpdate(
 	if (active && active.draftDigest === draftDigest) {
 		throw new Error("Proposed procedure matches the currently approved version.");
 	}
+	if (!active && skill.pendingProposal && skill.pendingProposal.draftDigest === draftDigest) {
+		throw new Error("Proposed procedure matches the pending proposal.");
+	}
 	const maxVersion = skill.versions.reduce((max, version) => Math.max(max, version.version), 0);
 	skill.pendingProposal = {
 		proposalId: randomUUID(),
 		...(active ? { baseVersion: active.version } : {}),
-		targetVersion: active ? maxVersion + 1 : 1,
+		targetVersion: maxVersion + 1,
 		procedure: sanitized,
 		provenance,
 		sourceVerificationId: `edit:${draftDigest.slice(0, 16)}`,
@@ -748,6 +803,324 @@ export function proposeSkillUpdate(
 	};
 	writeProjectSkillStore(sessionDir, store, assertLease);
 	return store;
+}
+
+/** Disable a reviewed skill version so it leaves active retrieval without removing version history. */
+export function disableSkillVersion(
+	sessionDir: string,
+	cwd: string,
+	skillId: string,
+	version: number | undefined,
+	assertLease: () => void,
+): ProjectSkillStore {
+	assertLease();
+	const store = readProjectSkillStore(sessionDir, cwd);
+	const skill = store.skills.find((candidate) => candidate.skillId === skillId);
+	if (!skill || skill.forgotten) {
+		throw new Error("Skill not found in this project.");
+	}
+	const targetVersion = version ?? skill.activeVersion;
+	if (targetVersion === undefined) {
+		throw new Error("No active skill version to disable.");
+	}
+	const target = skill.versions.find((candidate) => candidate.version === targetVersion);
+	if (!target) {
+		throw new Error(`Skill version v${targetVersion} not found.`);
+	}
+	if (target.status === "disabled") {
+		throw new Error(`Skill version v${targetVersion} is already disabled.`);
+	}
+	target.status = "disabled";
+	target.disabledAt = new Date().toISOString();
+	if (skill.activeVersion === targetVersion) {
+		skill.activeVersion = undefined;
+	}
+	writeProjectSkillStore(sessionDir, store, assertLease);
+	return store;
+}
+
+/** Revert the active skill version to a previously reviewed non-disabled version. */
+export function revertSkillVersion(
+	sessionDir: string,
+	cwd: string,
+	skillId: string,
+	targetVersion: number,
+	assertLease: () => void,
+): ProjectSkillStore {
+	assertLease();
+	const store = readProjectSkillStore(sessionDir, cwd);
+	const skill = store.skills.find((candidate) => candidate.skillId === skillId);
+	if (!skill || skill.forgotten) {
+		throw new Error("Skill not found in this project.");
+	}
+	const target = skill.versions.find((candidate) => candidate.version === targetVersion);
+	if (!target) {
+		throw new Error(`Skill version v${targetVersion} not found.`);
+	}
+	if (target.status !== "approved") {
+		throw new Error(`Skill version v${targetVersion} is disabled and cannot be activated.`);
+	}
+	if (skill.activeVersion === targetVersion) {
+		throw new Error(`Skill version v${targetVersion} is already active.`);
+	}
+	skill.activeVersion = targetVersion;
+	if (skill.pendingProposal) {
+		skill.pendingProposal.baseVersion = targetVersion;
+	}
+	writeProjectSkillStore(sessionDir, store, assertLease);
+	return store;
+}
+
+function clearSkillForForget(skill: SkillRecord, now: string): void {
+	skill.forgotten = true;
+	skill.forgottenAt = now;
+	skill.activeVersion = undefined;
+	skill.versions = [];
+	skill.pendingProposal = undefined;
+	skill.declinedProposals = [];
+}
+
+/** Explicitly forget a skill, clearing its procedure data while leaving the underlying transcript on disk. */
+export function forgetSkill(
+	sessionDir: string,
+	cwd: string,
+	skillId: string,
+	assertLease: () => void,
+): ProjectSkillStore {
+	assertLease();
+	const store = readProjectSkillStore(sessionDir, cwd);
+	const skill = store.skills.find((candidate) => candidate.skillId === skillId);
+	if (!skill || skill.forgotten) {
+		throw new Error("Skill not found in this project.");
+	}
+	clearSkillForForget(skill, new Date().toISOString());
+	writeProjectSkillStore(sessionDir, store, assertLease);
+	return store;
+}
+
+/** Explicitly forget a verified outcome and any derived skill so neither can be recalled or revived. */
+export async function forgetOutcome(
+	sessionDir: string,
+	cwd: string,
+	sessionId: string,
+	turnId: string,
+	assertLease: () => void,
+): Promise<ProjectSkillStore> {
+	assertLease();
+	if (!RECORD_ID_RE.test(sessionId) || !RECORD_ID_RE.test(turnId)) {
+		throw new Error("Invalid session or turn identifier.");
+	}
+	const store = readProjectSkillStore(sessionDir, cwd);
+	const outcomeKey = `${sessionId}:${turnId}`;
+	const matchingSkill = store.skills.find(
+		(candidate) => candidate.originSessionId === sessionId && candidate.originTurnId === turnId,
+	);
+	const verified = await readVerifiedOutcomeByTurn(sessionDir, cwd, sessionId, turnId);
+	const alreadyForgotten = store.forgottenOutcomeKeys.includes(outcomeKey);
+	if (!alreadyForgotten && !matchingSkill && !verified) {
+		throw new Error("No verified outcome found for that turn in this project.");
+	}
+
+	const keysToAdd = new Set<string>([outcomeKey]);
+	if (verified?.verificationRecordId) {
+		keysToAdd.add(verified.verificationRecordId);
+	}
+	if (matchingSkill) {
+		for (const version of matchingSkill.versions) {
+			if (!version.sourceVerificationId.startsWith("edit:")) keysToAdd.add(version.sourceVerificationId);
+			keysToAdd.add(version.provenance.verificationRecordId);
+		}
+		if (matchingSkill.pendingProposal) {
+			if (!matchingSkill.pendingProposal.sourceVerificationId.startsWith("edit:")) {
+				keysToAdd.add(matchingSkill.pendingProposal.sourceVerificationId);
+			}
+			keysToAdd.add(matchingSkill.pendingProposal.provenance.verificationRecordId);
+		}
+		for (const declined of matchingSkill.declinedProposals) {
+			if (!declined.sourceVerificationId.startsWith("edit:")) keysToAdd.add(declined.sourceVerificationId);
+			keysToAdd.add(declined.provenance.verificationRecordId);
+		}
+	}
+
+	const existingKeys = new Set(store.forgottenOutcomeKeys);
+	let changed = false;
+	for (const key of keysToAdd) {
+		if (!existingKeys.has(key)) {
+			store.forgottenOutcomeKeys.push(key);
+			existingKeys.add(key);
+			changed = true;
+		}
+	}
+
+	if (
+		matchingSkill &&
+		(!matchingSkill.forgotten ||
+			matchingSkill.activeVersion !== undefined ||
+			matchingSkill.versions.length > 0 ||
+			matchingSkill.pendingProposal !== undefined ||
+			matchingSkill.declinedProposals.length > 0)
+	) {
+		clearSkillForForget(matchingSkill, new Date().toISOString());
+		changed = true;
+	}
+
+	if (changed) {
+		writeProjectSkillStore(sessionDir, store, assertLease);
+	}
+	return store;
+}
+
+function readSessionIdFromFileHeader(filePath: string): string | undefined {
+	let stat: ReturnType<typeof lstatSync>;
+	try {
+		stat = lstatSync(filePath);
+	} catch {
+		return undefined;
+	}
+	if (stat.isSymbolicLink() || !stat.isFile() || stat.size <= 0) return undefined;
+	const openFlags = constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0);
+	let fd: number;
+	try {
+		fd = openSync(filePath, openFlags);
+	} catch {
+		return undefined;
+	}
+	try {
+		const fdStat = fstatSync(fd);
+		if (!fdStat.isFile() || fdStat.dev !== stat.dev || fdStat.ino !== stat.ino) return undefined;
+		const size = Math.min(fdStat.size, 64 * 1024);
+		const buffer = Buffer.allocUnsafe(size);
+		const bytesRead = readSync(fd, buffer, 0, size, 0);
+		const slice = buffer.subarray(0, bytesRead);
+		const newline = slice.indexOf(10);
+		if (newline === -1 && fdStat.size > size) return undefined;
+		const line = slice
+			.subarray(0, newline === -1 ? slice.length : newline)
+			.toString("utf8")
+			.trim();
+		if (!line) return undefined;
+		const parsed: unknown = JSON.parse(line);
+		if (!isRecord(parsed) || parsed.type !== "session" || typeof parsed.id !== "string") return undefined;
+		return parsed.id;
+	} catch {
+		return undefined;
+	} finally {
+		closeSync(fd);
+	}
+}
+
+/** Locate the retained JSONL transcript file on disk for a session ID without modifying any files. */
+export function findSessionTranscriptPath(sessionDir: string, sessionId: string): string | undefined {
+	if (!sessionDir || !RECORD_ID_RE.test(sessionId)) return undefined;
+	for (const candidateDir of [sessionDir, `${sessionDir}.archive`]) {
+		let entries: Dirent[];
+		try {
+			const dirStat = lstatSync(candidateDir);
+			if (dirStat.isSymbolicLink() || !dirStat.isDirectory()) continue;
+			entries = readdirSync(candidateDir, { withFileTypes: true });
+		} catch {
+			continue;
+		}
+		const filenames = entries
+			.filter((entry) => entry.name.endsWith(".jsonl") && entry.isFile() && !entry.isSymbolicLink())
+			.map((entry) => entry.name)
+			.sort(compareNewestFirst);
+		const named: string[] = [];
+		const others: string[] = [];
+		for (const name of filenames) {
+			const bucket = name.slice(name.indexOf("_") + 1) === `${sessionId}.jsonl` ? named : others;
+			bucket.push(join(candidateDir, name));
+		}
+		for (const filePath of [...named, ...others]) {
+			if (readSessionIdFromFileHeader(filePath) === sessionId) return filePath;
+		}
+	}
+	return undefined;
+}
+
+/** Format a skill procedure into a human-editable multi-section text template. */
+export function formatEditableProcedure(procedure: SkillProcedure): string {
+	return [
+		`Title: ${sanitizeSkillText(procedure.title)}`,
+		`Trigger: ${sanitizeSkillText(procedure.trigger)}`,
+		"Prerequisites:",
+		...procedure.prerequisites.map((item) => `- ${sanitizeSkillText(item)}`),
+		"Steps:",
+		...procedure.steps.map((step, index) => `${index + 1}. ${sanitizeSkillText(step)}`),
+		`Verification: ${sanitizeSkillText(procedure.verification)}`,
+	].join("\n");
+}
+
+/** Parse and validate an edited skill procedure template into a structured SkillProcedure. */
+export function parseEditableProcedure(
+	text: string,
+): { ok: true; procedure: SkillProcedure } | { ok: false; error: string } {
+	type Section = "title" | "trigger" | "prerequisites" | "steps" | "verification";
+	let currentSection: Section | undefined;
+	const seenSections = new Set<Section>();
+	const titleParts: string[] = [];
+	const triggerParts: string[] = [];
+	const prerequisites: string[] = [];
+	const steps: string[] = [];
+	const verificationParts: string[] = [];
+
+	for (const rawLine of text.split(/\r?\n/u)) {
+		const trimmed = rawLine.trim();
+		const headerMatch = /^(Title|Trigger|Prerequisites|Steps|Verification):\s*(.*)$/iu.exec(trimmed);
+		if (headerMatch) {
+			const label = headerMatch[1]!.toLowerCase() as Section;
+			const rest = headerMatch[2]!.trim();
+			currentSection = label;
+			seenSections.add(label);
+			if (rest) {
+				if (label === "title") titleParts.push(rest);
+				else if (label === "trigger") triggerParts.push(rest);
+				else if (label === "prerequisites") prerequisites.push(rest.replace(/^[-*•]\s+/u, ""));
+				else if (label === "steps") steps.push(rest.replace(/^(?:\d+[.)]|[-*•])\s+/u, ""));
+				else verificationParts.push(rest);
+			}
+			continue;
+		}
+		if (!trimmed || !currentSection) continue;
+		if (currentSection === "title") titleParts.push(trimmed);
+		else if (currentSection === "trigger") triggerParts.push(trimmed);
+		else if (currentSection === "prerequisites") {
+			const cleaned = trimmed.replace(/^[-*•]\s+/u, "").trim();
+			if (cleaned) prerequisites.push(cleaned);
+		} else if (currentSection === "steps") {
+			const cleaned = trimmed.replace(/^(?:\d+[.)]|[-*•])\s+/u, "").trim();
+			if (cleaned) steps.push(cleaned);
+		} else {
+			verificationParts.push(trimmed);
+		}
+	}
+
+	const title = titleParts.join(" ").trim();
+	const trigger = triggerParts.join(" ").trim();
+	const verification = verificationParts.join(" ").trim();
+	if (!seenSections.has("title") || !title) {
+		return { ok: false, error: "Include a non-empty Title: section." };
+	}
+	if (!seenSections.has("trigger") || !trigger) {
+		return { ok: false, error: "Include a non-empty Trigger: section." };
+	}
+	if (!seenSections.has("steps") || steps.length === 0) {
+		return { ok: false, error: "Include at least one item under Steps:." };
+	}
+	if (!seenSections.has("verification") || !verification) {
+		return { ok: false, error: "Include a non-empty Verification: section." };
+	}
+
+	return {
+		ok: true,
+		procedure: sanitizeProcedure({
+			title,
+			trigger,
+			prerequisites,
+			steps,
+			verification,
+		}),
+	};
 }
 
 function diffStringArrays(
@@ -811,6 +1184,9 @@ export function diffSkillProcedures(base: SkillProcedure, proposed: SkillProcedu
 
 /** Format a local read-only skill inspection view including any pending proposal diff against the approved version. */
 export function formatSkillInspection(skill: SkillRecord): string {
+	if (skill.forgotten) {
+		return `Skill ${skill.skillId}: forgotten (origin session ${skill.originSessionId}, turn ${skill.originTurnId}).`;
+	}
 	const active = getActiveSkillVersion(skill);
 	const proposal = skill.pendingProposal;
 	const latestDeclined = skill.declinedProposals.at(-1);
@@ -823,14 +1199,25 @@ export function formatSkillInspection(skill: SkillRecord): string {
 			: `Pending draft v${proposal.targetVersion}`
 		: active
 			? `Approved v${active.version}`
-			: latestDeclined
-				? "Declined (inactive)"
-				: "Disabled";
+			: skill.versions.length > 0
+				? "Disabled (no active version)"
+				: latestDeclined
+					? "Declined (inactive)"
+					: "Disabled";
 
 	const { procedure, provenance } = inspected;
+	const versionSummary =
+		skill.versions.length > 0
+			? `Versions: ${skill.versions
+					.map((v) =>
+						v.version === active?.version ? `v${v.version} (approved, active)` : `v${v.version} (${v.status})`,
+					)
+					.join(", ")}`
+			: undefined;
 	const lines: string[] = [
 		`Skill: ${sanitizeSkillText(procedure.title)} [${skill.skillId}]`,
 		`Status: ${statusLabel}`,
+		...(versionSummary ? [versionSummary] : []),
 		`Trigger: ${sanitizeSkillText(procedure.trigger)}`,
 		"Prerequisites:",
 		...procedure.prerequisites.map((item) => `- ${sanitizeSkillText(item)}`),
@@ -843,18 +1230,25 @@ export function formatSkillInspection(skill: SkillRecord): string {
 		`Evidence command: /recall-source ${provenance.sessionId} ${provenance.turnId}`,
 	];
 
-	if (proposal && proposal.baseVersion !== undefined) {
-		const base = skill.versions.find((candidate) => candidate.version === proposal.baseVersion);
-		if (base) {
-			const diffs = diffSkillProcedures(base.procedure, proposal.procedure);
-			lines.push(`Changes from approved v${base.version}:`);
-			if (diffs.length === 0) {
-				lines.push("  (metadata update only)");
-			} else {
-				for (const entry of diffs) {
-					const prefix = entry.kind === "removed" ? "-" : "+";
-					lines.push(`${prefix} ${entry.field}: ${sanitizeSkillText(entry.text)}`);
-				}
+	const diffBaseVersion =
+		proposal && proposal.baseVersion !== undefined
+			? skill.versions.find((candidate) => candidate.version === proposal.baseVersion)
+			: proposal && skill.versions.length > 0
+				? skill.versions.at(-1)
+				: undefined;
+	if (proposal && diffBaseVersion) {
+		const diffs = diffSkillProcedures(diffBaseVersion.procedure, proposal.procedure);
+		const heading =
+			proposal.baseVersion !== undefined
+				? `Changes from approved v${diffBaseVersion.version}:`
+				: `Changes from v${diffBaseVersion.version}:`;
+		lines.push(heading);
+		if (diffs.length === 0) {
+			lines.push("  (metadata update only)");
+		} else {
+			for (const entry of diffs) {
+				const prefix = entry.kind === "removed" ? "-" : "+";
+				lines.push(`${prefix} ${entry.field}: ${sanitizeSkillText(entry.text)}`);
 			}
 		}
 	}

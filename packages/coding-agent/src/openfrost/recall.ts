@@ -1,3 +1,4 @@
+import { isOutcomeForgotten, readProjectSkillStore } from "./skills.ts";
 import {
 	compareNewestFirst,
 	readProjectVerifiedOutcomes,
@@ -142,12 +143,16 @@ export async function findVerifiedOutcome(
 	const queryTokens = tokenizeQuery(query);
 	if (queryTokens.length === 0) return undefined;
 
+	const skillStore = readProjectSkillStore(sessionDir, cwd);
 	const outcomes = await readProjectVerifiedOutcomes(sessionDir, cwd, {
 		excludeSessionId: currentSessionId,
 	});
 	let best: ScoredCandidate | undefined;
 
 	for (const outcome of outcomes) {
+		if (isOutcomeForgotten(skillStore, outcome.sessionId, outcome.turnId, outcome.verificationRecordId)) {
+			continue;
+		}
 		const scored = scoreOutcome(outcome, queryTokens);
 		if (!scored) continue;
 		if (!best || compareScoredCandidates(scored, best) < 0) {
@@ -165,8 +170,12 @@ export async function readVerifiedOutcome(
 	sessionId: string,
 	turnId: string,
 ): Promise<RecalledOutcome | undefined> {
+	const skillStore = readProjectSkillStore(sessionDir, cwd);
 	const outcome = await readVerifiedOutcomeByTurn(sessionDir, cwd, sessionId, turnId);
-	return outcome ? toRecalledOutcome(outcome) : undefined;
+	if (!outcome || isOutcomeForgotten(skillStore, outcome.sessionId, outcome.turnId, outcome.verificationRecordId)) {
+		return undefined;
+	}
+	return toRecalledOutcome(outcome);
 }
 
 function toRecalledOutcome(outcome: VerifiedOutcome): RecalledOutcome {

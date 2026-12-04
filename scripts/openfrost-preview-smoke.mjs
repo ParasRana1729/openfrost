@@ -1517,6 +1517,337 @@ async function runSkillsScenario(spawnPty, entry) {
 			assert.deepEqual(readFileSync(file), originalBytes);
 		}
 		assert.equal(requests.length, requestsAfterSeed, "Entire L2 review flow must make zero provider requests");
+
+		// Launch 6: edit procedure, inspect pre-approval diff while v1 stays active, and approve v2.
+		const launch6 = launch("alpha skills edit and approve v2", alphaDir);
+		await watch(launch6, "OpenFrost ready");
+		await watch(launch6, "1 approved skill (/skills)");
+		await send(launch6, `/skills ${skillId1}`);
+		const editMenuOffset = launch6.raw.length;
+		await until(
+			() => stripAnsi(launch6.raw.slice(editMenuOffset)).includes("Edit procedure"),
+			"Skill 1 edit action rendered",
+			launch6,
+		);
+		launch6.pty.write("\x1b[B");
+		await delay(50);
+		const editorOpenOffset = launch6.raw.length;
+		launch6.pty.write("\r");
+		await until(
+			() => stripAnsi(launch6.raw.slice(editorOpenOffset)).includes("Edit procedure for"),
+			"Procedure editor opened",
+			launch6,
+		);
+		launch6.pty.write("\x15");
+		await delay(50);
+		const editedVerification = "Verification: OWNER_EDITED_VERIFICATION_CONFIRMED";
+		launch6.pty.write(`\x1b[200~${editedVerification}\x1b[201~`);
+		await delay(50);
+		const afterEditOffset = launch6.raw.length;
+		launch6.pty.write("\r");
+		await until(
+			() => stripAnsi(launch6.raw.slice(afterEditOffset)).includes("Changes from approved v1:"),
+			"Proposed edit diff rendered",
+			launch6,
+		);
+		const editDiffText = compactText(launch6.raw.slice(afterEditOffset));
+		assertContainsAll(
+			editDiffText,
+			[
+				"Pending update v2 (approved v1 remains active until reviewed)",
+				"Changes from approved v1:",
+				"+ Verification: OWNER_EDITED_VERIFICATION_CONFIRMED",
+			],
+			"Pre-approval edit diff",
+		);
+		const beforeApproveV2 = readStore().skills.find((s) => s.skillId === skillId1);
+		assert.equal(beforeApproveV2?.activeVersion, 1, "v1 must stay active until edit is approved");
+		assert.equal(beforeApproveV2?.pendingProposal?.targetVersion, 2);
+
+		const approveV2Offset = launch6.raw.length;
+		launch6.pty.write("\r");
+		await until(
+			() => stripAnsi(launch6.raw.slice(approveV2Offset)).includes("Approved skill"),
+			"Edited skill v2 approved",
+			launch6,
+		);
+		await quit(launch6);
+		assert.equal(readStore().skills.find((s) => s.skillId === skillId1)?.activeVersion, 2);
+		assert.equal(requests.length, requestsAfterSeed, "Editing and approving v2 must send zero requests");
+
+		// Launch 7: disable v2 and confirm disabled state persists across restart.
+		const launch7 = launch("alpha skills disable v2", alphaDir);
+		await watch(launch7, "OpenFrost ready");
+		await watch(launch7, "1 approved skill (/skills)");
+		await send(launch7, `/skills ${skillId1}`);
+		const disableMenuOffset = launch7.raw.length;
+		await until(
+			() => stripAnsi(launch7.raw.slice(disableMenuOffset)).includes("Disable v2"),
+			"Disable v2 option rendered",
+			launch7,
+		);
+		launch7.pty.write("\x1b[B");
+		await delay(40);
+		launch7.pty.write("\x1b[B");
+		await delay(40);
+		const afterDisableOffset = launch7.raw.length;
+		launch7.pty.write("\r");
+		await until(
+			() => stripAnsi(launch7.raw.slice(afterDisableOffset)).includes("Status: Disabled (no active version)"),
+			"Skill v2 disabled",
+			launch7,
+		);
+		assertContainsAll(
+			compactText(launch7.raw.slice(afterDisableOffset)),
+			["Versions: v1 (approved), v2 (disabled)"],
+			"Disabled version history",
+		);
+		launch7.pty.write("\x1b");
+		await delay(100);
+		await quit(launch7);
+		const storeAfterDisable = readStore();
+		assert.equal(storeAfterDisable.skills.find((s) => s.skillId === skillId1)?.activeVersion, undefined);
+		assert.equal(
+			storeAfterDisable.skills.find((s) => s.skillId === skillId1)?.versions.find((v) => v.version === 2)?.status,
+			"disabled",
+		);
+
+		// Launch 8: reopen disabled state, revert to reviewed v1, and confirm persistence across restart.
+		const launch8 = launch("alpha skills revert to v1", alphaDir);
+		await watch(launch8, "OpenFrost ready");
+		await send(launch8, `/skills ${skillId1}`);
+		const revertMenuOffset = launch8.raw.length;
+		await until(
+			() => stripAnsi(launch8.raw.slice(revertMenuOffset)).includes("Revert to reviewed version"),
+			"Revert option rendered for disabled skill",
+			launch8,
+		);
+		launch8.pty.write("\x1b[B");
+		await delay(40);
+		launch8.pty.write("\x1b[B");
+		await delay(40);
+		const revertPickerOffset = launch8.raw.length;
+		launch8.pty.write("\r");
+		await until(
+			() =>
+				stripAnsi(launch8.raw.slice(revertPickerOffset)).includes("Revert to reviewed version") &&
+				stripAnsi(launch8.raw.slice(revertPickerOffset)).includes("v1 —"),
+			"Reviewed version v1 listed for revert",
+			launch8,
+		);
+		assertExcludesAll(
+			compactText(launch8.raw.slice(revertPickerOffset)),
+			["v2 —"],
+			"Disabled v2 excluded from revert options",
+		);
+		const afterRevertOffset = launch8.raw.length;
+		launch8.pty.write("\r");
+		await until(
+			() => stripAnsi(launch8.raw.slice(afterRevertOffset)).includes("Status: Approved v1"),
+			"Reverted to reviewed v1",
+			launch8,
+		);
+		launch8.pty.write("\x1b");
+		await delay(100);
+		await quit(launch8);
+		assert.equal(readStore().skills.find((s) => s.skillId === skillId1)?.activeVersion, 1);
+		assert.equal(requests.length, requestsAfterSeed, "Disable and revert must send zero requests");
+
+		// Launch 9: forget skill explicitly, confirm retained transcript notice, cleared store, and L1 recall still works.
+		const launch9 = launch("alpha skills forget skill", alphaDir);
+		await watch(launch9, "OpenFrost ready");
+		await watch(launch9, "1 approved skill (/skills)");
+		await send(launch9, `/skills ${skillId1}`);
+		const forgetSkillMenuOffset = launch9.raw.length;
+		await until(
+			() => stripAnsi(launch9.raw.slice(forgetSkillMenuOffset)).includes("Forget skill"),
+			"Forget skill option rendered",
+			launch9,
+		);
+		// Menu when active v1 + revert candidates? Wait: v2 is disabled, so revertCandidates is empty:
+		// 0=Inspect source evidence, 1=Edit procedure, 2=Disable v1, 3=Forget skill
+		for (let i = 0; i < 3; i++) {
+			launch9.pty.write("\x1b[B");
+			await delay(40);
+		}
+		const confirmSkillOffset = launch9.raw.length;
+		launch9.pty.write("\r");
+		await until(
+			() => spacedText(launch9.raw.slice(confirmSkillOffset)).includes("Retained local transcript"),
+			"Forget skill confirmation shows retained transcript",
+			launch9,
+		);
+		assert(
+			compactText(launch9.raw.slice(confirmSkillOffset)).replace(/\s+/g, "").includes(actualSession1File),
+			"Forget skill confirmation missing retained transcript path",
+		);
+		const afterForgetSkillOffset = launch9.raw.length;
+		launch9.pty.write("\r");
+		await until(
+			() => spacedText(launch9.raw.slice(afterForgetSkillOffset)).includes("Forgot skill"),
+			"Skill forgotten notification rendered",
+			launch9,
+		);
+		assert(
+			compactText(launch9.raw.slice(afterForgetSkillOffset)).replace(/\s+/g, "").includes(actualSession1File),
+			"Forget skill notification missing retained transcript path",
+		);
+		await quit(launch9);
+
+		const afterForgetSkillStore = readStore();
+		const forgottenSkill1 = afterForgetSkillStore.skills.find((s) => s.skillId === skillId1);
+		assert.equal(forgottenSkill1?.forgotten, true);
+		assert.equal(forgottenSkill1?.activeVersion, undefined);
+		assert.deepEqual(forgottenSkill1?.versions, []);
+		assert.equal(forgottenSkill1?.pendingProposal, undefined);
+		assertExcludesAll(
+			readFileSync(skillStoreFile, "utf8"),
+			[alphaOutcome1.outcomeText, "OWNER_EDITED_VERIFICATION_CONFIRMED"],
+			"No searchable skill material left in skills.json after forgetSkill",
+		);
+		assert.equal(requests.length, requestsAfterSeed, "Forgetting a skill must send zero requests");
+
+		// Launch 10: restart does not revive forgotten skill, L1 recall still works until outcome is forgotten,
+		// then forget outcome and verify L1 lookup and /recall-source filter it out.
+		const launch10 = launch("alpha forget outcome and verify L1 exclusion", alphaDir);
+		await watch(launch10, "OpenFrost ready");
+		assert.equal(readStore().skills.find((s) => s.skillId === skillId1)?.forgotten, true);
+		assertExcludesAll(
+			stripAnsi(launch10.raw),
+			["1 skill draft (/skills)", "1 approved skill (/skills)"],
+			"Forgotten skill not revived on restart",
+		);
+
+		const l1BeforeForgetOffset = launch10.raw.length;
+		await send(launch10, "Why does ERR_POOL_EXHAUSTED happen in worker tests?");
+		await until(
+			() => stripAnsi(launch10.raw.slice(l1BeforeForgetOffset)).includes("Share recalled outcome?"),
+			"Skill-only forget keeps outcome recallable in L1",
+			launch10,
+		);
+		launch10.pty.write("\x1b");
+		await delay(150);
+		assert.equal(requests.length, requestsAfterSeed, "Escaping L1 recall must send zero requests");
+		launch10.pty.write("\x15");
+		await delay(50);
+
+		const forgetOutcomeListOffset = launch10.raw.length;
+		await send(launch10, "/skills");
+		await until(
+			() => stripAnsi(launch10.raw.slice(forgetOutcomeListOffset)).includes("Forget remembered outcome"),
+			"Forget remembered outcome option shown in /skills",
+			launch10,
+		);
+		assertExcludesAll(
+			compactText(launch10.raw.slice(forgetOutcomeListOffset)),
+			[skillId1],
+			"Forgotten skill excluded from /skills list",
+		);
+		// Index 0 is declined skillId2, index 1 is "Forget remembered outcome".
+		launch10.pty.write("\x1b[B");
+		await delay(40);
+		const outcomePickerOffset = launch10.raw.length;
+		launch10.pty.write("\r");
+		await until(
+			() => stripAnsi(launch10.raw.slice(outcomePickerOffset)).includes(data1.turnId),
+			"Remembered outcomes listed for forget",
+			launch10,
+		);
+		const pickerSlice = compactText(launch10.raw.slice(outcomePickerOffset));
+		const idx1 = pickerSlice.indexOf(data1.turnId);
+		const idx2 = pickerSlice.indexOf(data2.turnId);
+		if (idx2 !== -1 && idx2 < idx1) {
+			launch10.pty.write("\x1b[B");
+			await delay(40);
+		}
+		const confirmOutcomeOffset = launch10.raw.length;
+		launch10.pty.write("\r");
+		await until(
+			() => spacedText(launch10.raw.slice(confirmOutcomeOffset)).includes("Retained local transcript"),
+			"Forget outcome confirmation shows retained transcript",
+			launch10,
+		);
+		assert(
+			compactText(launch10.raw.slice(confirmOutcomeOffset)).replace(/\s+/g, "").includes(actualSession1File),
+			"Forget outcome confirmation missing retained transcript path",
+		);
+		const afterForgetOutcomeOffset = launch10.raw.length;
+		launch10.pty.write("\r");
+		await until(
+			() => spacedText(launch10.raw.slice(afterForgetOutcomeOffset)).includes("Forgot outcome"),
+			"Outcome forgotten notification rendered",
+			launch10,
+		);
+		assert(
+			compactText(launch10.raw.slice(afterForgetOutcomeOffset)).replace(/\s+/g, "").includes(actualSession1File),
+			"Forget outcome notification missing retained transcript path",
+		);
+		launch10.pty.write("\x1b");
+		await delay(100);
+		assert.equal(requests.length, requestsAfterSeed, "Forgetting outcome must send zero requests");
+
+		// /recall-source and L1 lookup both exclude the forgotten outcome.
+		const blockedSourceOffset = launch10.raw.length;
+		await send(launch10, `/recall-source ${data1.sessionId} ${data1.turnId}`);
+		await until(
+			() => stripAnsi(launch10.raw.slice(blockedSourceOffset)).includes("No verified source for that turn"),
+			"Forgotten outcome refused by /recall-source",
+			launch10,
+		);
+		assert.equal(requests.length, requestsAfterSeed);
+
+		const afterForgetSendOffset = launch10.raw.length;
+		await send(launch10, "Why does ERR_POOL_EXHAUSTED happen in worker tests?");
+		await until(
+			() => stripAnsi(launch10.raw.slice(afterForgetSendOffset)).includes("Last turn: saved"),
+			"Turn sent without forgotten L1 outcome",
+			launch10,
+		);
+		assert.equal(requests.length, requestsAfterSeed + 1);
+		assert(!stripAnsi(launch10.raw.slice(afterForgetSendOffset)).includes("Share recalled outcome?"));
+		assertExcludesAll(
+			requestText(requests.at(-1)).join("\n"),
+			[alphaOutcome1.outcomeText, updatedOutcomeText, data1.sessionId, data1.turnId, data1.source.sha256],
+			"Provider request after forgetting outcome",
+		);
+		await quit(launch10);
+
+		// Launch 11: restart keeps forgotten outcome excluded and beta project remains completely isolated.
+		const launch11 = launch("alpha restart after forget", alphaDir);
+		await watch(launch11, "OpenFrost ready");
+		assert.equal(requests.length, requestsAfterSeed + 1);
+		assert.equal(readStore().skills.find((s) => s.skillId === skillId1)?.forgotten, true);
+		assert(readStore().forgottenOutcomeKeys.includes(`${data1.sessionId}:${data1.turnId}`));
+		assertExcludesAll(
+			readFileSync(skillStoreFile, "utf8"),
+			[alphaOutcome1.outcomeText, updatedOutcomeText, "OWNER_EDITED_VERIFICATION_CONFIRMED"],
+			"Persisted skills.json free of forgotten material after restart",
+		);
+		await quit(launch11);
+
+		const betaCheck = launch("beta isolation check", betaDir);
+		await watch(betaCheck, "OpenFrost ready");
+		await watch(betaCheck, "1 skill draft (/skills)");
+		await send(betaCheck, "/skills");
+		await watch(betaCheck, "Investigate ERR_BETA_ONLY in beta service");
+		betaCheck.pty.write("\r");
+		await watch(betaCheck, betaOutcome.outcomeText);
+		betaCheck.pty.write("\x1b");
+		await delay(100);
+		betaCheck.pty.write("\x1b");
+		await delay(100);
+		await quit(betaCheck);
+
+		// All original transcript bytes remain preserved verbatim on disk.
+		assert.deepEqual(readFileSync(actualSession1File), session1WithUpdateBytes);
+		for (const [file, originalBytes] of [
+			...data1.originals.slice(1),
+			...data2.originals,
+			...betaData.originals,
+		]) {
+			assert.deepEqual(readFileSync(file), originalBytes);
+		}
+		assert.equal(requests.length, requestsAfterSeed + 1);
 		provider.assertNoErrors();
 	});
 }

@@ -9,10 +9,21 @@ import { findVerifiedOutcome, type RecalledOutcome, readVerifiedOutcome } from "
 import {
 	approveSkillProposal,
 	declineSkillProposal,
+	disableSkillVersion,
+	findSessionTranscriptPath,
+	forgetOutcome,
+	forgetSkill,
+	formatEditableProcedure,
 	formatSkillInspection,
 	getActiveSkillVersion,
+	isOutcomeForgotten,
 	type ProjectSkillStore,
+	parseEditableProcedure,
+	proposeSkillUpdate,
+	revertSkillVersion,
+	SKILL_STORE_FILENAME,
 	type SkillRecord,
+	sanitizeSkillText,
 	syncProjectSkills,
 } from "./skills.ts";
 import {
@@ -24,6 +35,7 @@ import {
 	STORAGE_FAILED_MESSAGE,
 	TurnLifecycle,
 } from "./turn-lifecycle.ts";
+import { readProjectVerifiedOutcomes } from "./verified-outcomes.ts";
 
 const SHARE_RECALL = "Send with recalled outcome";
 const SKIP_RECALL = "Send without recalled outcome";
@@ -98,8 +110,55 @@ function skillListLabel(skill: SkillRecord): string {
 	}
 	const active = getActiveSkillVersion(skill);
 	if (active) return `[Approved v${active.version}] ${title} (${skill.skillId})`;
+	if (skill.versions.length > 0) return `[Disabled] ${title} (${skill.skillId})`;
 	if (skill.declinedProposals.length > 0) return `[Declined] ${title} (${skill.skillId})`;
 	return `[Disabled] ${title} (${skill.skillId})`;
+}
+
+function transcriptSummary(sessionDir: string, sessionId: string): string {
+	return findSessionTranscriptPath(sessionDir, sessionId) ?? `session ${sessionId} in ${sessionDir}`;
+}
+
+async function forgetRememberedOutcomeFlow(
+	ctx: { cwd: string; ui: ExtensionUIContext },
+	sessionDir: string,
+	store: ProjectSkillStore,
+	assertLease: () => void,
+): Promise<ProjectSkillStore> {
+	const outcomes = (await readProjectVerifiedOutcomes(sessionDir, ctx.cwd)).filter(
+		(outcome) => !isOutcomeForgotten(store, outcome.sessionId, outcome.turnId, outcome.verificationRecordId),
+	);
+	if (outcomes.length === 0) {
+		ctx.ui.notify("No remembered outcomes remain to forget in this project.", "info");
+		return store;
+	}
+	const choices = outcomes.map((outcome) => {
+		const summary = sanitizeSkillText(outcome.text);
+		const clipped = summary.length > 80 ? `${summary.slice(0, 79).trimEnd()}…` : summary;
+		return {
+			outcome,
+			label: `[${outcome.sessionId} / ${outcome.turnId}] ${clipped} (${sanitizeSkillText(outcome.source.label)})`,
+		};
+	});
+	const picked = await ctx.ui.select("Forget remembered outcome", [...choices.map((c) => c.label), "Back"]);
+	if (!picked || picked === "Back") return store;
+	const selected = choices.find((c) => c.label === picked)?.outcome;
+	if (!selected) return store;
+
+	const transcriptLocation = transcriptSummary(sessionDir, selected.sessionId);
+	const confirmed = await ctx.ui.confirm(
+		`Forget remembered outcome (${selected.sessionId} / ${selected.turnId})?`,
+		`This excludes the outcome from future recall, /recall-source, and skill discovery, and clears any derived skill data from ${SKILL_STORE_FILENAME}. Retained local transcript (untouched): ${transcriptLocation}`,
+	);
+	if (!confirmed) return store;
+
+	const nextStore = await forgetOutcome(sessionDir, ctx.cwd, selected.sessionId, selected.turnId, assertLease);
+	updateSkillStatus(ctx.ui, nextStore);
+	ctx.ui.notify(
+		`Forgot outcome (${selected.sessionId} / ${selected.turnId}). Excluded from future recall, /recall-source, and skill discovery. Retained local transcript: ${transcriptLocation}`,
+		"info",
+	);
+	return nextStore;
 }
 
 async function reviewSingleSkill(
@@ -113,12 +172,36 @@ async function reviewSingleSkill(
 	while (true) {
 		const skill = currentStore.skills.find((candidate) => candidate.skillId === skillId && !candidate.forgotten);
 		if (!skill) return currentStore;
+		const active = getActiveSkillVersion(skill);
 		const proposal = skill.pendingProposal;
+		const inspectedProcedure =
+			proposal?.procedure ??
+			active?.procedure ??
+			skill.versions.at(-1)?.procedure ??
+			skill.declinedProposals.at(-1)?.procedure;
+		const approvedVersions = skill.versions.filter((version) => version.status === "approved");
+		const revertCandidates = approvedVersions
+			.filter((version) => version.version !== skill.activeVersion)
+			.sort((left, right) => left.version - right.version);
 		const approveLabel = proposal?.baseVersion !== undefined ? "Approve update" : "Approve draft";
 		const declineLabel = proposal?.baseVersion !== undefined ? "Decline update" : "Decline draft";
-		const options = proposal
-			? [approveLabel, declineLabel, "Inspect source evidence", "Back"]
-			: ["Inspect source evidence", "Back"];
+		const disableLabel = active
+			? `Disable v${active.version}`
+			: approvedVersions.length > 0
+				? "Disable reviewed version"
+				: undefined;
+
+		const options = [
+			...(proposal ? [approveLabel, declineLabel] : []),
+			"Inspect source evidence",
+			...(inspectedProcedure ? ["Edit procedure"] : []),
+			...(active && disableLabel ? [disableLabel] : []),
+			...(revertCandidates.length > 0 ? ["Revert to reviewed version"] : []),
+			...(!active && disableLabel ? [disableLabel] : []),
+			"Forget skill",
+			"Forget outcome",
+			"Back",
+		];
 
 		const action = await ctx.ui.select(formatSkillInspection(skill), options);
 		if (!action || action === "Back") return currentStore;
@@ -126,7 +209,7 @@ async function reviewSingleSkill(
 		if (action === "Inspect source evidence") {
 			const provenance =
 				proposal?.provenance ??
-				getActiveSkillVersion(skill)?.provenance ??
+				active?.provenance ??
 				skill.versions.at(-1)?.provenance ??
 				skill.declinedProposals.at(-1)?.provenance;
 			if (!provenance) {
@@ -157,6 +240,117 @@ async function reviewSingleSkill(
 			updateSkillStatus(ctx.ui, currentStore);
 			ctx.ui.notify(
 				`Declined ${proposal.baseVersion !== undefined ? "update" : "draft"} for "${skillTitle(skill)}".`,
+				"info",
+			);
+			return currentStore;
+		}
+
+		if (action === "Edit procedure" && inspectedProcedure) {
+			const editedText = await ctx.ui.editor(
+				`Edit procedure for ${skillTitle(skill)}`,
+				formatEditableProcedure(inspectedProcedure),
+			);
+			if (editedText === undefined) continue;
+			const parsed = parseEditableProcedure(editedText);
+			if (!parsed.ok) {
+				ctx.ui.notify(parsed.error, "warning");
+				continue;
+			}
+			try {
+				currentStore = proposeSkillUpdate(sessionDir, ctx.cwd, skill.skillId, parsed.procedure, assertLease);
+			} catch (error) {
+				const message = error instanceof Error ? error.message : STORAGE_FAILED_MESSAGE;
+				if (
+					message === "Proposed procedure matches the currently approved version." ||
+					message === "Proposed procedure matches the pending proposal."
+				) {
+					ctx.ui.notify(message, "info");
+					continue;
+				}
+				throw error;
+			}
+			updateSkillStatus(ctx.ui, currentStore);
+			const updated = currentStore.skills.find((candidate) => candidate.skillId === skill.skillId);
+			const targetVersion = updated?.pendingProposal?.targetVersion ?? 1;
+			ctx.ui.notify(
+				`Proposed update v${targetVersion} for "${skillTitle(skill)}"${active ? ` (v${active.version} remains active until reviewed)` : ""}.`,
+				"info",
+			);
+			continue;
+		}
+
+		if (action === disableLabel) {
+			let versionToDisable = active?.version;
+			if (versionToDisable === undefined) {
+				const versionChoices = approvedVersions.map((version) => ({
+					version: version.version,
+					label: `v${version.version} — ${sanitizeSkillText(version.procedure.title)}`,
+				}));
+				const picked = await ctx.ui.select("Disable reviewed version", [
+					...versionChoices.map((choice) => choice.label),
+					"Back",
+				]);
+				if (!picked || picked === "Back") continue;
+				versionToDisable = versionChoices.find((choice) => choice.label === picked)?.version;
+				if (versionToDisable === undefined) continue;
+			}
+			currentStore = disableSkillVersion(sessionDir, ctx.cwd, skill.skillId, versionToDisable, assertLease);
+			updateSkillStatus(ctx.ui, currentStore);
+			ctx.ui.notify(`Disabled v${versionToDisable} for "${skillTitle(skill)}". No version is active.`, "info");
+			continue;
+		}
+
+		if (action === "Revert to reviewed version") {
+			const candidateChoices = revertCandidates.map((version) => ({
+				version: version.version,
+				label: `v${version.version} — ${sanitizeSkillText(version.procedure.title)} (approved ${version.approvedAt.slice(0, 10)})`,
+			}));
+			const picked = await ctx.ui.select("Revert to reviewed version", [
+				...candidateChoices.map((choice) => choice.label),
+				"Back",
+			]);
+			if (!picked || picked === "Back") continue;
+			const target = candidateChoices.find((choice) => choice.label === picked);
+			if (!target) continue;
+			currentStore = revertSkillVersion(sessionDir, ctx.cwd, skill.skillId, target.version, assertLease);
+			updateSkillStatus(ctx.ui, currentStore);
+			ctx.ui.notify(`Reverted "${skillTitle(skill)}" to reviewed v${target.version}.`, "info");
+			continue;
+		}
+
+		if (action === "Forget skill") {
+			const transcriptLocation = transcriptSummary(sessionDir, skill.originSessionId);
+			const confirmed = await ctx.ui.confirm(
+				`Forget skill "${skillTitle(skill)}"?`,
+				`This removes the skill's drafts and versions from ${SKILL_STORE_FILENAME} so future skill discovery will not revive it. The underlying verified outcome remains recallable in fresh sessions unless you forget the outcome too. Retained local transcript (untouched): ${transcriptLocation}`,
+			);
+			if (!confirmed) continue;
+			currentStore = forgetSkill(sessionDir, ctx.cwd, skill.skillId, assertLease);
+			updateSkillStatus(ctx.ui, currentStore);
+			ctx.ui.notify(
+				`Forgot skill "${skillTitle(skill)}". Removed from ${SKILL_STORE_FILENAME}; future skill discovery will not revive it. Retained local transcript: ${transcriptLocation}`,
+				"info",
+			);
+			return currentStore;
+		}
+
+		if (action === "Forget outcome") {
+			const transcriptLocation = transcriptSummary(sessionDir, skill.originSessionId);
+			const confirmed = await ctx.ui.confirm(
+				`Forget outcome for "${skillTitle(skill)}"?`,
+				`This excludes the outcome (session ${skill.originSessionId}, turn ${skill.originTurnId}) from future recall, /recall-source, and skill discovery, and clears derived skill data from ${SKILL_STORE_FILENAME}. Retained local transcript (untouched): ${transcriptLocation}`,
+			);
+			if (!confirmed) continue;
+			currentStore = await forgetOutcome(
+				sessionDir,
+				ctx.cwd,
+				skill.originSessionId,
+				skill.originTurnId,
+				assertLease,
+			);
+			updateSkillStatus(ctx.ui, currentStore);
+			ctx.ui.notify(
+				`Forgot outcome (session ${skill.originSessionId}, turn ${skill.originTurnId}) and its skill data. Excluded from future recall, /recall-source, and skill discovery. Retained local transcript: ${transcriptLocation}`,
 				"info",
 			);
 			return currentStore;
@@ -230,7 +424,13 @@ export function registerExperience(
 				ctx.ui.notify("Use /recall-source <session-id> <turn-id>.", "warning");
 				return;
 			}
-			const recalled = await readVerifiedOutcome(session.getSessionDir(), ctx.cwd, sessionId, turnId);
+			let recalled: Awaited<ReturnType<typeof readVerifiedOutcome>>;
+			try {
+				recalled = await readVerifiedOutcome(session.getSessionDir(), ctx.cwd, sessionId, turnId);
+			} catch (error) {
+				ctx.ui.notify(error instanceof Error ? error.message : STORAGE_FAILED_MESSAGE, "error");
+				return;
+			}
 			if (!recalled) {
 				ctx.ui.notify("No verified source for that turn in this project's active history.", "warning");
 				return;
@@ -284,16 +484,36 @@ export function registerExperience(
 						if (prioDiff !== 0) return prioDiff;
 						return left.skillId.localeCompare(right.skillId);
 					});
-				if (visible.length === 0) {
-					ctx.ui.notify("No skill drafts or skills in this project yet.", "info");
+				const rememberedOutcomes = (await readProjectVerifiedOutcomes(sessionDir, ctx.cwd)).filter(
+					(outcome) => !isOutcomeForgotten(store, outcome.sessionId, outcome.turnId, outcome.verificationRecordId),
+				);
+				if (visible.length === 0 && rememberedOutcomes.length === 0) {
+					const hasForgotten =
+						store.skills.some((skill) => skill.forgotten) || store.forgottenOutcomeKeys.length > 0;
+					ctx.ui.notify(
+						hasForgotten
+							? "No active skills or remembered outcomes in this project (forgotten items stay excluded; local transcripts remain on disk)."
+							: "No skill drafts or skills in this project yet.",
+						"info",
+					);
 					return;
 				}
 				const items = visible.map((skill) => ({ skill, label: skillListLabel(skill) }));
 				const choice = await ctx.ui.select("Project skills (drafts and reviewed)", [
 					...items.map((item) => item.label),
+					...(rememberedOutcomes.length > 0 ? ["Forget remembered outcome"] : []),
 					"Close",
 				]);
 				if (!choice || choice === "Close") return;
+				if (choice === "Forget remembered outcome") {
+					try {
+						store = await forgetRememberedOutcomeFlow(ctx, sessionDir, store, assertLease);
+					} catch (error) {
+						ctx.ui.notify(error instanceof Error ? error.message : STORAGE_FAILED_MESSAGE, "error");
+						return;
+					}
+					continue;
+				}
 				const selected = items.find((item) => item.label === choice);
 				if (!selected) return;
 				try {

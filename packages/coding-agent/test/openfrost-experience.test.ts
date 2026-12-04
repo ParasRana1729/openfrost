@@ -14,7 +14,7 @@ import {
 import { type CustomMessage, convertToLlm } from "../src/core/messages.ts";
 import { SessionManager } from "../src/core/session-manager.ts";
 import { registerExperience } from "../src/openfrost/experience.ts";
-import { readProjectSkillStore } from "../src/openfrost/skills.ts";
+import { getActiveSkillVersion, readProjectSkillStore, SKILL_STORE_FILENAME } from "../src/openfrost/skills.ts";
 import { projectId } from "../src/openfrost/storage.ts";
 import {
 	CONSENT_REQUIRED_MESSAGE,
@@ -340,6 +340,262 @@ describe("registerExperience adapter", () => {
 			const persisted = readProjectSkillStore(sessionDir, cwd);
 			expect(persisted.skills.find((s) => s.skillId === skillId)?.activeVersion).toBe(1);
 			expect(readFileSync(prior.getSessionFile()!)).toEqual(priorBytes);
+		} finally {
+			rmSync(tempRoot, { recursive: true, force: true });
+		}
+	});
+
+	test("edits with pre-approval diff, disables versions, and reverts to reviewed versions via /skills", async () => {
+		const tempRoot = realpathSync(mkdtempSync(join(tmpdir(), "openfrost-exp-l4-edit-")));
+		try {
+			const cwd = join(tempRoot, "project");
+			const sessionDir = join(tempRoot, "home", "projects", projectId(cwd));
+			mkdirSync(cwd, { recursive: true });
+			mkdirSync(sessionDir, { recursive: true });
+
+			const prior = SessionManager.create(cwd, sessionDir);
+			const sourceText = "ERR_SQLITE_BUSY: database is locked\n";
+			const sourceSha256 = createHash("sha256").update(sourceText, "utf8").digest("hex");
+			const priorTurnId = prior.appendMessage(userMsg("Fix SQLITE_BUSY"));
+			prior.appendCustomEntry(TURN_START_TYPE, {
+				turnId: priorTurnId,
+				provider: "anthropic",
+				model: "claude-sonnet-4-5",
+				source: { label: "sqlite.log", text: sourceText, sha256: sourceSha256 },
+			});
+			const priorAnswerId = prior.appendMessage(assistantMsg("Enable WAL mode."));
+			prior.appendCustomEntry(TURN_END_TYPE, { turnId: priorTurnId, status: "saved", answerId: priorAnswerId });
+			prior.appendCustomEntry(VERIFIED_OUTCOME_TYPE, {
+				projectId: projectId(cwd),
+				sessionId: prior.getSessionId(),
+				turnId: priorTurnId,
+				answerId: priorAnswerId,
+				sourceSha256,
+				text: "Enabled WAL mode.",
+			});
+			const priorBytes = readFileSync(prior.getSessionFile()!);
+
+			const current = SessionManager.create(cwd, sessionDir);
+			let leaseOk = true;
+			const extension = await loadExtensionFromFactory(
+				(pi) => {
+					registerExperience(pi, current, () => {
+						if (!leaseOk) throw new Error(LEASE_LOST_MESSAGE);
+					});
+				},
+				cwd,
+				createEventBus(),
+				createExtensionRuntime(),
+			);
+
+			const ui = {
+				select: vi.fn(),
+				editor: vi.fn(),
+				confirm: vi.fn().mockResolvedValue(true),
+				notify: vi.fn(),
+				setStatus: vi.fn(),
+			};
+			const ctx = { cwd, ui, isIdle: () => true };
+
+			await extension.handlers.get("session_start")![0]({ type: "session_start", reason: "startup" }, ctx);
+			const skillId = readProjectSkillStore(sessionDir, cwd).skills[0]!.skillId;
+
+			// 1. Approve v1, then propose an invalid edit (rejected cleanly), then a valid edit, inspect diff, approve v2.
+			ui.select
+				.mockImplementationOnce(async (_title: string, options: string[]) => options[0]) // select skill
+				.mockResolvedValueOnce("Approve draft")
+				.mockImplementationOnce(async (_title: string, options: string[]) => options[0]) // re-open approved skill
+				.mockResolvedValueOnce("Edit procedure")
+				.mockResolvedValueOnce("Edit procedure")
+				.mockImplementationOnce(async (title: string) => {
+					expect(title).toContain("Pending update v2 (approved v1 remains active until reviewed)");
+					expect(title).toContain("Changes from approved v1:");
+					expect(title).toContain("+ Verification: Verify busy_timeout=5000 succeeds.");
+					// Confirm v1 is still active before approving v2.
+					expect(getActiveSkillVersion(readProjectSkillStore(sessionDir, cwd).skills[0]!)?.version).toBe(1);
+					return "Approve update";
+				})
+				.mockResolvedValueOnce("Close");
+
+			ui.editor
+				.mockResolvedValueOnce("Title: Broken only")
+				.mockResolvedValueOnce(
+					[
+						"Title: Fix SQLITE_BUSY",
+						"Trigger: When encountering: Fix SQLITE_BUSY",
+						"Prerequisites:",
+						"- In canonical project workspace",
+						"- SQLite >= 3.35",
+						"Steps:",
+						"1. Enable WAL mode.",
+						"2. Set busy_timeout=5000.",
+						"Verification: Verify busy_timeout=5000 succeeds.",
+					].join("\n"),
+				);
+
+			const skillsCmd = extension.commands.get("skills")!;
+			await skillsCmd.handler("", ctx as never);
+
+			expect(ui.notify).toHaveBeenCalledWith(expect.stringContaining("Trigger:"), "warning");
+			expect(ui.notify).toHaveBeenCalledWith(expect.stringContaining("Proposed update v2"), "info");
+			expect(getActiveSkillVersion(readProjectSkillStore(sessionDir, cwd).skills[0]!)?.version).toBe(2);
+
+			// 2. Disable v2, verify no active version, then revert to reviewed v1.
+			ui.select.mockReset();
+			ui.select
+				.mockResolvedValueOnce("Disable v2")
+				.mockImplementationOnce(async (title: string) => {
+					expect(title).toContain("Status: Disabled (no active version)");
+					expect(title).toContain("Versions: v1 (approved), v2 (disabled)");
+					expect(getActiveSkillVersion(readProjectSkillStore(sessionDir, cwd).skills[0]!)).toBeUndefined();
+					return "Revert to reviewed version";
+				})
+				.mockImplementationOnce(async (_title: string, options: string[]) => {
+					expect(options).not.toContain(expect.stringContaining("v2"));
+					return options.find((opt) => opt.startsWith("v1 "));
+				})
+				.mockImplementationOnce(async (title: string) => {
+					expect(title).toContain("Status: Approved v1");
+					return "Back";
+				});
+
+			await skillsCmd.handler(skillId, ctx as never);
+			expect(getActiveSkillVersion(readProjectSkillStore(sessionDir, cwd).skills[0]!)?.version).toBe(1);
+
+			// 3. Lease loss refuses mutation without altering skills.json.
+			const storeBeforeLeaseLoss = readFileSync(join(sessionDir, SKILL_STORE_FILENAME));
+			leaseOk = false;
+			await skillsCmd.handler(skillId, ctx as never);
+			expect(ui.notify).toHaveBeenCalledWith(expect.stringContaining(LEASE_LOST_MESSAGE), "error");
+			expect(readFileSync(join(sessionDir, SKILL_STORE_FILENAME))).toEqual(storeBeforeLeaseLoss);
+			expect(readFileSync(prior.getSessionFile()!)).toEqual(priorBytes);
+		} finally {
+			rmSync(tempRoot, { recursive: true, force: true });
+		}
+	});
+
+	test("forgets skill or outcome via /skills, explains retained transcript, and blocks /recall-source", async () => {
+		const tempRoot = realpathSync(mkdtempSync(join(tmpdir(), "openfrost-exp-l4-forget-")));
+		try {
+			const cwd = join(tempRoot, "project");
+			const sessionDir = join(tempRoot, "home", "projects", projectId(cwd));
+			mkdirSync(cwd, { recursive: true });
+			mkdirSync(sessionDir, { recursive: true });
+
+			const prior = SessionManager.create(cwd, sessionDir);
+			const source1Text = "ERR_FORGET_SKILL: socket timeout\n";
+			const source1Sha = createHash("sha256").update(source1Text, "utf8").digest("hex");
+			const turn1 = prior.appendMessage(userMsg("Fix ERR_FORGET_SKILL"));
+			prior.appendCustomEntry(TURN_START_TYPE, {
+				turnId: turn1,
+				provider: "anthropic",
+				model: "claude-sonnet-4-5",
+				source: { label: "net.log", text: source1Text, sha256: source1Sha },
+			});
+			const ans1 = prior.appendMessage(assistantMsg("Set socket timeout to 5s."));
+			prior.appendCustomEntry(TURN_END_TYPE, { turnId: turn1, status: "saved", answerId: ans1 });
+			prior.appendCustomEntry(VERIFIED_OUTCOME_TYPE, {
+				projectId: projectId(cwd),
+				sessionId: prior.getSessionId(),
+				turnId: turn1,
+				answerId: ans1,
+				sourceSha256: source1Sha,
+				text: "FORGET_SKILL_OUTCOME_ONE",
+			});
+
+			const turn2 = prior.appendMessage(userMsg("Fix ERR_FORGET_OUTCOME"));
+			const source2Text = "ERR_FORGET_OUTCOME: cache miss\n";
+			const source2Sha = createHash("sha256").update(source2Text, "utf8").digest("hex");
+			prior.appendCustomEntry(TURN_START_TYPE, {
+				turnId: turn2,
+				provider: "anthropic",
+				model: "claude-sonnet-4-5",
+				source: { label: "cache.log", text: source2Text, sha256: source2Sha },
+			});
+			const ans2 = prior.appendMessage(assistantMsg("Warm cache on boot."));
+			prior.appendCustomEntry(TURN_END_TYPE, { turnId: turn2, status: "saved", answerId: ans2 });
+			prior.appendCustomEntry(VERIFIED_OUTCOME_TYPE, {
+				projectId: projectId(cwd),
+				sessionId: prior.getSessionId(),
+				turnId: turn2,
+				answerId: ans2,
+				sourceSha256: source2Sha,
+				text: "FORGET_OUTCOME_TWO",
+			});
+			const transcriptFile = prior.getSessionFile()!;
+			const transcriptBytes = readFileSync(transcriptFile);
+
+			const current = SessionManager.create(cwd, sessionDir);
+			const extension = await loadExtensionFromFactory(
+				(pi) => {
+					registerExperience(pi, current, () => {});
+				},
+				cwd,
+				createEventBus(),
+				createExtensionRuntime(),
+			);
+
+			const confirmPrompts: Array<{ title: string; message: string }> = [];
+			const ui = {
+				select: vi.fn(),
+				editor: vi.fn(),
+				confirm: vi.fn(async (title: string, message: string) => {
+					confirmPrompts.push({ title, message });
+					return true;
+				}),
+				notify: vi.fn(),
+				setStatus: vi.fn(),
+			};
+			const ctx = { cwd, ui, isIdle: () => true };
+
+			await extension.handlers.get("session_start")![0]({ type: "session_start", reason: "startup" }, ctx);
+			const store = readProjectSkillStore(sessionDir, cwd);
+			const skill1 = store.skills.find((s) => s.originTurnId === turn1)!;
+			const skill2 = store.skills.find((s) => s.originTurnId === turn2)!;
+
+			const skillsCmd = extension.commands.get("skills")!;
+			const recallSourceCmd = extension.commands.get("recall-source")!;
+
+			// 1. Forget skill1 only -> skill is gone from /skills, transcript path shown, outcome 1 still inspectable via /recall-source.
+			ui.select.mockResolvedValueOnce("Forget skill");
+			await skillsCmd.handler(skill1.skillId, ctx as never);
+
+			expect(confirmPrompts[0]?.message).toContain(transcriptFile);
+			expect(ui.notify).toHaveBeenCalledWith(expect.stringContaining(transcriptFile), "info");
+			await recallSourceCmd.handler(`${prior.getSessionId()} ${turn1}`, ctx as never);
+			expect(ui.editor).toHaveBeenCalledWith(`net.log [sha256 ${source1Sha}]`, source1Text);
+
+			// 2. Forget outcome1 via /skills -> "Forget remembered outcome", then forget outcome2 directly via /skills <skill2>.
+			ui.select.mockReset();
+			ui.select
+				.mockImplementationOnce(async (_title: string, options: string[]) => {
+					expect(options.some((opt) => opt.includes(skill1.skillId))).toBe(false);
+					return "Forget remembered outcome";
+				})
+				.mockImplementationOnce(async (_title: string, options: string[]) => {
+					return options.find((opt) => opt.includes(turn1));
+				})
+				.mockResolvedValueOnce("Close");
+			await skillsCmd.handler("", ctx as never);
+
+			ui.select.mockReset();
+			ui.select.mockResolvedValueOnce("Forget outcome");
+			await skillsCmd.handler(skill2.skillId, ctx as never);
+
+			// Both outcomes are now blocked from /recall-source and removed from searchable skills.json.
+			ui.editor.mockClear();
+			await recallSourceCmd.handler(`${prior.getSessionId()} ${turn1}`, ctx as never);
+			await recallSourceCmd.handler(`${prior.getSessionId()} ${turn2}`, ctx as never);
+			expect(ui.editor).not.toHaveBeenCalled();
+			expect(ui.notify).toHaveBeenCalledWith(
+				"No verified source for that turn in this project's active history.",
+				"warning",
+			);
+
+			const diskJson = readFileSync(join(sessionDir, SKILL_STORE_FILENAME), "utf8");
+			expect(diskJson).not.toContain("FORGET_SKILL_OUTCOME_ONE");
+			expect(diskJson).not.toContain("FORGET_OUTCOME_TWO");
+			expect(readFileSync(transcriptFile)).toEqual(transcriptBytes);
 		} finally {
 			rmSync(tempRoot, { recursive: true, force: true });
 		}
