@@ -10,7 +10,9 @@ import type { SessionEntry, SessionManager } from "../core/session-manager.ts";
 import { SOURCE_MARKER, TURN_END_TYPE, TURN_START_TYPE } from "./verified-outcomes.ts";
 
 export const RECALLED_OUTCOME_TYPE = "openfrost.recalled-outcome.v1";
+export const APPLIED_SKILL_TYPE = "openfrost.applied-skill.v1";
 export const LOCAL_RECALL_NOTICE = "A prior outcome was recalled from local project history.";
+export const LOCAL_SKILL_NOTICE = "An approved project skill was applied locally.";
 export const CONSENT_REQUIRED_MESSAGE =
 	"Evidence sharing was blocked. Retry to approve the current provider or start a new session.";
 export const STORAGE_FAILED_MESSAGE = "Storage failed. Check disk space and reopen this session.";
@@ -40,6 +42,7 @@ export type TurnPreparation = {
 	history: string[];
 	newlyApproved: string[];
 	alreadyRecalled: (details: string) => boolean;
+	alreadyAppliedSkill: (details: string) => boolean;
 };
 
 export type InputGateResult = { kind: "ready" } | { kind: "blocked"; reason: "storage-failed" | "busy" };
@@ -57,6 +60,7 @@ type PreparedTurn = {
 	newlyApproved: string[];
 	previousTurnId?: string;
 	recall?: string;
+	skill?: string;
 	draft: string;
 };
 
@@ -96,10 +100,15 @@ export function recipientFor(model: Model<Api>): string {
 	return createHash("sha256").update(model.provider).update("\0").update(model.baseUrl).digest("hex");
 }
 
-/** Return entry IDs on the branch that contain protected source or recalled evidence. */
+/** Return entry IDs on the branch that contain protected source, recalled, or applied-skill evidence. */
 export function protectedHistoryIds(branch: SessionEntry[]): string[] {
 	return branch.flatMap((entry) => {
-		if (entry.type === "custom_message" && entry.customType === RECALLED_OUTCOME_TYPE) return [entry.id];
+		if (
+			entry.type === "custom_message" &&
+			(entry.customType === RECALLED_OUTCOME_TYPE || entry.customType === APPLIED_SKILL_TYPE)
+		) {
+			return [entry.id];
+		}
 		if (entry.type !== "message" || entry.message.role !== "user") return [];
 		const { content } = entry.message;
 		// A failed or interrupted request may have already saved the user message without a START entry.
@@ -189,17 +198,25 @@ export class TurnLifecycle {
 						entry.customType === RECALLED_OUTCOME_TYPE &&
 						entry.details === details,
 				),
+			alreadyAppliedSkill: (details: string) =>
+				branch.some(
+					(entry) =>
+						entry.type === "custom_message" &&
+						entry.customType === APPLIED_SKILL_TYPE &&
+						entry.details === details,
+				),
 		};
 	}
 
 	/** Record approved turn preparation and draft text once interactive checks complete. */
-	commitPreparation(preparation: TurnPreparation, draft: string, recall?: string): void {
+	commitPreparation(preparation: TurnPreparation, draft: string, recall?: string, skill?: string): void {
 		this.prepared = {
 			recipient: preparation.recipient,
 			history: preparation.history,
 			newlyApproved: preparation.newlyApproved,
 			previousTurnId: preparation.previousTurnId,
 			recall,
+			skill,
 			draft,
 		};
 		this.preparing = false;
@@ -210,11 +227,23 @@ export class TurnLifecycle {
 		this.preparing = false;
 	}
 
-	/** Build the rollback-safe custom recall message injected before an approved user turn starts. */
+	/** Build the rollback-safe custom recall or applied-skill message injected before an approved user turn starts. */
 	getBeforeAgentStartMessage(
 		messageType: BeforeAgentStartEvent["messageType"],
 	): BeforeAgentStartEventResult | undefined {
-		if (messageType !== "user" || !this.prepared?.recall) return undefined;
+		if (messageType !== "user") return undefined;
+		if (this.prepared?.skill) {
+			// Earlier previews replay content but do not know to ask before sharing applied skill details.
+			return {
+				message: {
+					customType: APPLIED_SKILL_TYPE,
+					content: LOCAL_SKILL_NOTICE,
+					details: this.prepared.skill,
+					display: true,
+				},
+			};
+		}
+		if (!this.prepared?.recall) return undefined;
 		// Earlier previews replay content but do not know to ask before sharing recalled details.
 		return {
 			message: {
@@ -226,13 +255,13 @@ export class TurnLifecycle {
 		};
 	}
 
-	/** Expand recalled outcome details into LLM context only when this turn holds consent. */
+	/** Expand recalled outcome and applied skill details into LLM context only when this turn holds consent. */
 	projectContext(messages: AgentMessage[]): ContextEventResult | undefined {
-		if (!this.prepared?.recall && !this.prepared?.history.length) return undefined;
+		if (!this.prepared?.recall && !this.prepared?.skill && !this.prepared?.history.length) return undefined;
 		return {
 			messages: messages.map((message) =>
 				message.role === "custom" &&
-				message.customType === RECALLED_OUTCOME_TYPE &&
+				(message.customType === RECALLED_OUTCOME_TYPE || message.customType === APPLIED_SKILL_TYPE) &&
 				typeof message.details === "string"
 					? { ...message, content: message.details }
 					: message,
@@ -259,13 +288,23 @@ export class TurnLifecycle {
 		if (!userId) throw new Error("The user message could not be recorded.");
 
 		const evidence = protectedHistoryIds(branch);
-		let approvedNewRecall: string | undefined;
-		if (evidence.length > 0 || this.prepared?.recall) {
+		let approvedNewEvidence: string | undefined;
+		if (evidence.length > 0 || this.prepared?.recall || this.prepared?.skill) {
 			if (!this.prepared || this.prepared.recipient !== recipientFor(model)) {
 				throw new Error(CONSENT_REQUIRED_MESSAGE);
 			}
-			const { recall, history } = this.prepared;
-			if (recall) {
+			const { recall, skill, history } = this.prepared;
+			if (skill) {
+				const applied = branch.findLast(
+					(entry) =>
+						entry.type === "custom_message" &&
+						entry.customType === APPLIED_SKILL_TYPE &&
+						entry.parentId === userId &&
+						entry.details === skill,
+				);
+				if (!applied) throw new Error(CONSENT_REQUIRED_MESSAGE);
+				approvedNewEvidence = applied.id;
+			} else if (recall) {
 				const recalled = branch.findLast(
 					(entry) =>
 						entry.type === "custom_message" &&
@@ -274,9 +313,9 @@ export class TurnLifecycle {
 						entry.details === recall,
 				);
 				if (!recalled) throw new Error(CONSENT_REQUIRED_MESSAGE);
-				approvedNewRecall = recalled.id;
+				approvedNewEvidence = recalled.id;
 			}
-			const approved = approvedNewRecall ? [...history, approvedNewRecall] : history;
+			const approved = approvedNewEvidence ? [...history, approvedNewEvidence] : history;
 			if (evidence.length !== approved.length || evidence.some((id, index) => id !== approved[index])) {
 				throw new Error(CONSENT_REQUIRED_MESSAGE);
 			}
@@ -288,7 +327,7 @@ export class TurnLifecycle {
 		}
 
 		const newApprovals = this.prepared?.newlyApproved ?? [];
-		const approvedSourceTurns = approvedNewRecall ? [...newApprovals, approvedNewRecall] : newApprovals;
+		const approvedSourceTurns = approvedNewEvidence ? [...newApprovals, approvedNewEvidence] : newApprovals;
 		const startRecord: TurnStartRecord = {
 			turnId: userId,
 			provider: model.provider,

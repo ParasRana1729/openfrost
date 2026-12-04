@@ -4,17 +4,22 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { SessionManager } from "../src/core/session-manager.ts";
+import { findVerifiedOutcome, readVerifiedOutcome } from "../src/openfrost/recall.ts";
 import {
 	approveSkillProposal,
 	declineSkillProposal,
 	diffSkillProcedures,
 	disableSkillVersion,
+	findMatchingApprovedSkill,
 	findSessionTranscriptPath,
 	forgetOutcome,
 	forgetSkill,
+	formatAppliedSkill,
 	formatEditableProcedure,
 	formatSkillInspection,
 	getActiveSkillVersion,
+	isOutcomeForgotten,
+	markSkillPrerequisitesVerified,
 	parseEditableProcedure,
 	proposeSkillUpdate,
 	readProjectSkillStore,
@@ -366,6 +371,7 @@ describe("OpenFrost L2 skill drafting and review store", () => {
 		const afterDisable = disabledStore.skills[0]!;
 		expect(afterDisable.activeVersion).toBeUndefined();
 		expect(getActiveSkillVersion(afterDisable)).toBeUndefined();
+		expect(findMatchingApprovedSkill(alphaSessionDir, alphaDir, "Fix SQLITE_BUSY")).toBeUndefined();
 		expect(afterDisable.versions.find((v) => v.version === 2)?.status).toBe("disabled");
 		expect(afterDisable.versions.find((v) => v.version === 2)?.disabledAt).toEqual(expect.any(String));
 		expect(afterDisable.versions.find((v) => v.version === 1)?.status).toBe("approved");
@@ -391,6 +397,7 @@ describe("OpenFrost L2 skill drafting and review store", () => {
 		const afterRevert = revertedStore.skills[0]!;
 		expect(afterRevert.activeVersion).toBe(1);
 		expect(getActiveSkillVersion(afterRevert)?.version).toBe(1);
+		expect(findMatchingApprovedSkill(alphaSessionDir, alphaDir, "Fix SQLITE_BUSY")?.activeVersion.version).toBe(1);
 		expect(afterRevert.pendingProposal?.baseVersion).toBe(1);
 		expect(formatSkillInspection(afterRevert)).toContain("Changes from approved v1:");
 
@@ -441,9 +448,10 @@ describe("OpenFrost L2 skill drafting and review store", () => {
 		const skillOne = synced.store.skills.find((s) => s.originTurnId === firstOutcome.turnId)!;
 		const skillTwo = synced.store.skills.find((s) => s.originTurnId === secondOutcome.turnId)!;
 		approveSkillProposal(alphaSessionDir, alphaDir, skillOne.skillId, () => {});
+		markSkillPrerequisitesVerified(alphaSessionDir, alphaDir, skillOne.skillId, 1, () => {});
 		approveSkillProposal(alphaSessionDir, alphaDir, skillTwo.skillId, () => {});
 
-		// Forget skill one explicitly: clears procedure/versions/proposals from skills.json, leaves transcript intact.
+		// Forget skill one explicitly: clears procedure/versions/proposals/prerequisites from skills.json, leaves transcript and L1 outcome intact.
 		const afterForgetSkill = forgetSkill(alphaSessionDir, alphaDir, skillOne.skillId, () => {});
 		const forgottenOne = afterForgetSkill.skills.find((s) => s.skillId === skillOne.skillId)!;
 		expect(forgottenOne.forgotten).toBe(true);
@@ -451,7 +459,12 @@ describe("OpenFrost L2 skill drafting and review store", () => {
 		expect(forgottenOne.versions).toEqual([]);
 		expect(forgottenOne.pendingProposal).toBeUndefined();
 		expect(forgottenOne.declinedProposals).toEqual([]);
+		expect(forgottenOne.verifiedPrerequisites).toBeUndefined();
 		expect(getActiveSkillVersion(forgottenOne)).toBeUndefined();
+		expect(findMatchingApprovedSkill(alphaSessionDir, alphaDir, "ERR_ALPHA_ONE")).toBeUndefined();
+		expect((await findVerifiedOutcome(alphaSessionDir, alphaDir, "ERR_ALPHA_ONE", "fresh"))?.turnId).toBe(
+			firstOutcome.turnId,
+		);
 
 		const storeTextAfterSkillForget = readFileSync(join(alphaSessionDir, SKILL_STORE_FILENAME), "utf8");
 		expect(storeTextAfterSkillForget).not.toContain("UNIQUE_SKILL_SECRET_ONE");
@@ -469,8 +482,10 @@ describe("OpenFrost L2 skill drafting and review store", () => {
 		const forgottenTwo = afterForgetOutcome.skills.find((s) => s.skillId === skillTwo.skillId)!;
 		expect(forgottenTwo.forgotten).toBe(true);
 		expect(forgottenTwo.versions).toEqual([]);
+		expect(forgottenTwo.verifiedPrerequisites).toBeUndefined();
 		expect(afterForgetOutcome.forgottenOutcomeKeys).toContain(`${secondOutcome.sessionId}:${secondOutcome.turnId}`);
 		expect(afterForgetOutcome.forgottenOutcomeKeys).toContain(secondOutcome.verificationRecordId);
+		expect(await findVerifiedOutcome(alphaSessionDir, alphaDir, "ERR_ALPHA_TWO", "fresh")).toBeUndefined();
 
 		const storeTextAfterOutcomeForget = readFileSync(join(alphaSessionDir, SKILL_STORE_FILENAME), "utf8");
 		expect(storeTextAfterOutcomeForget).not.toContain("UNIQUE_OUTCOME_SECRET_TWO");
@@ -515,6 +530,107 @@ describe("OpenFrost L2 skill drafting and review store", () => {
 			ok: false,
 			error: expect.stringContaining("Trigger"),
 		});
+	});
+
+	it("matches only approved project-scoped skills, keeps unapproved updates inactive, and tracks changed prerequisites", async () => {
+		const source = makeSource("sqlite.log", "ERROR SQLITE_BUSY\n");
+		const session = SessionManager.create(alphaDir, alphaSessionDir);
+		const seeded = seedVerifiedOutcome(session, alphaDir, {
+			prompt: "Fix SQLITE_BUSY in worker store",
+			source,
+			answer: "1. Enable WAL mode.\n2. Set busy_timeout=5000.",
+			outcomeText: "Enabled WAL mode for SQLITE_BUSY.",
+		});
+
+		const betaSession = SessionManager.create(betaDir, betaSessionDir);
+		const betaSeeded = seedVerifiedOutcome(betaSession, betaDir, {
+			prompt: "Fix SQLITE_BUSY in beta store",
+			source: makeSource("beta-sqlite.log", "ERROR SQLITE_BUSY beta\n"),
+			answer: "Increase beta lock retries.",
+			outcomeText: "Beta lock retries.",
+		});
+
+		const synced = await syncProjectSkills(alphaSessionDir, alphaDir, () => {});
+		const alphaSkillId = synced.store.skills[0]!.skillId;
+		await syncProjectSkills(betaSessionDir, betaDir, () => {});
+
+		// Pending drafts are never matched for reuse.
+		expect(findMatchingApprovedSkill(alphaSessionDir, alphaDir, "How do I fix SQLITE_BUSY?")).toBeUndefined();
+
+		// Approve v1 in alpha; beta stays pending and isolated.
+		approveSkillProposal(alphaSessionDir, alphaDir, alphaSkillId, () => {});
+		const matchV1 = findMatchingApprovedSkill(alphaSessionDir, alphaDir, "Fix SQLITE_BUSY in worker store");
+		expect(matchV1).toBeDefined();
+		expect(matchV1!.skill.skillId).toBe(alphaSkillId);
+		expect(matchV1!.activeVersion.version).toBe(1);
+		expect(matchV1!.prerequisiteChange).toBeUndefined();
+		expect(findMatchingApprovedSkill(betaSessionDir, betaDir, "Fix SQLITE_BUSY in worker store")).toBeUndefined();
+
+		const appliedText = formatAppliedSkill(matchV1!.skill, matchV1!.activeVersion);
+		expect(appliedText).toContain(`(v1)`);
+		expect(appliedText).toContain(alphaSkillId);
+		expect(appliedText).toContain("Enable WAL mode.");
+		expect(appliedText).toContain(`/recall-source ${seeded.sessionId} ${seeded.turnId}`);
+
+		// Verify prerequisites for v1, then propose an unapproved update with changed steps & prerequisites.
+		const afterVerifyV1 = markSkillPrerequisitesVerified(alphaSessionDir, alphaDir, alphaSkillId, 1, () => {});
+		expect(afterVerifyV1.skills[0]!.verifiedPrerequisites?.version).toBe(1);
+
+		const v1Procedure = matchV1!.activeVersion.procedure;
+		proposeSkillUpdate(
+			alphaSessionDir,
+			alphaDir,
+			alphaSkillId,
+			{
+				...v1Procedure,
+				prerequisites: [...v1Procedure.prerequisites, "SQLite >= 3.35"],
+				steps: ["UNAPPROVED_V2_STEP"],
+			},
+			() => {},
+		);
+
+		// Unapproved update leaves reviewed v1 active without v2 prerequisite change or v2 steps.
+		const stillV1 = findMatchingApprovedSkill(alphaSessionDir, alphaDir, "Fix SQLITE_BUSY in worker store");
+		expect(stillV1?.activeVersion.version).toBe(1);
+		expect(stillV1?.prerequisiteChange).toBeUndefined();
+		expect(stillV1?.activeVersion.procedure.steps).not.toContain("UNAPPROVED_V2_STEP");
+
+		// Approving v2 activates v2 and flags changed prerequisites until verified.
+		approveSkillProposal(alphaSessionDir, alphaDir, alphaSkillId, () => {});
+		const matchV2 = findMatchingApprovedSkill(alphaSessionDir, alphaDir, "Fix SQLITE_BUSY in worker store");
+		expect(matchV2?.activeVersion.version).toBe(2);
+		expect(matchV2?.prerequisiteChange).toEqual({
+			previousPrerequisites: v1Procedure.prerequisites,
+			currentPrerequisites: [...v1Procedure.prerequisites, "SQLite >= 3.35"],
+		});
+
+		// Lease failure blocks prerequisite verification writes.
+		expect(() =>
+			markSkillPrerequisitesVerified(alphaSessionDir, alphaDir, alphaSkillId, 2, () => {
+				throw new Error("Lease lost");
+			}),
+		).toThrow(/Lease lost/);
+		expect(
+			findMatchingApprovedSkill(alphaSessionDir, alphaDir, "Fix SQLITE_BUSY in worker store")?.prerequisiteChange,
+		).toBeDefined();
+
+		markSkillPrerequisitesVerified(alphaSessionDir, alphaDir, alphaSkillId, 2, () => {});
+		const verifiedV2 = findMatchingApprovedSkill(alphaSessionDir, alphaDir, "Fix SQLITE_BUSY in worker store");
+		expect(verifiedV2?.activeVersion.version).toBe(2);
+		expect(verifiedV2?.prerequisiteChange).toBeUndefined();
+
+		// Declined beta draft never matches as a skill, while its independent verified L1 outcome remains available until explicitly forgotten.
+		const betaStore = readProjectSkillStore(betaSessionDir, betaDir);
+		const betaSkillId = betaStore.skills[0]!.skillId;
+		const declinedBetaStore = declineSkillProposal(betaSessionDir, betaDir, betaSkillId, () => {});
+		expect(findMatchingApprovedSkill(betaSessionDir, betaDir, "Fix SQLITE_BUSY in beta store")).toBeUndefined();
+		expect(isOutcomeForgotten(declinedBetaStore, betaSeeded.sessionId, betaSeeded.turnId)).toBe(false);
+		expect(
+			(await findVerifiedOutcome(betaSessionDir, betaDir, "Fix SQLITE_BUSY in beta store", "fresh"))?.turnId,
+		).toBe(betaSeeded.turnId);
+		expect((await readVerifiedOutcome(betaSessionDir, betaDir, betaSeeded.sessionId, betaSeeded.turnId))?.text).toBe(
+			"Beta lock retries.",
+		);
 	});
 });
 
