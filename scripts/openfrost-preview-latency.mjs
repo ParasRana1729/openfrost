@@ -159,3 +159,5 @@ await withScenario("latency", spawn, entry, async ({ root, launch, cleanups, wri
 	});
 	for (const { name, p95, targetMs } of results) assert(p95 <= targetMs, name + " exceeded its p95 target");
 });
+// As in the smoke CLI, ConPTY handles can outlive the verified child exits.
+if (process.platform === "win32") process.stdout.write("", () => process.exit(0));

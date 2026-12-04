@@ -151,3 +151,5 @@ await withScenario("rollback", spawn, undefined, async ({ root, home, launch, cl
 	assert.equal(provider.requests.length, 3);
 	console.log("Same-prefix rollback passed. One session, three explicit requests, three saved turns, preserved outcome and skill draft.");
 });
+// As in the smoke CLI, ConPTY handles can outlive the verified child exits.
+if (process.platform === "win32") process.stdout.write("", () => process.exit(0));

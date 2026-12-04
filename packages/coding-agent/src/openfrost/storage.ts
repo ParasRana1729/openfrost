@@ -19,6 +19,7 @@ import {
 	utimesSync,
 	writeFileSync,
 } from "node:fs";
+import { createServer } from "node:net";
 import { basename, dirname, join, resolve } from "node:path";
 import { lockSync } from "proper-lockfile";
 
@@ -170,7 +171,32 @@ function toError(value: unknown, fallbackMessage: string): Error {
 	return new Error(typeof value === "string" && value ? value : fallbackMessage);
 }
 
+const WINDOWS_PIPE_DIRECTORY = "\\\\.\\pipe\\";
+let windowsOwnerPipe: string | undefined;
+
+function createLeaseId(): string {
+	const leaseId = `${process.pid}:${randomUUID()}`;
+	if (process.platform !== "win32") return leaseId;
+	if (!windowsOwnerPipe) {
+		// Windows removes this process-specific name on exit, even after a forced termination.
+		const name = `openfrost-owner-${randomUUID()}`;
+		const server = createServer((socket) => socket.destroy()).listen(WINDOWS_PIPE_DIRECTORY + name);
+		if (!server.listening) {
+			server.once("error", () => {}); // A failed pipe bind also reports its error on the next tick.
+			throw new Error("Could not establish the Windows project lock owner.");
+		}
+		server.unref();
+		windowsOwnerPipe = name;
+	}
+	return `${leaseId}:${windowsOwnerPipe}`;
+}
+
 function ownerIsRunning(token: string): boolean {
+	if (process.platform === "win32") {
+		const pipe = /:(openfrost-owner-[a-f0-9-]{36})$/.exec(token)?.[1];
+		// Inspect the namespace without connecting: a suspended owner cannot service connections.
+		if (pipe) return readdirSync(WINDOWS_PIPE_DIRECTORY).includes(pipe);
+	}
 	const pid = Number(/^([1-9][0-9]*):/.exec(token)?.[1]);
 	if (!Number.isSafeInteger(pid) || pid > 2_147_483_647) return false;
 	try {
@@ -203,7 +229,7 @@ export function openProjectStorage(
 	const lockPath = `${canonicalDirectory}.lock`;
 	const resolvedLockPath = resolve(lockPath);
 	const ownerPath = join(lockPath, LOCK_OWNER_FILENAME);
-	const leaseId = `${process.pid}:${randomUUID()}`;
+	const leaseId = createLeaseId();
 	const effectiveStaleMs = Math.max(options?.staleMs ?? DEFAULT_STALE_MS, MIN_STALE_MS);
 
 	let phase: LeasePhase = "acquiring";

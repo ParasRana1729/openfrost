@@ -64,16 +64,13 @@ header quarantine, project isolation, provider-switch consent, and archiving.
 In both modes the stalled-header request timed out after about 30 seconds,
 the connection closed, and the retained draft saved on retry with a new turn ID.
 Both modes showed startup guidance for an unwritable directory and a file used
-as the preview home. Windows has prior installed lifecycle coverage. The new
-paired and dual-mode scenarios still need a Windows ConPTY run as part of
-[public platform verification](../.scratch/openfrost/issues/05-public-compatibility.md).
+as the preview home. The [Windows release rehearsal](#windows-release-rehearsal)
+records the subsequent ConPTY checks.
 
 Windows run 47328593933 rebuilt preview.2 with a different checksum than the
 earlier rehearsal archive, which skipped the Windows checks job. The Windows
 release rehearsal now records the rebuilt archive's checksum and verifies
-it after transfer. Current-candidate ConPTY release checks, including the
-applied-skill downgrade scenario, and live Windows onboarding and resume
-remain pending.
+it after transfer.
 
 ### Independent live provider trial
 
@@ -98,6 +95,107 @@ the answer confirmed the expected fix after the literal `beta/config.ts:19`
 matcher marked it incorrectly. All four arms avoided the other project's fix.
 The preview disables tools in both modes. These are individual observations
 from two synthetic projects with one provider and model.
+
+## Windows release rehearsal
+
+The [Windows CI checks for `682826b42`](https://github.com/ParasRana1729/openfrost/actions/runs/47341616778/job/145070643085)
+passed all eight installed loopback scenarios, including paired trials and core
+and recovery with learning disabled. This push run did not execute the opt-in
+latency, rollback, or integrity jobs.
+
+For the local rehearsal, the candidate was `0.1.0-preview.3` at
+`682826b42d3f19f4a31ffb4b35f093b3b4e8a39d`. The Windows build used the
+published Pi v1.7.0 model data and `build:offline`. The tarball installed into
+an empty npm prefix and reported the expected preview version and Pi revision.
+Its SHA-256 was `cf008b285eb2fecbe4ffe9e468615a946a8fd7c5bab2189ade0cbfc6aff60e67`.
+The host ran Windows 11 Home Single Language x64 (build 26300.10075), Intel
+Core i5-12450H, Node `24.23.0` x64, npm `12.0.2`, and `node-pty@1.1.0`
+with a 120×40 ConPTY.
+
+The rollback installer was rebuilt from `4734e0244d46f8c0826b241acdc1f7a89ae36ca5`
+on the same host. Its SHA-256, `eb532f7702720e2df6f35f714b8057c7e7cf5344604eebddad843af37f35bbec`,
+matches the earlier Windows preview.2 archive.
+
+**Crash recovery on the unmodified candidate: failed.** The matrix injected
+all 80 crashes and both storage errors. After lease expiry the fourth
+acceptance case refused to reopen with “This project is open in another
+preview.” The retained owner marker named PID 27680; that PID belonged to
+`svchost`, and Node's liveness probe returned `EPERM`. The stale lock prevented
+recovery even though the writer had exited. The matrix stopped at that case.
+
+**Version switching on the unmodified candidate: passed.** A single prefix
+went from preview.2 to preview.3, back to preview.2, then to preview.3 again.
+Three explicit turns produced three requests; the original transcript prefix,
+verified outcome and skill draft survived. A second same-prefix run approved and
+applied a skill on preview.3. The downgraded provider request included the
+previous answer and a placeholder, but neither the skill ID nor its procedure.
+After re-upgrade the request included the skill again. Four explicit turns made
+four requests. Both transcript prefixes and the approved skill store were
+preserved.
+
+After `/quit` (exit 0) and an invalid model launch (exit 1), the parent
+PowerShell console had its original input/output modes (`503/7`) and visible
+cursor. A line typed at the shell was read back intact.
+
+**Local rebuild with the Windows owner fix.** The base was `682826b42`;
+the changed `packages/coding-agent/src/openfrost/storage.ts` had Git blob ID
+`2f0479deec922d6a734da553889709f0e5166809`. The rebuilt preview.3 tarball
+had SHA-256 `334749b610f4f4983b6f83216a1fdffdf417531a011995726bb71c5236cd8fa1`.
+This checksum identifies the local build, not a published release. The 14
+focused storage tests passed, including refusal to steal a live stale lock and
+recovery when the old PID resolves to a different process.
+
+The rebuilt installer passed all eight smoke scenarios and both downgrade
+scenarios. The same-prefix, applied-skill and terminal cleanup probes above
+passed again. The integrity matrix passed 20/20 at each of the four crash
+boundaries plus both storage errors. All acknowledged turns survived unchanged;
+reopen sent zero requests and all 62 explicit retries used new turn IDs.
+The POSIX `chmod` denial case does not run on this Windows host.
+[Local command output](verification/windows-conpty-79.txt)
+
+| ConPTY latency on the rebuilt installer | Samples | p95 | PRD target |
+| --- | ---: | ---: | ---: |
+| Warm launch to first visible edit | 30 | 1,119.24 ms | ≤2,000 ms |
+| Keystroke to visible edit | 100 | 32.34 ms | ≤100 ms |
+| Escape to visible cancellation | 30 | 76.80 ms | ≤250 ms |
+
+All three targets passed. The loopback stream ran for 60.05 seconds after
+1,100 saved lines. The provider received the exact 100-character draft and
+observed all 30 canceled requests disconnect. Timings end at the ConPTY frame,
+not the desktop compositor.
+
+**Live provider: passed.** On the same Windows x64 host, the rebuilt tarball
+(SHA-256 `334749b6…8fa1`, application source committed in `dfd91b344`) was
+installed into a new npm prefix. The installed `openfrost-preview.cmd` ran
+under ConPTY in an empty project with a fresh preview home. Its `models.json`
+selected `local/qwen2.5-0.5b-instruct` over the OpenAI-compatible API.
+[llama.cpp b8159](https://github.com/ggml-org/llama.cpp/releases/tag/b8159)
+ran [Qwen2.5-0.5B-Instruct Q4_K_M](https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct-GGUF/tree/9217f5db79a29953eb74d5343926648285ec7e67)
+on the host CPU. Both answers came from model inference; no hosted credential
+was used.
+
+The first turn asked for a randomly generated identifier and saved the answer
+`FROST-9E4F95`. After `/quit`, a new process selected that conversation with
+`/resume`. Reopening displayed the saved turn and made zero inference requests.
+The follow-up asked “What was the identifier from our previous turn? Reply with
+just the identifier.” The outgoing history included the previous assistant
+answer. The model returned `FROST-9E4F95` again. The transcript contained two
+distinct saved turns in the same session; both processes exited normally.
+[Turn IDs, request counts and model checksum](verification/windows-conpty-79.txt)
+
+**Release acceptance: open.** The [PR #80 CI run](https://github.com/ParasRana1729/openfrost/actions/runs/47355128157)
+packed the same `334749b6…8fa1` tarball and passed all eight installed smoke
+scenarios. It skipped the opt-in Windows release rehearsal. Run that rehearsal
+on the intended release artifact and verify exact multiline Unicode input,
+cursor, focus and scroll through resize, and legibility without color.
+
+In a separate installed-command regression on this host, a writer saved one
+answer and stalled after accepting its follow-up. The patched opener refused
+the live writer after lease expiry, then recovered the abandoned lock after
+forced exit. Both the patched writer and the original `cf008b28…0e67`
+`PID:UUID` writer preserved the transcript and generated no replay. A legacy
+PID that is already reused and inaccessible still requires the
+[offline recovery procedure](openfrost-core-preview.md#recover-a-legacy-windows-project-lock).
 
 ## Production checks after core acceptance
 

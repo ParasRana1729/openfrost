@@ -1,0 +1,69 @@
+OpenFrost #79 | Windows ConPTY | 2026-12-04 | selected local command output
+Base: 682826b42d3f19f4a31ffb4b35f093b3b4e8a39d
+Rebuild: same base with packages/coding-agent/src/openfrost/storage.ts blob 2f0479deec922d6a734da553889709f0e5166809
+
+Unmodified candidate: openfrost-preview-integrity.mjs (exit 1)
+Injected 80 crashes and 2 storage errors. Waiting for project lock expiry.
+Error: reopen: acceptance-4
+[cause]: Error: acceptance-4: Expected Last turn: interrupted
+OpenFrost: This project is open in another preview. Close it or retry after ten seconds if it crashed.
+
+Rebuild: openfrost-preview-integrity.mjs (exit 0)
+Injected 80 crashes and 2 storage errors. Waiting for project lock expiry.
+acceptance: 20 passed
+mid-stream: 20 passed
+before-commit: 20 passed
+after-commit: 20 passed
+ENOSPC: 1 passed
+EROFS: 1 passed
+
+Rebuild: openfrost-preview-rollback.mjs (exit 0)
+Preview.2 installer SHA-256 eb532f7702720e2df6f35f714b8057c7e7cf5344604eebddad843af37f35bbec
+Candidate installer SHA-256 334749b610f4f4983b6f83216a1fdffdf417531a011995726bb71c5236cd8fa1
+Installed 0.1.0-preview.2 entry SHA-256 1b51a6bc6aa0d423e3f08a9b4378e479b63592cff0f010bac75a3e4a0bac13f9
+Installed 0.1.0-preview.3 entry SHA-256 84ea0be302f061a940f2b1bc773f682191cfb72afe82aa013cfc982e0d5bdeaa
+Installed 0.1.0-preview.2 entry SHA-256 1b51a6bc6aa0d423e3f08a9b4378e479b63592cff0f010bac75a3e4a0bac13f9
+Installed 0.1.0-preview.3 entry SHA-256 84ea0be302f061a940f2b1bc773f682191cfb72afe82aa013cfc982e0d5bdeaa
+Same-prefix rollback passed. One session, three explicit requests, three saved turns, preserved outcome and skill draft.
+
+Rebuild: supplemental same-prefix applied-skill run (exit 0)
+Applied-skill same-prefix round trip: 4 explicit requests; no replay. Prior sent placeholder; re-upgrade restored skill context. Transcript prefixes, origin and skill store preserved.
+
+Rebuild: openfrost-preview-smoke.mjs (exit 0 for both invocations)
+Prior preview saved a turn after reopening L1 history (967 ms)
+Prior preview saved after reopening applied skill history (819 ms)
+Packaged preview smoke passed (recall, reuse).
+Skipping POSIX EACCES unwritable-home check (chmod 0500 not enforced in this environment).
+Packaged preview smoke passed (core, core-no-learning, recall, skills, reuse, trials, recovery, recovery-no-learning).
+
+Rebuild: interactive parent PowerShell cleanup probe (exit 0)
+Baseline console input/output/cursor: 503/7/True
+After fixture/fixture-model: exit=0 input/output/cursor=503/7/True
+After fixture/no-such-model: exit=1 input/output/cursor=503/7/True
+shell input works
+CLEANUP_OK
+
+Rebuild: openfrost-preview-latency.mjs (exit 0)
+Loopback stream duration (ms) 60047.1691 saved seed lines 1100 disconnected requests 30
+Warm launch samples (ms) 877.27 840.86 886.68 1106.29 792.77 794.02 823.50 994.24 963.45 855.90 842.92 917.58 856.07 838.98 889.34 1070.04 1333.62 1022.23 811.92 996.80 1022.86 1054.51 870.65 1072.53 906.18 1025.38 900.07 1119.24 978.42 1009.51 p95 1119.24 target 2000
+Visible edit samples (ms) 15.37 16.06 15.45 31.59 15.36 15.37 15.66 30.45 31.30 15.81 15.99 31.54 91.54 15.58 14.96 30.69 16.21 15.27 15.30 30.09 32.19 15.20 15.23 30.60 16.26 30.24 30.73 31.20 15.50 30.81 15.93 31.80 31.78 15.66 16.24 30.69 15.28 15.76 31.07 30.74 30.53 15.07 15.28 15.88 31.70 15.25 31.08 31.38 32.29 31.18 31.46 15.34 30.89 30.90 31.20 15.37 30.47 15.85 15.25 31.38 31.03 15.12 15.87 15.00 33.16 15.99 15.89 32.34 30.49 15.15 32.44 15.69 30.95 28.99 15.19 32.02 32.36 32.10 31.39 15.02 15.48 30.58 30.86 31.47 61.17 15.69 31.88 31.30 31.57 15.32 15.57 31.19 31.53 30.44 15.45 15.61 15.67 15.38 31.83 31.20 p95 32.34 target 100
+Visible cancel samples (ms) 77.23 46.89 62.25 47.76 63.08 63.25 62.75 61.57 62.71 61.14 61.77 63.15 62.96 62.38 61.72 62.44 62.72 62.05 63.67 60.98 62.77 63.47 61.47 46.34 46.42 76.80 62.69 62.78 61.52 61.19 p95 76.80 target 250
+
+Rebuild: clean-prefix live save and /resume (exit 0)
+OpenFrost 0.1.0-preview.3 · Pi fb0fe823539f6d04850f6e34748c01f01f212e1f
+llama-server build: 8159 (1ca3d1de1) with Clang 19.1.5 for Windows x86_64
+Windows CPU runtime ZIP SHA-256: 6cc48fdaee3caf6c92f5360c569f26f648b1f6dd4ea59896007fbb9aee913e6f
+qwen2.5-0.5b-instruct-q4_k_m.gguf SHA-256: 74a4da8c9fdbcd15bd1f6d01d621410d31c6fc00986f5eb687824e7b93d7a9db
+First prompt: Repeat this identifier exactly: FROST-9E4F95
+Turn 1: turnId=a3f6ada4 saved model=qwen2.5-0.5b-instruct text="FROST-9E4F95"
+Resumed session (61 ms)
+Last turn: saved (0 ms)
+Requests before/after /resume: 1/1
+Follow-up prompt: What was the identifier from our previous turn? Reply with just the identifier.
+Turn 2: turnId=ec74a2fd saved model=qwen2.5-0.5b-instruct text="FROST-9E4F95"
+Session 01a24163-3d1c-7644-a7b3-676e66793c37; two process exits 0; requests=2; previous assistant answer present in resumed request.
+
+Installed stale-lock regression: patched opener against patched and original writers (exit 0)
+Writer tarballs: 334749b6…8fa1 (named pipe), cf008b28…0e67 (original PID:UUID)
+pipe: live takeover refused; abandoned lock recovered, transcript preserved, zero replay
+legacy: live takeover refused; abandoned lock recovered, transcript preserved, zero replay

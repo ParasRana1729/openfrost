@@ -12,7 +12,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { SessionManager } from "../src/core/session-manager.ts";
 import { openProjectStorage, projectId, recoverProjectSessions } from "../src/openfrost/storage.ts";
 import { userMsg } from "./utilities.ts";
@@ -179,6 +179,48 @@ describe("OpenFrost project storage lease and recovery", () => {
 				expect(legacyRecovered.isActive()).toBe(true);
 			} finally {
 				legacyRecovered.release();
+			}
+		});
+
+		it.skipIf(process.platform !== "win32")("recovers a stale Windows lease after its PID is reused (#79)", () => {
+			const lease = openProjectStorage(homeDir, projectDir);
+			const lockDir = `${lease.directory}.lock`;
+			const token = readFileSync(join(lockDir, "owner"), "utf8");
+			lease.release();
+			expect(token).toMatch(/:openfrost-owner-[a-f0-9-]{36}$/);
+			mkdirSync(lockDir);
+			// The PID still resolves, but the previous process's pipe disappeared with it.
+			writeFileSync(
+				join(lockDir, "owner"),
+				token.replace(/[^:]+$/, "openfrost-owner-00000000-0000-0000-0000-000000000000"),
+			);
+			const staleTime = new Date(Date.now() - 20_000);
+			utimesSync(lockDir, staleTime, staleTime);
+			const recovered = openProjectStorage(homeDir, projectDir);
+			try {
+				expect(recovered.isActive()).toBe(true);
+			} finally {
+				recovered.release();
+			}
+		});
+
+		it.skipIf(process.platform !== "win32")("leaves a legacy PID:UUID lock intact on EPERM (#79)", () => {
+			const directory = join(homeDir, "projects", projectId(projectDir));
+			const lock = `${directory}.lock`;
+			mkdirSync(lock, { recursive: true });
+			const token = "12345:5373c441-8ca6-4b65-a26a-ab58895a2d2d";
+			writeFileSync(join(lock, "owner"), token);
+			const stale = new Date(Date.now() - 20_000);
+			utimesSync(lock, stale, stale);
+			const probe = vi.spyOn(process, "kill").mockImplementationOnce(() => {
+				throw Object.assign(new Error("Access denied"), { code: "EPERM" });
+			});
+			try {
+				expect(() => openProjectStorage(homeDir, projectDir)).toThrow(/open in another preview/i);
+				expect(probe).toHaveBeenCalledWith(12345, 0);
+				expect(readFileSync(join(lock, "owner"), "utf8")).toBe(token);
+			} finally {
+				probe.mockRestore();
 			}
 		});
 

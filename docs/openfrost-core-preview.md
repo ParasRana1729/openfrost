@@ -54,6 +54,61 @@ before opening another preview for the same project. Recovery preserves damaged
 headers in the project’s quarantine directory and keeps a backup of repaired
 tails.
 
+### Recover a legacy Windows project lock
+
+If startup says “This project is open in another preview”, first `/quit` the
+other preview or, after a crash, wait at least 11 seconds and retry. An older
+`PID:UUID` owner marker cannot distinguish the original writer from a process
+that Windows later assigned the same PID. `Access denied` (`EPERM`) does not
+prove the writer exited. Neither does an old heartbeat: the writer may be
+suspended. Do not kill the process listed in the marker or remove a live lock.
+
+For a project that still will not open, use this offline recovery on the
+machine that owns the **local** preview home:
+
+1. Close previews using this home. From PowerShell in the original project,
+   identify its lock and record the **entire** owner token and preview home.
+   These commands use the same canonical project path and hash as the preview:
+
+   ```powershell
+   $previewHome = if ($env:OPENFROST_PREVIEW_HOME) { (Resolve-Path -LiteralPath $env:OPENFROST_PREVIEW_HOME).Path } else { Join-Path $HOME '.openfrost-preview' }
+   $id = node -p "require('node:crypto').createHash('sha256').update(require('node:fs').realpathSync(process.cwd())).digest('hex')"
+   if ($LASTEXITCODE -ne 0 -or $id -notmatch '^[a-f0-9]{64}$') { throw 'Cannot identify project' }
+   $projectData = Join-Path (Join-Path $previewHome 'projects') $id
+   $lock = "$projectData.lock"
+   $owner = Join-Path $lock 'owner'
+   Get-Content -LiteralPath $owner -Raw -ErrorAction Stop
+   ```
+
+2. **Verify the previous writer is gone.** Perform a full Windows **Restart**,
+   not sleep or hibernation. A writer that
+   held the recorded token before the restart cannot still be running. Keep
+   all previews closed and prevent other launches during recovery. From the
+   same project and preview home, repeat step 1. If the lock disappeared, try
+   normal resume. If the token changed, or another host could be writing to
+   this home, stop; this procedure no longer establishes exclusive access.
+3. Back up the entire project data directory, then rename **only the sibling
+   lock directory**. Leave the JSONL, skill store and archives in place. The
+   checks below require the exact pre-restart legacy token.
+
+   ```powershell
+   $recorded = Read-Host 'Paste the full PID:UUID recorded before restart'
+   if ($recorded -notmatch '^[1-9]\d*:[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$') { throw 'Not a legacy owner token' }
+   $boot = (Get-CimInstance Win32_OperatingSystem -ErrorAction Stop).LastBootUpTime.ToUniversalTime()
+   if ((Get-Item -LiteralPath $owner -ErrorAction Stop).LastWriteTimeUtc -ge $boot) { throw 'Owner marker does not predate this boot' }
+   $suffix = [guid]::NewGuid().ToString('N')
+   Copy-Item -LiteralPath $projectData -Destination "$projectData.backup-$suffix" -Recurse -Force -ErrorAction Stop
+   $entries = @(Get-ChildItem -LiteralPath $lock -Force -ErrorAction Stop)
+   if ($entries.Count -ne 1 -or $entries[0].Name -ne 'owner' -or
+       (Get-Content -LiteralPath $owner -Raw -ErrorAction Stop) -cne $recorded) { throw 'Lock changed; stop' }
+   Rename-Item -LiteralPath $lock -NewName "$id.lock-recovered-$suffix" -ErrorAction Stop
+   ```
+
+4. Run the patched `openfrost-preview` in the original project, open `/resume`,
+   and check the last saved answer and any interrupted turn before submitting
+   another prompt. Keep the backup and renamed lock until you have confirmed
+   the transcript. Reopening does not retry an interrupted turn.
+
 ### Recall an earlier result
 
 Ask your question in a fresh session. If the project's active history contains
@@ -146,6 +201,13 @@ focused tests for the preview. Pushes to main and pull requests run the Windows
 installed smoke independently of the preview.2 build. Run **CI** manually in
 GitHub Actions to run the extended Windows latency, installer rollback,
 learning-history downgrade, and repeated crash checks.
+
+The Windows checks also run `scripts/openfrost-preview-stale-lock.mjs` with
+the installed bundle and node-pty paths. It stalls a real writer past lease
+expiry and checks rejection before exit and recovery afterward for both owner
+formats. Pass an installed `PID:UUID` build as a third argument to exercise
+its original writer; the candidate-only run uses the older on-disk marker
+for the legacy case.
 
 To verify the packaged artifact end to end, install the tarball into a clean
 temporary npm prefix and obtain `node-pty@1.1.0` in a separate temporary prefix.
