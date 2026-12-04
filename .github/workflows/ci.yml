@@ -27,6 +27,7 @@ jobs:
           tar -xzf .artifacts/earendil-works-pi-ai-1.7.0.tgz -C packages/ai/src/providers/data --strip-components 4 package/dist/providers/data
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           npm run check:model-data
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - run: npm run build:offline
       - run: npm run check
       - name: Verify preview and session behavior
@@ -41,9 +42,38 @@ jobs:
         run: |
           $stage = node scripts/stage-openfrost-preview.mjs
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $stage = ([string]($stage | Select-Object -Last 1)).Trim()
+          if (-not $stage) { throw 'stage-openfrost-preview.mjs did not output a stage path.' }
           $archive = npm pack $stage --pack-destination .artifacts --ignore-scripts --quiet
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $archive = ([string]($archive | Select-Object -Last 1)).Trim()
+          if (-not $archive) { throw 'npm pack did not output an archive filename.' }
+          $archivePath = (Resolve-Path (Join-Path '.artifacts' $archive)).Path
+          $archiveHash = (Get-FileHash -Path $archivePath -Algorithm SHA256).Hash.ToLowerInvariant()
+          Write-Host "Artifact: $archive sha256=$archiveHash"
           $prefix = Join-Path $env:RUNNER_TEMP 'openfrost-preview'
-          npm install --prefix $prefix --ignore-scripts --no-audit "./.artifacts/$archive"
+          New-Item -ItemType Directory -Force $prefix | Out-Null
+          npm install --prefix $prefix --ignore-scripts --no-audit --no-save $archivePath
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           node (Join-Path $prefix 'node_modules/openfrost-preview/dist/bundle/openfrost-preview.js') --version
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Verify installed preview under ConPTY
+        shell: pwsh
+        run: |
+          $nodeVer = node -v
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $nodeArch = node -p 'process.arch'
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Write-Host "Runner: $([System.Environment]::OSVersion.VersionString) ($env:PROCESSOR_ARCHITECTURE) | Node $nodeVer ($nodeArch)"
+          $bundle = Join-Path $env:RUNNER_TEMP 'openfrost-preview/node_modules/openfrost-preview/dist/bundle/openfrost-preview.js'
+          $ptyPrefix = Join-Path $env:RUNNER_TEMP 'openfrost-preview-pty'
+          New-Item -ItemType Directory -Force $ptyPrefix | Out-Null
+          npm install --prefix $ptyPrefix --ignore-scripts --no-audit --no-save node-pty@1.1.0
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $ptyDir = Join-Path $ptyPrefix 'node_modules/node-pty'
+          $prebuildDir = Join-Path $ptyDir "prebuilds/win32-$nodeArch"
+          if (-not (Test-Path (Join-Path $prebuildDir 'conpty.node')) -or -not (Test-Path (Join-Path $prebuildDir 'conpty_console_list.node'))) {
+            throw "Missing win32 prebuilt native modules in $prebuildDir"
+          }
+          node scripts/openfrost-preview-smoke.mjs $bundle $ptyDir --scenario all
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
