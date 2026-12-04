@@ -34,15 +34,9 @@ reference exact historical IDs.
    project directory and choose a configured model with `/model`. You can also
    pass `--model provider/model`. Preview-specific provider configuration lives
    in `models.json` under the preview home.
-2. Run `/attach build.log` to select a UTF-8 text file up to 16 KiB. Submit a
-   question and confirm sending the snapshot to the chosen model. Use `/sources`
-   to view the selected or most recently sent excerpt and its SHA-256.
-   Use `/sources <turn-id>` to open evidence for a specific verified outcome.
-   A session with attached evidence asks for consent before sharing its history
-   with a new provider or endpoint. Declining keeps the draft in the composer.
-3. After a successful answer, run `/outcome` followed by the verified result and
-   how you checked it. Confirm the result and use `/outcomes` to inspect it.
-4. Press Escape to cancel an active turn. Exit with `/quit`. Use
+2. Ask a question or send a follow-up from the composer. Press Escape to cancel
+   an active turn.
+3. Exit with `/quit`. Use
    `openfrost-preview --continue` for the latest session or `/resume` for the
    project’s session picker. The exit message gives an exact `--session`
    command to run from the same project. `/archive` removes the session from
@@ -50,15 +44,15 @@ reference exact historical IDs.
 
 Each launch uses the real path of its working directory to identify the project.
 The default data home is `~/.openfrost-preview`. Use
-`OPENFROST_PREVIEW_HOME` to select another local directory. Selected excerpts
-are part of saved session history. Protect the home, archive, and any recovery
-backup as you would the original source files. The preview reads provider
-credentials but disables shell commands in their configuration. Pi’s model
-runtime, model catalog shipped with the package, and terminal UI are reused. The
-OpenFrost entry point supplies a tool-free runtime with bundled commands and
-explicit file selection. Quit to release the project lock before opening
-another preview for the same project. Recovery preserves damaged headers
-in the project’s quarantine directory and keeps a backup of repaired tails.
+`OPENFROST_PREVIEW_HOME` to select another local directory. Earlier sessions
+retain their saved excerpts. These sessions ask for consent before sharing
+history with a new provider or endpoint. Declining keeps the draft in the
+composer. The preview reads provider credentials and disables shell commands
+in their configuration. OpenFrost uses Pi’s model runtime, packaged catalog,
+and terminal UI. The preview loads its bundled commands and runs with tools
+disabled. Quit to release the project lock before opening another preview for
+the same project. Recovery preserves damaged headers in the project’s
+quarantine directory and keeps a backup of repaired tails.
 
 ## Verify the package
 
@@ -71,11 +65,10 @@ node scripts/openfrost-preview-smoke.mjs <installed-openfrost-bundle-js> <node-p
 ```
 
 The smoke test uses a loopback fixture with no production credentials. It checks
-selected input, streamed output, saved outcome references, concurrent access,
-cancellation, process termination, torn-tail recovery, and another project’s
-clean history. The fixture also resumes a healthy session beside a damaged
-header and switches providers to verify that declining consent sends zero
-requests to the second endpoint.
+plain prompts, streamed output, the `/resume` picker, concurrent access,
+cancellation, process termination, torn-tail recovery, and project isolation.
+It also reopens a healthy session beside a damaged header and verifies consent
+when a session containing an earlier attachment changes providers.
 
 ## Implementation checkpoint
 
@@ -161,5 +154,47 @@ its project lock beyond the stale threshold, and resuming with an expired
 lease exits with a diagnostic. The POSIX directory flush and error propagation
 were verified with filesystem fault injection.
 
-The owner and invited-user pilot on real project work remains open. The
-learning preview follows acceptance of the core.
+The founder accepted preview.3 for learning development after confirming
+AMD Token Factory and `/resume` worked. The invited-user pilot and remaining
+production-readiness checks are tracked in [progress.md](../progress.md).
+
+### Linux candidate verification
+
+On 4 December 2026, preview.3 from `91845d271` built and installed into a
+fresh npm prefix on Omarchy Linux x86_64, kernel `7.3.6-11-omarchy`, with
+Node `26.13.1`, npm `11.16.0`, and a `node-pty@1.1.0` Linux PTY. Model
+data validation, `npm run build:offline`, `npm run check`, and the five
+preview test files wired into CI passed (27 tests). The local tarball's
+SHA-256 was
+`1b8f0dad8a3a21f50f7c99faa01e9ffdf25958326a5e6a33ff7559cafb43eab9`.
+
+Before the manual workflow was removed, the installed command passed
+`scripts/openfrost-preview-smoke.mjs`.
+The smoke confirmed evidence consent and inspection, save, cancel,
+concurrent-open rejection, torn-tail backup, damaged-header quarantine,
+project isolation, and history-sharing consent on a provider switch.
+
+A second loopback fixture seeded an acknowledged answer in each of 80
+isolated projects. It sent `SIGKILL` 20 times per boundary immediately
+after the durable acceptance append, during streaming, and immediately
+before and after the durable final-status append. A Node preload hooked the
+JSONL appends for the acceptance and commit cases. All 80 prior answers
+survived. The new turn reopened as saved in all 20 post-commit runs and
+interrupted in the other 60. Reopening sent zero automatic requests.
+An explicit retry in every interrupted case saved under a new turn ID.
+One injected `ENOSPC` and one injected `EROFS` at the final append each
+showed a save-failure status and preserved the earlier saved answer.
+
+With a missing credential, pressing Enter again showed the credential
+guidance for the retained draft and sent zero requests. After loopback
+HTTP 403 and 429 failures, Enter resubmitted the same draft. The fixture
+key stayed out of terminal output and history. A refused connection
+showed retry guidance. An unreadable attachment and an attachment
+containing a terminal control sequence were rejected before dispatch.
+
+Two recovery cases remain open. A loopback endpoint that accepted the
+request and withheld response headers was still active at 65 seconds.
+The preview configures a 30-second HTTP timeout, then the interactive
+runtime reapplies the five-minute default. A repeat probe was still
+active at 40 seconds and canceled with Escape. Starting under an unwritable
+preview home exited with a raw `EACCES` diagnostic and needs recovery guidance.
