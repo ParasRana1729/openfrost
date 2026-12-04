@@ -19,6 +19,7 @@ import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { SessionManager } from "../src/core/session-manager.ts";
 import { findVerifiedOutcome, readVerifiedOutcome } from "../src/openfrost/recall.ts";
+import { forgetOutcome, forgetSkill, syncProjectSkills } from "../src/openfrost/skills.ts";
 import { projectId } from "../src/openfrost/storage.ts";
 import {
 	extractVerifiedOutcomes,
@@ -463,6 +464,62 @@ describe("OpenFrost L1 read-only outcome recall", () => {
 		expect(
 			await findVerifiedOutcome(join(tempRoot, "missing-dir"), alphaDir, "ERR_POOL_EXHAUSTED", "fresh"),
 		).toBeUndefined();
+	});
+
+	it("excludes forgotten outcomes from L1 lookup and source inspection while keeping skill-only forgets recallable", async () => {
+		const source = makeSource("pool.log", "ERROR ERR_POOL_EXHAUSTED: leaked handles\n");
+		const older = SessionManager.create(alphaDir, alphaSessionDir);
+		const olderSeed = seedVerifiedTurn(older, alphaDir, {
+			prompt: "Fix ERR_POOL_EXHAUSTED",
+			source,
+			answer: "Older answer.",
+			outcomeText: "OLDER_POOL_FIX: Older verified fix.",
+		});
+
+		const newer = SessionManager.create(alphaDir, alphaSessionDir);
+		const newerSeed = seedVerifiedTurn(newer, alphaDir, {
+			prompt: "Fix ERR_POOL_EXHAUSTED",
+			source,
+			answer: "Newer answer.",
+			outcomeText: "NEWER_POOL_FIX: Newer verified fix.",
+		});
+
+		const olderBytes = readFileSync(olderSeed.file);
+		const newerBytes = readFileSync(newerSeed.file);
+
+		const synced = await syncProjectSkills(alphaSessionDir, alphaDir, () => {});
+		const olderSkill = synced.store.skills.find((s) => s.originTurnId === olderSeed.turnId)!;
+
+		// Forgetting only the skill leaves the underlying outcome recallable in L1.
+		forgetSkill(alphaSessionDir, alphaDir, olderSkill.skillId, () => {});
+		expect((await readVerifiedOutcome(alphaSessionDir, alphaDir, olderSeed.sessionId, olderSeed.turnId))?.text).toBe(
+			"OLDER_POOL_FIX: Older verified fix.",
+		);
+
+		// Forgetting the newer outcome removes it from both L1 lookup and exact source inspection,
+		// so L1 lookup falls back to the non-forgotten older outcome.
+		await forgetOutcome(alphaSessionDir, alphaDir, newerSeed.sessionId, newerSeed.turnId, () => {});
+		expect(
+			await readVerifiedOutcome(alphaSessionDir, alphaDir, newerSeed.sessionId, newerSeed.turnId),
+		).toBeUndefined();
+		const recalledAfterOneForget = await findVerifiedOutcome(
+			alphaSessionDir,
+			alphaDir,
+			"ERR_POOL_EXHAUSTED",
+			"fresh-session",
+		);
+		expect(recalledAfterOneForget?.turnId).toBe(olderSeed.turnId);
+
+		// Forgetting the older outcome too leaves zero recallable outcomes and preserves transcripts verbatim.
+		await forgetOutcome(alphaSessionDir, alphaDir, olderSeed.sessionId, olderSeed.turnId, () => {});
+		expect(
+			await findVerifiedOutcome(alphaSessionDir, alphaDir, "ERR_POOL_EXHAUSTED", "fresh-session"),
+		).toBeUndefined();
+		expect(
+			await readVerifiedOutcome(alphaSessionDir, alphaDir, olderSeed.sessionId, olderSeed.turnId),
+		).toBeUndefined();
+		expect(readFileSync(olderSeed.file)).toEqual(olderBytes);
+		expect(readFileSync(newerSeed.file)).toEqual(newerBytes);
 	});
 });
 

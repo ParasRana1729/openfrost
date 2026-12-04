@@ -1,6 +1,6 @@
 # OpenFrost progress
 
-The founder accepted `0.1.0-preview.3` for learning-layer development on 4 December 2026. The installed Linux preview can recall existing verified outcomes within a project. Skill drafting and reuse are planned. Public release still requires verification on the platforms chosen for support.
+The founder accepted `0.1.0-preview.3` for learning-layer development on 4 December 2026. The installed Linux preview supports scoped recall, skill drafting and reuse, and owner controls. Public release still requires verification on the platforms chosen for support.
 
 This tracker uses the milestones, requirement IDs, and testing gates in
 [PRD.md](PRD.md). Current build, usage, and verification commands are in the
@@ -15,7 +15,7 @@ checksums, latency measurements, and rehearsal results live in the
 | 0 · Establish the fork | Fork established | Pi v1.7.0 is pinned. The preview has a separate command and data home. Stock Pi streamed, canceled, and resumed under Windows ConPTY. Matched Linux PTY timings are recorded. |
 | 1 · Prove the core | Implemented | The packaged app supports project sessions, model turns, cancellation, and recovery. The C1–C6 matrix below tracks remaining production evidence. |
 | 2 · Accept the core for learning development | Accepted by founder | The founder confirmed AMD Radeon Token Factory (`DeepSeek-V4-Flash`) and `/resume` worked, approved starting L1, and removed the manual attachment and outcome-entry workflow from the core. |
-| 3 · Prove project learning | L1 implemented | Fresh sessions can recall one verified outcome from the active project. L2 automatic skill drafts, L3 approved version reuse, L4 edit, disable, revert, and forget controls, and paired learning trials remain planned. |
+| 3 · Prove project learning | Verified on Linux | The installed preview passed L1-L4 lifecycle checks and paired learning trials, with core and recovery smoke in both modes. Two live synthetic trials also saved the correct result on the first turn with learning enabled. [Paired trial record](docs/openfrost-preview-verification.md#paired-learning-trials) |
 | 4 · Switch the public default | Planned | Close all production gates, publish supported combinations and switching instructions, retain a known-good installer, and rehearse rollback before changing the default. |
 
 ## Core requirements
@@ -50,7 +50,7 @@ whenever acceptance evidence changes.
 | ID | Status | Verified so far or remaining proof |
 | --- | --- | --- |
 | L1 · Project recall | Implemented | Fresh sessions run a bounded, read-only lookup over the canonical project's active sessions, display matching verified outcomes and source evidence before sharing, and open saved excerpts with `/recall-source`. The installed Linux L1 candidate passed the loopback test, workspace check, and 38 focused tests. [Recall workflow](docs/openfrost-core-preview.md#recall-an-earlier-result) · [L1 verification](docs/openfrost-preview-verification.md#l1-project-recall-verification) |
-| L2 · Draft reusable skill | Planned | Automatically draft a skill with trigger, prerequisites, steps, verification, and provenance from a verified outcome, and show diffs for proposed updates. |
-| L3 · Reuse approved version | Planned | Support one-time owner approval, apply approved skill versions on matching project requests with version disclosure, and enforce active tool permissions. |
-| L4 · Edit, disable, revert, forget | Planned | Add controls to edit, disable, revert, and forget skills or outcomes, flag prerequisite mismatches, and explain retained transcripts vs. forgotten search copies. |
-| Learning release gate | Planned | Run paired automated trials with learning enabled and disabled on recurring tasks before releasing the learning layer. |
+| L2 · Draft reusable skill | Verified on Linux | An existing verified outcome produced one reviewable draft with its source and procedure. Reprocessing preserved a single draft. An update showed its diff before review. |
+| L3 · Reuse approved version | Verified on Linux | Matching requests offered the approved version and model destination before dispatch. Declined drafts stayed inactive, and the preview granted zero tools. |
+| L4 · Edit, disable, revert, forget | Verified on Linux | Owner actions persisted across relaunch. Changed prerequisites required confirmation. A disabled version stayed out of reuse, and forgetting kept the transcript while removing the chosen procedure or outcome from retrieval. |
+| Paired learning trials | Verified on Linux | The scripted comparison saved all eight final answers. Three active skills removed one repeated explanation each. Both live enabled arms were correct first time, and both live disabled arms were correct after one explanation. Public compatibility remains tracked separately. [Paired trial record](docs/openfrost-preview-verification.md#paired-learning-trials) |

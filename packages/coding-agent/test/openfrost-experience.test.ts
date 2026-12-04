@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { mkdirSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { getModel } from "@earendil-works/pi-ai/compat";
@@ -14,11 +14,28 @@ import {
 import { type CustomMessage, convertToLlm } from "../src/core/messages.ts";
 import { SessionManager } from "../src/core/session-manager.ts";
 import { registerExperience } from "../src/openfrost/experience.ts";
+import * as recallModule from "../src/openfrost/recall.ts";
+import * as skillsModule from "../src/openfrost/skills.ts";
+import {
+	approveSkillProposal,
+	declineSkillProposal,
+	disableSkillVersion,
+	forgetOutcome,
+	forgetSkill,
+	getActiveSkillVersion,
+	proposeSkillUpdate,
+	readProjectSkillStore,
+	revertSkillVersion,
+	SKILL_STORE_FILENAME,
+	syncProjectSkills,
+} from "../src/openfrost/skills.ts";
 import { projectId } from "../src/openfrost/storage.ts";
 import {
+	APPLIED_SKILL_TYPE,
 	CONSENT_REQUIRED_MESSAGE,
 	LEASE_LOST_MESSAGE,
 	LOCAL_RECALL_NOTICE,
+	LOCAL_SKILL_NOTICE,
 	lastTurnState,
 	RECALLED_OUTCOME_TYPE,
 	recipientFor,
@@ -45,7 +62,7 @@ describe("registerExperience adapter", () => {
 			createEventBus(),
 			createExtensionRuntime(),
 		);
-		expect([...extension.commands.keys()]).toEqual(["archive", "recall-source"]);
+		expect([...extension.commands.keys()]).toEqual(["archive", "recall-source", "skills"]);
 		const model = getModel("anthropic", "claude-sonnet-4-5");
 		const ui = { confirm: vi.fn(), setStatus: vi.fn() };
 		const context = {
@@ -68,55 +85,67 @@ describe("registerExperience adapter", () => {
 		});
 	});
 
-	test.each(["attachment", "recall"] as const)(
-		"blocks restored %s without approval metadata and rechecks the effective endpoint",
-		async (kind) => {
-			const session = SessionManager.inMemory();
-			if (kind === "attachment") {
-				session.appendMessage(userMsg(`Earlier prompt${SOURCE_MARKER}{"text":"fixture"}`));
-			} else {
-				session.appendMessage(userMsg("Earlier prompt"));
-				session.appendCustomMessageEntry(RECALLED_OUTCOME_TYPE, "Recalled outcome", true);
-			}
-			let dispatch: ReturnType<typeof registerExperience> | undefined;
-			const extension = await loadExtensionFromFactory(
-				(pi) => {
-					dispatch = registerExperience(pi, session, () => {});
-				},
-				process.cwd(),
-				createEventBus(),
-				createExtensionRuntime(),
-			);
-			const model = getModel("anthropic", "claude-sonnet-4-5");
-			expect(() => dispatch!(model)).toThrow("Evidence sharing was blocked");
+	test("blocks a restored attachment without approval metadata and rechecks the effective endpoint", async () => {
+		const session = SessionManager.inMemory();
+		session.appendMessage(userMsg(`Earlier prompt${SOURCE_MARKER}{"text":"fixture"}`));
+		let dispatch: ReturnType<typeof registerExperience> | undefined;
+		const extension = await loadExtensionFromFactory(
+			(pi) => {
+				dispatch = registerExperience(pi, session, () => {});
+			},
+			process.cwd(),
+			createEventBus(),
+			createExtensionRuntime(),
+		);
+		const model = getModel("anthropic", "claude-sonnet-4-5");
+		expect(() => dispatch!(model)).toThrow("Evidence sharing was blocked");
 
-			const ui = {
-				confirm: vi.fn().mockResolvedValue(false),
-				setEditorText: vi.fn(),
-				notify: vi.fn(),
-				setStatus: vi.fn(),
-			};
-			const context = {
-				cwd: process.cwd(),
-				ui,
-				model,
-				modelRegistry: { hasConfiguredAuth: () => true },
-				isIdle: () => true,
-			};
-			const input = extension.handlers.get("input")![0];
-			expect(await input({ text: "Follow up" }, context)).toEqual({ action: "handled" });
-			expect(ui.setEditorText).toHaveBeenCalledWith("Follow up");
-			expect(() => dispatch!(model)).toThrow("Evidence sharing was blocked");
+		const ui = {
+			confirm: vi.fn().mockResolvedValue(false),
+			setEditorText: vi.fn(),
+			notify: vi.fn(),
+			setStatus: vi.fn(),
+		};
+		const context = {
+			cwd: process.cwd(),
+			ui,
+			model,
+			modelRegistry: { hasConfiguredAuth: () => true },
+			isIdle: () => true,
+		};
+		const input = extension.handlers.get("input")![0];
+		expect(await input({ text: "Follow up" }, context)).toEqual({ action: "handled" });
+		expect(ui.setEditorText).toHaveBeenCalledWith("Follow up");
+		expect(() => dispatch!(model)).toThrow("Evidence sharing was blocked");
 
-			ui.confirm.mockResolvedValue(true);
-			await input({ text: "Follow up" }, context);
-			session.appendMessage(userMsg("Follow up"));
-			expect(() => dispatch!({ ...model, baseUrl: "https://example.invalid" })).toThrow(
-				"Evidence sharing was blocked",
-			);
-			expect(() => dispatch!(model)).not.toThrow();
-		},
-	);
+		ui.confirm.mockResolvedValue(true);
+		await input({ text: "Follow up" }, context);
+		session.appendMessage(userMsg("Follow up"));
+		expect(() => dispatch!({ ...model, baseUrl: "https://example.invalid" })).toThrow("Evidence sharing was blocked");
+		expect(() => dispatch!(model)).not.toThrow();
+	});
+
+	test("keeps legacy notices local and requires consent only for projected history", () => {
+		const session = SessionManager.inMemory();
+		const userId = session.appendMessage(userMsg(`Earlier prompt${SOURCE_MARKER}{"text":"fixture"}`));
+		const older = session.appendCustomMessageEntry(RECALLED_OUTCOME_TYPE, LOCAL_RECALL_NOTICE, true);
+		const hidden = session.appendCustomMessageEntry(RECALLED_OUTCOME_TYPE, LOCAL_RECALL_NOTICE, true, "hidden");
+		session.appendContextEdit(userId, { content: "Earlier prompt" });
+		session.appendContextEdit(hidden, null);
+		const lifecycle = new TurnLifecycle(session, () => {});
+		const model = getModel("anthropic", "claude-sonnet-4-5");
+		const prep = lifecycle.beginPreparation(model, () => true);
+		expect(prep.newlyApproved).toEqual([]);
+		lifecycle.commitPreparation(prep, "Follow up");
+		const turnId = session.appendMessage(userMsg("Follow up"));
+		expect(lifecycle.projectContext(session.buildSessionContext().messages)?.messages).toEqual([
+			expect.objectContaining({ role: "user", content: "Earlier prompt" }),
+			expect.objectContaining({ role: "user" }),
+		]);
+		expect(lifecycle.authorizeDispatch(model)).toEqual({ kind: "started", turnId });
+		expect(session.getBranch().map((entry) => entry.id)).toContain(older);
+		expect(session.getBranch().map((entry) => entry.id)).toContain(hidden);
+	});
 
 	test("offers verified recall, projects details only after consent, and restores draft on failed dispatch", async () => {
 		const tempRoot = realpathSync(mkdtempSync(join(tmpdir(), "openfrost-exp-recall-")));
@@ -246,6 +275,822 @@ describe("registerExperience adapter", () => {
 				timestamp: 0,
 			},
 		]);
+	});
+
+	test("stock conversation conversion excludes applied skill details saved by OpenFrost", () => {
+		const applied: CustomMessage = {
+			role: "custom",
+			customType: APPLIED_SKILL_TYPE,
+			content: LOCAL_SKILL_NOTICE,
+			details: "Approved project skill (v1) secret steps and provenance",
+			display: true,
+			timestamp: 0,
+		};
+		expect(convertToLlm([applied])).toEqual([
+			{
+				role: "user",
+				content: [{ type: "text", text: LOCAL_SKILL_NOTICE }],
+				timestamp: 0,
+			},
+		]);
+	});
+
+	test("discloses approved skill version before dispatch, confirms changed prerequisites, enforces cross-provider consent, and honors learning-disabled mode", async () => {
+		const tempRoot = realpathSync(mkdtempSync(join(tmpdir(), "openfrost-exp-reuse-")));
+		try {
+			const cwd = join(tempRoot, "project");
+			const sessionDir = join(tempRoot, "home", "projects", projectId(cwd));
+			mkdirSync(cwd, { recursive: true });
+			mkdirSync(sessionDir, { recursive: true });
+
+			const prior = SessionManager.create(cwd, sessionDir);
+			const sourceText = "ERR_POOL_EXHAUSTED: leaked test handles\n";
+			const sourceSha256 = createHash("sha256").update(sourceText, "utf8").digest("hex");
+			const priorTurnId = prior.appendMessage(userMsg("Investigate ERR_POOL_EXHAUSTED in worker pool"));
+			prior.appendCustomEntry(TURN_START_TYPE, {
+				turnId: priorTurnId,
+				provider: "anthropic",
+				model: "claude-sonnet-4-5",
+				source: { label: "worker.log", text: sourceText, sha256: sourceSha256 },
+			});
+			const priorAnswerId = prior.appendMessage(assistantMsg("Close leaked handles in afterEach."));
+			prior.appendCustomEntry(TURN_END_TYPE, { turnId: priorTurnId, status: "saved", answerId: priorAnswerId });
+			prior.appendCustomEntry(VERIFIED_OUTCOME_TYPE, {
+				projectId: projectId(cwd),
+				sessionId: prior.getSessionId(),
+				turnId: priorTurnId,
+				answerId: priorAnswerId,
+				sourceSha256,
+				text: "Closed leaked handles in afterEach.",
+			});
+
+			const synced = await syncProjectSkills(sessionDir, cwd, () => {});
+			const skillId = synced.store.skills[0]!.skillId;
+			approveSkillProposal(sessionDir, cwd, skillId, () => {});
+
+			const modelA = getModel("anthropic", "claude-sonnet-4-5");
+			const modelB = { ...modelA, baseUrl: "https://other-provider.invalid/v1" };
+
+			// 1. Fresh session discloses v1 before dispatch, sends without skill when chosen, and injects APPLIED_SKILL_TYPE when approved.
+			const current = SessionManager.create(cwd, sessionDir);
+			let dispatch: ReturnType<typeof registerExperience> | undefined;
+			const extension = await loadExtensionFromFactory(
+				(pi) => {
+					dispatch = registerExperience(pi, current, () => {});
+				},
+				cwd,
+				createEventBus(),
+				createExtensionRuntime(),
+			);
+
+			const ui = {
+				select: vi.fn(),
+				confirm: vi.fn(),
+				getEditorText: () => "",
+				setEditorText: vi.fn(),
+				setStatus: vi.fn(),
+				notify: vi.fn(),
+			};
+			const ctx = {
+				cwd,
+				ui,
+				model: modelA,
+				modelRegistry: { hasConfiguredAuth: () => true },
+				isIdle: () => true,
+			};
+			const input = extension.handlers.get("input")![0];
+
+			// Escape restores draft without committing preparation.
+			ui.select.mockResolvedValueOnce(undefined);
+			expect(await input({ text: "Fix ERR_POOL_EXHAUSTED in worker pool" }, ctx)).toEqual({ action: "handled" });
+			expect(ui.setEditorText).toHaveBeenCalledWith("Fix ERR_POOL_EXHAUSTED in worker pool");
+			expect(ui.select.mock.calls[0]![0]).toContain("(v1)");
+			expect(ui.select.mock.calls[0]![0]).toContain(`${modelA.provider}/${modelA.id}`);
+			expect(ui.select.mock.calls[0]![1]).toEqual(["Send with skill v1", "Send without skill"]);
+
+			// Approve skill v1.
+			ui.select.mockResolvedValueOnce("Send with skill v1");
+			expect(await input({ text: "Fix ERR_POOL_EXHAUSTED in worker pool" }, ctx)).toBeUndefined();
+			expect(ui.select).toHaveBeenCalledTimes(2); // No second L1 recall prompt!
+
+			const beforeAgentStart = extension.handlers.get("before_agent_start")![0];
+			const injected = (await beforeAgentStart(
+				{ type: "before_agent_start", messageType: "user", prompt: "" },
+				ctx,
+			)) as BeforeAgentStartEventResult | undefined;
+			expect(injected?.message).toMatchObject({
+				customType: APPLIED_SKILL_TYPE,
+				content: LOCAL_SKILL_NOTICE,
+				display: true,
+			});
+			expect(String(injected?.message?.details)).toContain("(v1)");
+			expect(String(injected?.message?.details)).toContain("Close leaked handles in afterEach.");
+
+			const contextHandler = extension.handlers.get("context")![0];
+			const customSkillMsg: CustomMessage = {
+				role: "custom",
+				customType: APPLIED_SKILL_TYPE,
+				content: LOCAL_SKILL_NOTICE,
+				details: injected!.message!.details,
+				display: true,
+				timestamp: 0,
+			};
+			const projected = (await contextHandler({ type: "context", messages: [customSkillMsg] }, ctx)) as
+				| ContextEventResult
+				| undefined;
+			expect(projected?.messages?.[0]).toMatchObject({ content: injected!.message!.details });
+
+			current.appendMessage(userMsg("Fix ERR_POOL_EXHAUSTED in worker pool"));
+			current.appendCustomMessageEntry(APPLIED_SKILL_TYPE, LOCAL_SKILL_NOTICE, true, injected!.message!.details);
+			expect(() => dispatch!(modelA)).not.toThrow();
+			const turn1AnswerId = current.appendMessage(assistantMsg("Applied v1 fix."));
+			extension.handlers.get("turn_end")![0](
+				{ type: "turn_end", message: assistantMsg("Applied v1 fix."), messageEntryId: turn1AnswerId },
+				ctx,
+			);
+			await extension.handlers.get("agent_settled")![0]({ type: "agent_settled", aborted: false }, ctx);
+
+			// 2. Switching to another provider/endpoint asks cross-provider replay consent for the applied skill history.
+			ui.confirm.mockResolvedValueOnce(false);
+			expect(await input({ text: "Follow up on worker pool" }, { ...ctx, model: modelB })).toEqual({
+				action: "handled",
+			});
+			expect(ui.confirm).toHaveBeenCalledWith(
+				"Share session history?",
+				expect.stringContaining(`${modelB.provider}/${modelB.id}`),
+			);
+			expect(() => dispatch!(modelB)).toThrow(CONSENT_REQUIRED_MESSAGE);
+
+			// 3. Updating skill to v2 with changed prerequisites triggers changed-prerequisite confirmation before reuse.
+			const v1Proc = readProjectSkillStore(sessionDir, cwd).skills[0]!.versions[0]!.procedure;
+			proposeSkillUpdate(
+				sessionDir,
+				cwd,
+				skillId,
+				{
+					...v1Proc,
+					prerequisites: [...v1Proc.prerequisites, "Node >= 22"],
+					steps: ["Updated v2 step: close pool handles."],
+				},
+				() => {},
+			);
+			approveSkillProposal(sessionDir, cwd, skillId, () => {});
+
+			const fresh2 = SessionManager.create(cwd, sessionDir);
+			let dispatch2: ReturnType<typeof registerExperience> | undefined;
+			const ext2 = await loadExtensionFromFactory(
+				(pi) => {
+					dispatch2 = registerExperience(pi, fresh2, () => {});
+				},
+				cwd,
+				createEventBus(),
+				createExtensionRuntime(),
+			);
+			const input2 = ext2.handlers.get("input")![0];
+			ui.select.mockResolvedValueOnce("Send with skill v2");
+			ui.confirm.mockResolvedValueOnce(false);
+			expect(await input2({ text: "Fix ERR_POOL_EXHAUSTED in worker pool" }, ctx)).toEqual({ action: "handled" });
+			expect(ui.confirm).toHaveBeenLastCalledWith(
+				"Confirm changed prerequisites?",
+				expect.stringContaining("+ Prerequisites: Node >= 22"),
+			);
+			expect(readProjectSkillStore(sessionDir, cwd).skills[0]!.verifiedPrerequisites?.version).toBe(1);
+
+			// Confirming changed prerequisites permits v2 dispatch and records v2 verification.
+			ui.select.mockResolvedValueOnce("Send with skill v2");
+			ui.confirm.mockResolvedValueOnce(true);
+			expect(await input2({ text: "Fix ERR_POOL_EXHAUSTED in worker pool" }, ctx)).toBeUndefined();
+			expect(readProjectSkillStore(sessionDir, cwd).skills[0]!.verifiedPrerequisites?.version).toBe(2);
+			fresh2.appendMessage(userMsg("Fix ERR_POOL_EXHAUSTED in worker pool"));
+			const injected2 = (await ext2.handlers.get("before_agent_start")![0](
+				{ type: "before_agent_start", messageType: "user", prompt: "" },
+				ctx,
+			)) as BeforeAgentStartEventResult | undefined;
+			fresh2.appendCustomMessageEntry(APPLIED_SKILL_TYPE, LOCAL_SKILL_NOTICE, true, injected2!.message!.details);
+			expect(() => dispatch2!(modelA)).not.toThrow();
+
+			// 4. Learning-disabled mode skips startup skill sync, skips skill/recall prompts, and displays Learning disabled.
+			const disabledDir = join(tempRoot, "disabled-project");
+			const disabledSessionDir = join(tempRoot, "home", "projects", projectId(disabledDir));
+			mkdirSync(disabledDir, { recursive: true });
+			mkdirSync(disabledSessionDir, { recursive: true });
+			const disabledPrior = SessionManager.create(disabledDir, disabledSessionDir);
+			const dTurn = disabledPrior.appendMessage(userMsg("Investigate ERR_POOL_EXHAUSTED in worker pool"));
+			disabledPrior.appendCustomEntry(TURN_START_TYPE, {
+				turnId: dTurn,
+				provider: "anthropic",
+				model: "claude-sonnet-4-5",
+				source: { label: "worker.log", text: sourceText, sha256: sourceSha256 },
+			});
+			const dAnswer = disabledPrior.appendMessage(assistantMsg("Close leaked handles."));
+			disabledPrior.appendCustomEntry(TURN_END_TYPE, { turnId: dTurn, status: "saved", answerId: dAnswer });
+			disabledPrior.appendCustomEntry(VERIFIED_OUTCOME_TYPE, {
+				projectId: projectId(disabledDir),
+				sessionId: disabledPrior.getSessionId(),
+				turnId: dTurn,
+				answerId: dAnswer,
+				sourceSha256,
+				text: "Closed leaked handles.",
+			});
+
+			const disabledCurrent = SessionManager.create(cwd, sessionDir);
+			let disabledDispatch: ReturnType<typeof registerExperience> | undefined;
+			const disabledExt = await loadExtensionFromFactory(
+				(pi) => {
+					disabledDispatch = registerExperience(pi, disabledCurrent, () => {}, { learningEnabled: false });
+				},
+				cwd,
+				createEventBus(),
+				createExtensionRuntime(),
+			);
+			const disabledUi = {
+				select: vi.fn(),
+				confirm: vi.fn(),
+				setEditorText: vi.fn(),
+				setStatus: vi.fn(),
+				notify: vi.fn(),
+			};
+			const disabledCtx = {
+				cwd,
+				ui: disabledUi,
+				model: modelA,
+				modelRegistry: { hasConfiguredAuth: () => true },
+				isIdle: () => true,
+			};
+			await disabledExt.handlers.get("session_start")![0]({ type: "session_start", reason: "startup" }, disabledCtx);
+			expect(disabledUi.setStatus).toHaveBeenCalledWith("openfrost-skills", "Learning disabled");
+
+			// Even with approved skill v2 in skills.json, learning-disabled mode sends plain prompt without disclosure.
+			expect(
+				await disabledExt.handlers.get("input")![0]({ text: "Fix ERR_POOL_EXHAUSTED in worker pool" }, disabledCtx),
+			).toBeUndefined();
+			expect(disabledUi.select).not.toHaveBeenCalled();
+			expect(
+				await disabledExt.handlers.get("before_agent_start")![0](
+					{ type: "before_agent_start", messageType: "user", prompt: "" },
+					disabledCtx,
+				),
+			).toBeUndefined();
+			disabledCurrent.appendMessage(userMsg("Fix ERR_POOL_EXHAUSTED in worker pool"));
+			expect(() => disabledDispatch!(modelA)).not.toThrow();
+
+			// On a clean project with no skills.json yet, --no-learning startup never writes skills.json.
+			const cleanSession = SessionManager.create(disabledDir, disabledSessionDir);
+			const cleanExt = await loadExtensionFromFactory(
+				(pi) => {
+					registerExperience(pi, cleanSession, () => {}, { learningEnabled: false });
+				},
+				disabledDir,
+				createEventBus(),
+				createExtensionRuntime(),
+			);
+			await cleanExt.handlers.get("session_start")![0](
+				{ type: "session_start", reason: "startup" },
+				{ ...disabledCtx, cwd: disabledDir },
+			);
+			expect(() => readFileSync(join(disabledSessionDir, SKILL_STORE_FILENAME), "utf8")).toThrow();
+		} finally {
+			rmSync(tempRoot, { recursive: true, force: true });
+		}
+	});
+
+	test("discovers existing outcomes on session_start and reviews drafts via /skills without altering source transcripts", async () => {
+		const tempRoot = realpathSync(mkdtempSync(join(tmpdir(), "openfrost-exp-skills-")));
+		try {
+			const cwd = join(tempRoot, "project");
+			const sessionDir = join(tempRoot, "home", "projects", projectId(cwd));
+			mkdirSync(cwd, { recursive: true });
+			mkdirSync(sessionDir, { recursive: true });
+
+			const prior = SessionManager.create(cwd, sessionDir);
+			const sourceText = "ERR_POOL_EXHAUSTED: leaked test handles\x1b]0;title\x07\n".replace("\x1b]0;title\x07", "");
+			const sourceSha256 = createHash("sha256").update(sourceText, "utf8").digest("hex");
+			const priorTurnId = prior.appendMessage(userMsg("Investigate ERR_POOL_EXHAUSTED"));
+			prior.appendCustomEntry(TURN_START_TYPE, {
+				turnId: priorTurnId,
+				provider: "anthropic",
+				model: "claude-sonnet-4-5",
+				source: { label: "worker.log", text: sourceText, sha256: sourceSha256 },
+			});
+			const priorAnswerId = prior.appendMessage(assistantMsg("Close leaked handles in afterEach."));
+			prior.appendCustomEntry(TURN_END_TYPE, { turnId: priorTurnId, status: "saved", answerId: priorAnswerId });
+			prior.appendCustomEntry(VERIFIED_OUTCOME_TYPE, {
+				projectId: projectId(cwd),
+				sessionId: prior.getSessionId(),
+				turnId: priorTurnId,
+				answerId: priorAnswerId,
+				sourceSha256,
+				text: "Closed leaked handles in afterEach.",
+			});
+			const priorBytes = readFileSync(prior.getSessionFile()!);
+
+			const current = SessionManager.create(cwd, sessionDir);
+			const extension = await loadExtensionFromFactory(
+				(pi) => {
+					registerExperience(pi, current, () => {});
+				},
+				cwd,
+				createEventBus(),
+				createExtensionRuntime(),
+			);
+
+			const ui = {
+				select: vi.fn(),
+				editor: vi.fn().mockResolvedValue(undefined),
+				notify: vi.fn(),
+				setStatus: vi.fn(),
+			};
+			const ctx = {
+				cwd,
+				ui,
+				isIdle: () => true,
+			};
+
+			await extension.handlers.get("session_start")![0]({ type: "session_start", reason: "startup" }, ctx);
+			expect(ui.setStatus).toHaveBeenCalledWith("openfrost", "OpenFrost ready");
+			expect(ui.setStatus).toHaveBeenCalledWith("openfrost-skills", "1 skill draft (/skills)");
+
+			const storeAfterStart = readProjectSkillStore(sessionDir, cwd);
+			expect(storeAfterStart.skills).toHaveLength(1);
+			const skillId = storeAfterStart.skills[0]!.skillId;
+
+			const seenTitles: string[] = [];
+			ui.select
+				.mockImplementationOnce(async (title: string, options: string[]) => {
+					seenTitles.push(title);
+					return options[0];
+				})
+				.mockImplementationOnce(async (title: string) => {
+					seenTitles.push(title);
+					return "Inspect source evidence";
+				})
+				.mockImplementationOnce(async (title: string) => {
+					seenTitles.push(title);
+					return "Approve draft";
+				})
+				.mockResolvedValueOnce("Close");
+
+			const skillsCmd = extension.commands.get("skills")!;
+			await skillsCmd.handler("", ctx as never);
+
+			expect(seenTitles[1]).toContain("Trigger:");
+			expect(seenTitles[1]).toContain("Prerequisites:");
+			expect(seenTitles[1]).toContain("Steps:");
+			expect(seenTitles[1]).toContain("Verification:");
+			expect(seenTitles[1]).toContain(`Provenance: session ${prior.getSessionId()}, turn ${priorTurnId}`);
+			expect(ui.editor).toHaveBeenCalledWith(`worker.log [sha256 ${sourceSha256}]`, sourceText);
+			expect(ui.notify).toHaveBeenCalledWith(expect.stringContaining("Approved skill"), "info");
+			expect(ui.setStatus).toHaveBeenCalledWith("openfrost-skills", "1 approved skill (/skills)");
+
+			const persisted = readProjectSkillStore(sessionDir, cwd);
+			expect(persisted.skills.find((s) => s.skillId === skillId)?.activeVersion).toBe(1);
+			expect(readFileSync(prior.getSessionFile()!)).toEqual(priorBytes);
+		} finally {
+			rmSync(tempRoot, { recursive: true, force: true });
+		}
+	});
+
+	test("edits with pre-approval diff, disables versions, and reverts to reviewed versions via /skills", async () => {
+		const tempRoot = realpathSync(mkdtempSync(join(tmpdir(), "openfrost-exp-l4-edit-")));
+		try {
+			const cwd = join(tempRoot, "project");
+			const sessionDir = join(tempRoot, "home", "projects", projectId(cwd));
+			mkdirSync(cwd, { recursive: true });
+			mkdirSync(sessionDir, { recursive: true });
+
+			const prior = SessionManager.create(cwd, sessionDir);
+			const sourceText = "ERR_SQLITE_BUSY: database is locked\n";
+			const sourceSha256 = createHash("sha256").update(sourceText, "utf8").digest("hex");
+			const priorTurnId = prior.appendMessage(userMsg("Fix SQLITE_BUSY"));
+			prior.appendCustomEntry(TURN_START_TYPE, {
+				turnId: priorTurnId,
+				provider: "anthropic",
+				model: "claude-sonnet-4-5",
+				source: { label: "sqlite.log", text: sourceText, sha256: sourceSha256 },
+			});
+			const priorAnswerId = prior.appendMessage(assistantMsg("Enable WAL mode."));
+			prior.appendCustomEntry(TURN_END_TYPE, { turnId: priorTurnId, status: "saved", answerId: priorAnswerId });
+			prior.appendCustomEntry(VERIFIED_OUTCOME_TYPE, {
+				projectId: projectId(cwd),
+				sessionId: prior.getSessionId(),
+				turnId: priorTurnId,
+				answerId: priorAnswerId,
+				sourceSha256,
+				text: "Enabled WAL mode.",
+			});
+			const priorBytes = readFileSync(prior.getSessionFile()!);
+
+			const current = SessionManager.create(cwd, sessionDir);
+			let leaseOk = true;
+			const extension = await loadExtensionFromFactory(
+				(pi) => {
+					registerExperience(pi, current, () => {
+						if (!leaseOk) throw new Error(LEASE_LOST_MESSAGE);
+					});
+				},
+				cwd,
+				createEventBus(),
+				createExtensionRuntime(),
+			);
+
+			const ui = {
+				select: vi.fn(),
+				editor: vi.fn(),
+				confirm: vi.fn().mockResolvedValue(true),
+				notify: vi.fn(),
+				setStatus: vi.fn(),
+			};
+			const ctx = { cwd, ui, isIdle: () => true };
+
+			await extension.handlers.get("session_start")![0]({ type: "session_start", reason: "startup" }, ctx);
+			const skillId = readProjectSkillStore(sessionDir, cwd).skills[0]!.skillId;
+
+			// 1. Approve v1, then propose an invalid edit (rejected cleanly), then a valid edit, inspect diff, approve v2.
+			ui.select
+				.mockImplementationOnce(async (_title: string, options: string[]) => options[0]) // select skill
+				.mockResolvedValueOnce("Approve draft")
+				.mockImplementationOnce(async (_title: string, options: string[]) => options[0]) // re-open approved skill
+				.mockResolvedValueOnce("Edit procedure")
+				.mockResolvedValueOnce("Edit procedure")
+				.mockImplementationOnce(async (title: string) => {
+					expect(title).toContain("Pending update v2 (approved v1 remains active until reviewed)");
+					expect(title).toContain("Changes from approved v1:");
+					expect(title).toContain("+ Verification: Verify busy_timeout=5000 succeeds.");
+					// Confirm v1 is still active before approving v2.
+					expect(getActiveSkillVersion(readProjectSkillStore(sessionDir, cwd).skills[0]!)?.version).toBe(1);
+					return "Approve update";
+				})
+				.mockResolvedValueOnce("Close");
+
+			ui.editor
+				.mockResolvedValueOnce("Title: Broken only")
+				.mockResolvedValueOnce(
+					[
+						"Title: Fix SQLITE_BUSY",
+						"Trigger: When encountering: Fix SQLITE_BUSY",
+						"Prerequisites:",
+						"- In canonical project workspace",
+						"- SQLite >= 3.35",
+						"Steps:",
+						"1. Enable WAL mode.",
+						"2. Set busy_timeout=5000.",
+						"Verification: Verify busy_timeout=5000 succeeds.",
+					].join("\n"),
+				);
+
+			const skillsCmd = extension.commands.get("skills")!;
+			await skillsCmd.handler("", ctx as never);
+
+			expect(ui.notify).toHaveBeenCalledWith(expect.stringContaining("Trigger:"), "warning");
+			expect(ui.notify).toHaveBeenCalledWith(expect.stringContaining("Proposed update v2"), "info");
+			expect(getActiveSkillVersion(readProjectSkillStore(sessionDir, cwd).skills[0]!)?.version).toBe(2);
+
+			// 2. Disable v2, verify no active version, then revert to reviewed v1.
+			ui.select.mockReset();
+			ui.select
+				.mockResolvedValueOnce("Disable v2")
+				.mockImplementationOnce(async (title: string) => {
+					expect(title).toContain("Status: Disabled (no active version)");
+					expect(title).toContain("Versions: v1 (approved), v2 (disabled)");
+					expect(getActiveSkillVersion(readProjectSkillStore(sessionDir, cwd).skills[0]!)).toBeUndefined();
+					return "Revert to reviewed version";
+				})
+				.mockImplementationOnce(async (_title: string, options: string[]) => {
+					expect(options).not.toContain(expect.stringContaining("v2"));
+					return options.find((opt) => opt.startsWith("v1 "));
+				})
+				.mockImplementationOnce(async (title: string) => {
+					expect(title).toContain("Status: Approved v1");
+					return "Back";
+				});
+
+			await skillsCmd.handler(skillId, ctx as never);
+			expect(getActiveSkillVersion(readProjectSkillStore(sessionDir, cwd).skills[0]!)?.version).toBe(1);
+
+			// 3. Lease loss refuses mutation without altering skills.json.
+			const storeBeforeLeaseLoss = readFileSync(join(sessionDir, SKILL_STORE_FILENAME));
+			leaseOk = false;
+			await skillsCmd.handler(skillId, ctx as never);
+			expect(ui.notify).toHaveBeenCalledWith(expect.stringContaining(LEASE_LOST_MESSAGE), "error");
+			expect(readFileSync(join(sessionDir, SKILL_STORE_FILENAME))).toEqual(storeBeforeLeaseLoss);
+			expect(readFileSync(prior.getSessionFile()!)).toEqual(priorBytes);
+		} finally {
+			rmSync(tempRoot, { recursive: true, force: true });
+		}
+	});
+
+	test("forgets skill or outcome via /skills, explains retained transcript, and blocks /recall-source", async () => {
+		const tempRoot = realpathSync(mkdtempSync(join(tmpdir(), "openfrost-exp-l4-forget-")));
+		try {
+			const cwd = join(tempRoot, "project");
+			const sessionDir = join(tempRoot, "home", "projects", projectId(cwd));
+			mkdirSync(cwd, { recursive: true });
+			mkdirSync(sessionDir, { recursive: true });
+
+			const prior = SessionManager.create(cwd, sessionDir);
+			const source1Text = "ERR_FORGET_SKILL: socket timeout\n";
+			const source1Sha = createHash("sha256").update(source1Text, "utf8").digest("hex");
+			const turn1 = prior.appendMessage(userMsg("Fix ERR_FORGET_SKILL"));
+			prior.appendCustomEntry(TURN_START_TYPE, {
+				turnId: turn1,
+				provider: "anthropic",
+				model: "claude-sonnet-4-5",
+				source: { label: "net.log", text: source1Text, sha256: source1Sha },
+			});
+			const ans1 = prior.appendMessage(assistantMsg("Set socket timeout to 5s."));
+			prior.appendCustomEntry(TURN_END_TYPE, { turnId: turn1, status: "saved", answerId: ans1 });
+			prior.appendCustomEntry(VERIFIED_OUTCOME_TYPE, {
+				projectId: projectId(cwd),
+				sessionId: prior.getSessionId(),
+				turnId: turn1,
+				answerId: ans1,
+				sourceSha256: source1Sha,
+				text: "FORGET_SKILL_OUTCOME_ONE",
+			});
+
+			const turn2 = prior.appendMessage(userMsg("Fix ERR_FORGET_OUTCOME"));
+			const source2Text = "ERR_FORGET_OUTCOME: cache miss\n";
+			const source2Sha = createHash("sha256").update(source2Text, "utf8").digest("hex");
+			prior.appendCustomEntry(TURN_START_TYPE, {
+				turnId: turn2,
+				provider: "anthropic",
+				model: "claude-sonnet-4-5",
+				source: { label: "cache.log", text: source2Text, sha256: source2Sha },
+			});
+			const ans2 = prior.appendMessage(assistantMsg("Warm cache on boot."));
+			prior.appendCustomEntry(TURN_END_TYPE, { turnId: turn2, status: "saved", answerId: ans2 });
+			prior.appendCustomEntry(VERIFIED_OUTCOME_TYPE, {
+				projectId: projectId(cwd),
+				sessionId: prior.getSessionId(),
+				turnId: turn2,
+				answerId: ans2,
+				sourceSha256: source2Sha,
+				text: "FORGET_OUTCOME_TWO",
+			});
+			const transcriptFile = prior.getSessionFile()!;
+			const transcriptBytes = readFileSync(transcriptFile);
+
+			const current = SessionManager.create(cwd, sessionDir);
+			const extension = await loadExtensionFromFactory(
+				(pi) => {
+					registerExperience(pi, current, () => {});
+				},
+				cwd,
+				createEventBus(),
+				createExtensionRuntime(),
+			);
+
+			const confirmPrompts: Array<{ title: string; message: string }> = [];
+			const ui = {
+				select: vi.fn(),
+				editor: vi.fn(),
+				confirm: vi.fn(async (title: string, message: string) => {
+					confirmPrompts.push({ title, message });
+					return true;
+				}),
+				notify: vi.fn(),
+				setStatus: vi.fn(),
+			};
+			const ctx = { cwd, ui, isIdle: () => true };
+
+			await extension.handlers.get("session_start")![0]({ type: "session_start", reason: "startup" }, ctx);
+			const store = readProjectSkillStore(sessionDir, cwd);
+			const skill1 = store.skills.find((s) => s.originTurnId === turn1)!;
+			const skill2 = store.skills.find((s) => s.originTurnId === turn2)!;
+
+			const skillsCmd = extension.commands.get("skills")!;
+			const recallSourceCmd = extension.commands.get("recall-source")!;
+
+			// 1. Forget skill1 only -> skill is gone from /skills, transcript path shown, outcome 1 still inspectable via /recall-source.
+			ui.select.mockResolvedValueOnce("Forget skill");
+			await skillsCmd.handler(skill1.skillId, ctx as never);
+
+			expect(confirmPrompts[0]?.message).toContain(transcriptFile);
+			expect(ui.notify).toHaveBeenCalledWith(expect.stringContaining(transcriptFile), "info");
+			await recallSourceCmd.handler(`${prior.getSessionId()} ${turn1}`, ctx as never);
+			expect(ui.editor).toHaveBeenCalledWith(`net.log [sha256 ${source1Sha}]`, source1Text);
+
+			// 2. Forget outcome1 via /skills -> "Forget remembered outcome", then forget outcome2 directly via /skills <skill2>.
+			ui.select.mockReset();
+			ui.select
+				.mockImplementationOnce(async (_title: string, options: string[]) => {
+					expect(options.some((opt) => opt.includes(skill1.skillId))).toBe(false);
+					return "Forget remembered outcome";
+				})
+				.mockImplementationOnce(async (_title: string, options: string[]) => {
+					return options.find((opt) => opt.includes(turn1));
+				})
+				.mockResolvedValueOnce("Close");
+			await skillsCmd.handler("", ctx as never);
+
+			ui.select.mockReset();
+			ui.select.mockResolvedValueOnce("Forget outcome");
+			await skillsCmd.handler(skill2.skillId, ctx as never);
+
+			// Both outcomes are now blocked from /recall-source and removed from searchable skills.json.
+			ui.editor.mockClear();
+			await recallSourceCmd.handler(`${prior.getSessionId()} ${turn1}`, ctx as never);
+			await recallSourceCmd.handler(`${prior.getSessionId()} ${turn2}`, ctx as never);
+			expect(ui.editor).not.toHaveBeenCalled();
+			expect(ui.notify).toHaveBeenCalledWith(
+				"No verified source for that turn in this project's active history.",
+				"warning",
+			);
+
+			const diskJson = readFileSync(join(sessionDir, SKILL_STORE_FILENAME), "utf8");
+			expect(diskJson).not.toContain("FORGET_SKILL_OUTCOME_ONE");
+			expect(diskJson).not.toContain("FORGET_OUTCOME_TWO");
+			expect(readFileSync(transcriptFile)).toEqual(transcriptBytes);
+		} finally {
+			rmSync(tempRoot, { recursive: true, force: true });
+		}
+	});
+
+	test("coordinates L3 reuse with L4 controls: avoids double reads, keeps declined/disabled/skill-forgotten outcomes under explicit L1 consent, and excludes forgotten outcomes", async () => {
+		const tempRoot = realpathSync(mkdtempSync(join(tmpdir(), "openfrost-exp-l3-l4-conflict-")));
+		try {
+			const cwd = join(tempRoot, "project");
+			const sessionDir = join(tempRoot, "home", "projects", projectId(cwd));
+			mkdirSync(cwd, { recursive: true });
+			mkdirSync(sessionDir, { recursive: true });
+
+			const prior = SessionManager.create(cwd, sessionDir);
+			const sourceText = "ERR_CONN_POOL: pool handles exhausted\n";
+			const sourceSha256 = createHash("sha256").update(sourceText, "utf8").digest("hex");
+			const turnId = prior.appendMessage(userMsg("Fix ERR_CONN_POOL in worker"));
+			prior.appendCustomEntry(TURN_START_TYPE, {
+				turnId,
+				provider: "anthropic",
+				model: "claude-sonnet-4-5",
+				source: { label: "pool.log", text: sourceText, sha256: sourceSha256 },
+			});
+			const answerId = prior.appendMessage(assistantMsg("Drain idle pool connections."));
+			prior.appendCustomEntry(TURN_END_TYPE, { turnId, status: "saved", answerId });
+			prior.appendCustomEntry(VERIFIED_OUTCOME_TYPE, {
+				projectId: projectId(cwd),
+				sessionId: prior.getSessionId(),
+				turnId,
+				answerId,
+				sourceSha256,
+				text: "Drained idle pool connections cleanly.",
+			});
+
+			const turnDeclined = prior.appendMessage(userMsg("Fix ERR_CACHE_STALE in cache"));
+			const declinedSourceText = "ERR_CACHE_STALE: stale entry\n";
+			const declinedSourceSha = createHash("sha256").update(declinedSourceText, "utf8").digest("hex");
+			prior.appendCustomEntry(TURN_START_TYPE, {
+				turnId: turnDeclined,
+				provider: "anthropic",
+				model: "claude-sonnet-4-5",
+				source: { label: "cache.log", text: declinedSourceText, sha256: declinedSourceSha },
+			});
+			const declinedAnswerId = prior.appendMessage(assistantMsg("Purge stale cache keys."));
+			prior.appendCustomEntry(TURN_END_TYPE, { turnId: turnDeclined, status: "saved", answerId: declinedAnswerId });
+			prior.appendCustomEntry(VERIFIED_OUTCOME_TYPE, {
+				projectId: projectId(cwd),
+				sessionId: prior.getSessionId(),
+				turnId: turnDeclined,
+				answerId: declinedAnswerId,
+				sourceSha256: declinedSourceSha,
+				text: "Purged stale cache keys.",
+			});
+			const transcriptBytes = readFileSync(prior.getSessionFile()!);
+
+			const synced = await syncProjectSkills(sessionDir, cwd, () => {});
+			const poolSkillId = synced.store.skills.find((s) => s.originTurnId === turnId)!.skillId;
+			const cacheSkillId = synced.store.skills.find((s) => s.originTurnId === turnDeclined)!.skillId;
+			const approvedV1 = approveSkillProposal(sessionDir, cwd, poolSkillId, () => {});
+			const v1Proc = approvedV1.skills.find((s) => s.skillId === poolSkillId)!.versions[0]!.procedure;
+			proposeSkillUpdate(
+				sessionDir,
+				cwd,
+				poolSkillId,
+				{ ...v1Proc, steps: [...v1Proc.steps, "Verify pool count is 0."] },
+				() => {},
+			);
+			approveSkillProposal(sessionDir, cwd, poolSkillId, () => {});
+			disableSkillVersion(sessionDir, cwd, poolSkillId, 2, () => {});
+			declineSkillProposal(sessionDir, cwd, cacheSkillId, () => {});
+
+			const model = getModel("anthropic", "claude-sonnet-4-5");
+			const runFreshTurn = async (prompt: string, selectChoice: string | undefined, learningEnabled = true) => {
+				const fresh = SessionManager.create(cwd, sessionDir);
+				const extension = await loadExtensionFromFactory(
+					(pi) => {
+						registerExperience(pi, fresh, () => {}, { learningEnabled });
+					},
+					cwd,
+					createEventBus(),
+					createExtensionRuntime(),
+				);
+				const ui = {
+					select: vi.fn().mockResolvedValue(selectChoice),
+					confirm: vi.fn().mockResolvedValue(true),
+					setEditorText: vi.fn(),
+					setStatus: vi.fn(),
+					notify: vi.fn(),
+				};
+				const ctx = {
+					cwd,
+					ui,
+					model,
+					modelRegistry: { hasConfiguredAuth: () => true },
+					isIdle: () => true,
+				};
+				await extension.handlers.get("session_start")![0]({ type: "session_start", reason: "startup" }, ctx);
+				const inputResult = await extension.handlers.get("input")![0]({ text: prompt }, ctx);
+				const injected = (await extension.handlers.get("before_agent_start")![0](
+					{ type: "before_agent_start", messageType: "user", prompt: "" },
+					ctx,
+				)) as BeforeAgentStartEventResult | undefined;
+				return { ui, inputResult, injected, extension, ctx };
+			};
+
+			// 1. Declined draft and disabled skill never guide as a skill, read skills.json once, and keep raw L1 outcome behind explicit L1 consent.
+			const readStoreSpy = vi.spyOn(skillsModule, "readProjectSkillStore");
+			const findOutcomeSpy = vi.spyOn(recallModule, "findVerifiedOutcome");
+			try {
+				readStoreSpy.mockClear();
+				findOutcomeSpy.mockClear();
+				const declinedTurn = await runFreshTurn("Fix ERR_CACHE_STALE in cache", "Send without recalled outcome");
+				expect(declinedTurn.inputResult).toBeUndefined();
+				expect(declinedTurn.ui.select).toHaveBeenCalledTimes(1);
+				expect(declinedTurn.ui.select.mock.calls[0]![0]).toContain("Share recalled outcome?");
+				expect(declinedTurn.ui.select.mock.calls[0]![0]).not.toContain("Use approved project skill?");
+				expect(declinedTurn.ui.select.mock.calls[0]![1]).toEqual([
+					"Send with recalled outcome",
+					"Send without recalled outcome",
+				]);
+				expect(declinedTurn.injected).toBeUndefined();
+				expect(readStoreSpy).toHaveBeenCalledTimes(1);
+				expect(findOutcomeSpy).toHaveBeenCalledWith(
+					sessionDir,
+					cwd,
+					"Fix ERR_CACHE_STALE in cache",
+					expect.any(String),
+					expect.objectContaining({ skillStore: expect.objectContaining({ version: 1 }) }),
+				);
+
+				readStoreSpy.mockClear();
+				const disabledTurn = await runFreshTurn("Fix ERR_CONN_POOL in worker", "Send with recalled outcome");
+				expect(disabledTurn.ui.select).toHaveBeenCalledTimes(1);
+				expect(disabledTurn.ui.select.mock.calls[0]![0]).toContain("Share recalled outcome?");
+				expect(disabledTurn.ui.select.mock.calls[0]![0]).not.toContain("Use approved project skill?");
+				expect(disabledTurn.injected?.message?.customType).toBe(RECALLED_OUTCOME_TYPE);
+				expect(readStoreSpy).toHaveBeenCalledTimes(1);
+			} finally {
+				readStoreSpy.mockRestore();
+				findOutcomeSpy.mockRestore();
+			}
+
+			// 2. Reverting to reviewed v1 restores skill reuse disclosure & APPLIED_SKILL_TYPE.
+			revertSkillVersion(sessionDir, cwd, poolSkillId, 1, () => {});
+			const revertedTurn = await runFreshTurn("Fix ERR_CONN_POOL in worker", "Send with skill v1");
+			expect(revertedTurn.ui.select).toHaveBeenCalledTimes(1);
+			expect(revertedTurn.ui.select.mock.calls[0]![0]).toContain("Use approved project skill?");
+			expect(revertedTurn.ui.select.mock.calls[0]![1]).toEqual(["Send with skill v1", "Send without skill"]);
+			expect(revertedTurn.injected?.message?.customType).toBe(APPLIED_SKILL_TYPE);
+
+			// 3. Forgetting ONLY the skill removes skill reuse and never revives, while preserving explicit L1 recall & /recall-source.
+			forgetSkill(sessionDir, cwd, poolSkillId, () => {});
+			const skillForgottenTurn = await runFreshTurn("Fix ERR_CONN_POOL in worker", "Send with recalled outcome");
+			expect(skillForgottenTurn.ui.select).toHaveBeenCalledTimes(1);
+			expect(skillForgottenTurn.ui.select.mock.calls[0]![0]).toContain("Share recalled outcome?");
+			expect(skillForgottenTurn.ui.select.mock.calls[0]![0]).not.toContain("Use approved project skill?");
+			expect(skillForgottenTurn.injected?.message?.customType).toBe(RECALLED_OUTCOME_TYPE);
+			expect(readProjectSkillStore(sessionDir, cwd).skills.find((s) => s.skillId === poolSkillId)?.forgotten).toBe(
+				true,
+			);
+
+			// 4. --no-learning skips both skill reuse and L1 recall and rejects /skills.
+			const noLearningTurn = await runFreshTurn("Fix ERR_CONN_POOL in worker", "Send with recalled outcome", false);
+			expect(noLearningTurn.ui.select).not.toHaveBeenCalled();
+			expect(noLearningTurn.injected).toBeUndefined();
+			expect(noLearningTurn.ui.setStatus).toHaveBeenCalledWith("openfrost-skills", "Learning disabled");
+			await noLearningTurn.extension.commands.get("skills")!.handler("", noLearningTurn.ctx as never);
+			expect(noLearningTurn.ui.notify).toHaveBeenCalledWith(expect.stringContaining("--no-learning"), "warning");
+
+			// 5. Forgetting the outcome excludes it from L1 recall, /recall-source, and future skill discovery while keeping transcript bytes.
+			await forgetOutcome(sessionDir, cwd, prior.getSessionId(), turnId, () => {});
+			const outcomeForgottenTurn = await runFreshTurn("Fix ERR_CONN_POOL in worker", undefined);
+			expect(outcomeForgottenTurn.ui.select).not.toHaveBeenCalled();
+			expect(outcomeForgottenTurn.injected).toBeUndefined();
+
+			await outcomeForgottenTurn.extension.commands
+				.get("recall-source")!
+				.handler(`${prior.getSessionId()} ${turnId}`, outcomeForgottenTurn.ctx as never);
+			expect(outcomeForgottenTurn.ui.notify).toHaveBeenCalledWith(
+				"No verified source for that turn in this project's active history.",
+				"warning",
+			);
+
+			const resynced = await syncProjectSkills(sessionDir, cwd, () => {});
+			expect(resynced.addedDrafts).toBe(0);
+			expect(resynced.store.skills.find((s) => s.skillId === poolSkillId)?.forgotten).toBe(true);
+			expect(readFileSync(prior.getSessionFile()!)).toEqual(transcriptBytes);
+		} finally {
+			rmSync(tempRoot, { recursive: true, force: true });
+		}
 	});
 });
 

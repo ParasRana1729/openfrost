@@ -41,10 +41,12 @@ async function withProjectStorageError<T>(agentDir: string, fn: () => T | Promis
 
 const HELP = `OpenFrost Core Preview 0.1.0-preview.3
 
-Usage: openfrost-preview [--continue | --session ID] [--model provider/model]
+Usage: openfrost-preview [--continue | --session ID] [--model provider/model] [--no-learning]
 
 Run from the project directory. Use /model to choose from configured providers.
 /recall-source <session-id> <turn-id> opens the evidence for a recalled outcome.
+/skills inspects, reviews, edits, disables, reverts, and forgets project skills.
+--no-learning disables outcome recall, skill drafting, and approved skill reuse.
 /resume opens project history. /new starts a session, /name renames it,
 /session shows its details, and /archive removes it from history.
 /quit exits.
@@ -62,8 +64,10 @@ export async function startOpenFrost(args: string[]): Promise<void> {
 			continue: { type: "boolean", short: "c" },
 			session: { type: "string" },
 			model: { type: "string" },
+			"no-learning": { type: "boolean" },
 		},
 	});
+	const learningEnabled = !values["no-learning"];
 	if (values.help) return void console.log(HELP);
 	if (values.version) return void console.log(`OpenFrost 0.1.0-preview.3 · Pi ${PI_BASE}`);
 	if (!process.stdin.isTTY || !process.stdout.isTTY)
@@ -127,7 +131,12 @@ export async function startOpenFrost(args: string[]): Promise<void> {
 			if (!pathsEqual(target, cwd) || !sessionFile || !pathsEqual(dirname(sessionFile), storage.directory)) {
 				throw new Error("Select a session from the current project.");
 			}
-			const { resources, assertDispatchAllowed } = await createResources(cwd, sessionManager, storage.assertActive);
+			const { resources, assertDispatchAllowed } = await createResources(
+				cwd,
+				sessionManager,
+				storage.assertActive,
+				learningEnabled,
+			);
 			const services = { cwd, agentDir, modelRuntime, settingsManager, resourceLoader: resources, diagnostics: [] };
 			const created = await createAgentSession({
 				...services,
@@ -167,6 +176,7 @@ export async function startOpenFrost(args: string[]): Promise<void> {
 				"session",
 				"quit",
 				"recall-source",
+				"skills",
 			]),
 		});
 		const lostLease = Promise.withResolvers<never>();
@@ -208,6 +218,7 @@ async function createResources(
 	cwd: string,
 	session: SessionManager,
 	assertLease: () => void,
+	learningEnabled: boolean,
 ): Promise<{
 	resources: ResourceLoader;
 	assertDispatchAllowed: (model: Model<Api>) => void;
@@ -218,7 +229,7 @@ async function createResources(
 	};
 	const extension = await loadExtensionFromFactory(
 		(pi) => {
-			assertDispatchAllowed = registerExperience(pi, session, assertLease);
+			assertDispatchAllowed = registerExperience(pi, session, assertLease, { learningEnabled });
 		},
 		cwd,
 		createEventBus(),

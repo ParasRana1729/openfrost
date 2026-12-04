@@ -324,4 +324,30 @@ describe("OpenFrost preview startup", () => {
 		const reopen = openProjectStorageSpy(homeDir, projectDir);
 		reopen.release();
 	});
+
+	it("passes --no-learning through startup without modifying skills.json and shows Learning disabled status", async () => {
+		let learningDisabledStatus: string | undefined;
+		const setStatusSpy = vi
+			.spyOn(
+				InteractiveMode.prototype as unknown as {
+					setExtensionStatus: (id: string, text: string | undefined) => void;
+				},
+				"setExtensionStatus",
+			)
+			.mockImplementation((id, text) => {
+				if (id === "openfrost-skills") learningDisabledStatus = text;
+			});
+		vi.spyOn(InteractiveMode.prototype, "run").mockImplementation(async function (this: InteractiveMode) {
+			const internal = this as unknown as {
+				bindCurrentSessionExtensions: () => Promise<void>;
+				stop: () => void;
+			};
+			await internal.bindCurrentSessionExtensions();
+			internal.stop();
+		});
+
+		await startOpenFrost(["--no-learning"]);
+		setStatusSpy.mockRestore();
+		expect(learningDisabledStatus).toBe("Learning disabled");
+	});
 });
