@@ -781,6 +781,23 @@ async function runRecallScenario(spawnPty, entry, priorEntry) {
 		const betaData = await seedL1Project({ home, launch }, "beta", join(root, "beta"), betaFixture);
 		assert.notEqual(alphaData.source.sha256, betaData.source.sha256);
 
+		const alphaProjectId = projectIdFor(alphaData.dir);
+		const alphaStore = join(home, "projects", alphaProjectId, "skills.json");
+		const storeAtLimit = {
+			version: 1, projectId: alphaProjectId, skills: [], forgottenOutcomeKeys: ["é".repeat(4 * 1024 * 1024 - 128)],
+		};
+		const storeBeforeSync = Buffer.from(`${JSON.stringify(storeAtLimit, null, 2)}\n`);
+		writeFileSync(alphaStore, storeBeforeSync);
+		const oversized = launch("reject oversized skill store update", alphaData.dir);
+		await until(
+			() => oversized.raw.includes("maximum allowed size") || oversized.raw.includes("skill draft (/skills)"),
+			"Skill discovery finishes with a near-limit store",
+			oversized,
+		);
+		assert(readFileSync(alphaStore).equals(storeBeforeSync), "Oversized updates must preserve the readable skill store");
+		await quit(oversized);
+		rmSync(alphaStore);
+
 		const l1Prompt = "Why does ERR_POOL_EXHAUSTED happen in worker tests?";
 		const alphaExcludes = [
 			betaFixture.outcomeText,
@@ -1045,6 +1062,38 @@ async function runRecallScenario(spawnPty, entry, priorEntry) {
 			assert.deepEqual(readFileSync(file).subarray(0, originalBytes.length), originalBytes);
 		}
 
+		const betaRecallFile = projectSessions(home, betaData.dir).find((file) =>
+			readEntries(file).some((entry) => entry.customType === "openfrost.recalled-outcome.v1"),
+		);
+		const betaRecallBytes = readFileSync(betaRecallFile);
+		const betaRecallSession = readEntries(betaRecallFile)[0].id;
+		const betaSkillId = sha256Hex(`${projectIdFor(betaData.dir)}\0${betaData.sessionId}\0${betaData.turnId}`).slice(0, 16);
+		const forget = launch("forget an outcome from an existing conversation", betaData.dir);
+		await watch(forget, "1 skill draft (/skills)");
+		await send(forget, `/skills ${betaSkillId}`);
+		await watch(forget, "Forget outcome");
+		for (let i = 0; i < 5; i++) forget.pty.write("\x1b[B");
+		await until(() => stripAnsi(forget.raw).includes("→ Forget outcome"), "Forget outcome selected", forget);
+		forget.pty.write("\r");
+		await watch(forget, "Retained local transcript");
+		forget.pty.write("\r");
+		await until(() => spacedText(forget.raw).includes("Forgot outcome (session"), "Outcome forgotten", forget);
+		await quit(forget);
+
+		reqCount = requests.length;
+		const forgotten = launch("reopen forgotten recall at another destination", betaData.dir, [
+			"--session", betaRecallSession, "--model", "other/fixture-model",
+		]);
+		await watch(forgotten, "Last turn: saved");
+		const forgottenOffset = forgotten.raw.length;
+		await send(forgotten, "Continue the previous analysis");
+		await until(() => forgotten.raw.slice(forgottenOffset).includes("Last turn: saved"), "Forgotten recall follow-up saved", forgotten);
+		assert.equal(requests.length, reqCount + 1);
+		assertExcludesAll(forgotten.raw.slice(forgottenOffset), ["Share session history?"], "Forgotten recall needs no consent");
+		assertExcludesAll(requestText(requests.at(-1)).join("\n"), [betaFixture.outcomeText, betaData.source.sha256], "Forgotten recall payload");
+		await quit(forgotten);
+		assert(readFileSync(betaRecallFile).subarray(0, betaRecallBytes.length).equals(betaRecallBytes));
+
 		provider.assertNoErrors();
 		assert(requests.every((body) => !body.tools?.length));
 	});
@@ -1275,12 +1324,38 @@ async function runSkillsScenario(spawnPty, entry) {
 
 		const readStore = () => JSON.parse(readFileSync(skillStoreFile, "utf8"));
 
+		// Edit the initial draft before approval and re-enter /skills after restarting.
+		const initialEdit = launch("edit initial alpha draft", alphaDir);
+		await watch(initialEdit, "2 skill drafts (/skills)");
+		await send(initialEdit, `/skills ${skillId2}`);
+		await watch(initialEdit, "Edit procedure");
+		for (let i = 0; i < 3; i++) initialEdit.pty.write("\x1b[B");
+		await until(() => stripAnsi(initialEdit.raw).includes("→ Edit procedure"), "Edit selected", initialEdit);
+		initialEdit.pty.write("\r");
+		await watch(initialEdit, "Edit procedure for");
+		initialEdit.pty.write("\x15");
+		await delay(50);
+		const initialVerification = "OWNER_REVIEWED_INITIAL_VERIFICATION";
+		initialEdit.pty.write(`\x1b[200~Verification: ${initialVerification}\x1b[201~`);
+		await delay(50);
+		initialEdit.pty.write("\r");
+		await watch(initialEdit, initialVerification);
+		await watch(initialEdit, "Proposed update v1");
+		initialEdit.pty.write("\x1b");
+		await delay(150);
+		await quit(initialEdit);
+
 		// Launch 1: discover verified outcomes outside model execution and inspect /skills without deciding.
 		const launch1 = launch("alpha skills discovery", alphaDir);
 		await watch(launch1, "OpenFrost ready");
 		await watch(launch1, "2 skill drafts (/skills)");
 		assert.equal(requests.length, requestsAfterSeed, "Skill discovery on launch must send zero requests");
 		assert.equal(readStore().skills.length, 2);
+		assert.equal(
+			readStore().skills.find((skill) => skill.skillId === skillId2)?.pendingProposal?.procedure.verification,
+			initialVerification,
+			"Restart must keep the owner's initial draft edit",
+		);
 
 		const list1Offset = launch1.raw.length;
 		await send(launch1, "/skills");
@@ -1396,6 +1471,7 @@ async function runSkillsScenario(spawnPty, entry) {
 			launch2,
 		);
 		assertContainsAll(compactText(launch2.raw.slice(inspect2Offset)), [skillId2, alphaOutcome2.outcomeText], "Skill 2 details");
+		assertContainsAll(compactText(launch2.raw.slice(inspect2Offset)), [initialVerification], "Draft edit survives /skills sync");
 		launch2.pty.write("\x1b[B");
 		await delay(50);
 		const declineOffset = launch2.raw.length;
@@ -1664,13 +1740,13 @@ async function runSkillsScenario(spawnPty, entry) {
 		await until(
 			() =>
 				stripAnsi(launch8.raw.slice(revertPickerOffset)).includes("Revert to reviewed version") &&
-				stripAnsi(launch8.raw.slice(revertPickerOffset)).includes("v1 —"),
+				stripAnsi(launch8.raw.slice(revertPickerOffset)).includes("v1 -"),
 			"Reviewed version v1 listed for revert",
 			launch8,
 		);
 		assertExcludesAll(
 			compactText(launch8.raw.slice(revertPickerOffset)),
-			["v2 —"],
+			["v2 -"],
 			"Disabled v2 excluded from revert options",
 		);
 		const afterRevertOffset = launch8.raw.length;
@@ -2147,6 +2223,17 @@ async function runReuseScenario(spawnPty, entry, priorEntry) {
 		await delay(50);
 		await quit(betaReuse);
 
+		const withoutLearning = launch("resume applied skill with learning disabled", alphaDir, [
+			"--session", alphaReuseSessionId, "--no-learning", "--model", "other/fixture-model",
+		]);
+		await watch(withoutLearning, "Learning disabled");
+		const noLearningOffset = withoutLearning.raw.length;
+		await send(withoutLearning, "Continue the previous analysis");
+		await until(() => withoutLearning.raw.slice(noLearningOffset).includes("Last turn: saved"), "History-only turn saved", withoutLearning);
+		assertExcludesAll(withoutLearning.raw.slice(noLearningOffset), ["Share session history?"], "Learning-disabled history needs no consent");
+		assertExcludesAll(requestText(requests.at(-1)).join("\n"), [alphaOutcome1.outcomeText, skillId1], "Resumed --no-learning request");
+		await quit(withoutLearning);
+
 		// 4. Cross-provider replay consent for applied skill history + old-client rollback safety.
 		const crossProvider = launch("alpha skill cross-provider", alphaDir, [
 			"--session",
@@ -2245,7 +2332,7 @@ async function runReuseScenario(spawnPty, entry, priorEntry) {
 		await quit(approveV2);
 
 		reqCount = requests.length;
-		const changedPrereq = launch("alpha confirm changed prerequisites", alphaDir);
+		const changedPrereq = launch("alpha confirm changed prerequisites", alphaDir, ["--session", alphaReuseSessionId]);
 		await watch(changedPrereq, "1 approved skill (/skills)");
 		await send(changedPrereq, reusePrompt);
 		await watch(changedPrereq, "Send with skill v2");
@@ -2278,6 +2365,7 @@ async function runReuseScenario(spawnPty, entry, priorEntry) {
 			["(v2)", updatedOutcomeText, "Node >= 22"],
 			"Skill v2 payload",
 		);
+		assertExcludesAll(requestText(requests.at(-1)).join("\n"), ["(v1)", alphaOutcome1.outcomeText], "Superseded skill omitted");
 		assert.equal(readAlphaStore().skills.find((s) => s.skillId === skillId1)?.verifiedPrerequisites?.version, 2);
 		await quit(changedPrereq);
 
@@ -2333,6 +2421,22 @@ async function runReuseScenario(spawnPty, entry, priorEntry) {
 		clear(reenabled);
 		await delay(50);
 		await quit(reenabled);
+
+		const disabledHistory = launch("disable skill in a session that applied it", alphaDir, ["--session", alphaReuseSessionId]);
+		await watch(disabledHistory, "Last turn: saved");
+		await send(disabledHistory, `/skills ${skillId1}`);
+		await watch(disabledHistory, "Disable v2");
+		for (let i = 0; i < 2; i++) disabledHistory.pty.write("\x1b[B");
+		await until(() => stripAnsi(disabledHistory.raw).includes("→ Disable v2"), "Disable selected", disabledHistory);
+		disabledHistory.pty.write("\r");
+		await watch(disabledHistory, "No version is active");
+		disabledHistory.pty.write("\x1b");
+		await delay(150);
+		const disabledHistoryOffset = disabledHistory.raw.length;
+		await send(disabledHistory, "Continue the previous analysis");
+		await until(() => disabledHistory.raw.slice(disabledHistoryOffset).includes("Last turn: saved"), "Follow-up after disable saved", disabledHistory);
+		assertExcludesAll(requestText(requests.at(-1)).join("\n"), [skillId1, updatedOutcomeText, alphaOutcome1.outcomeText], "Disabled skill omitted from follow-up");
+		await quit(disabledHistory);
 
 		provider.assertNoErrors();
 		assert(requests.every((body) => !body.tools?.length), "Normal turn tool permissions (no tools) must be preserved");

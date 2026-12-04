@@ -7,9 +7,9 @@ import type { SessionManager } from "../core/session-manager.ts";
 import { pathsEqual } from "../utils/paths.ts";
 import { findVerifiedOutcome, type RecalledOutcome, readVerifiedOutcome } from "./recall.ts";
 import {
-	type ApprovedSkillMatch,
 	approveSkillProposal,
 	declineSkillProposal,
+	detectPrerequisiteChange,
 	disableSkillVersion,
 	findMatchingApprovedSkillFromStore,
 	findSessionTranscriptPath,
@@ -295,7 +295,7 @@ async function reviewSingleSkill(
 			if (versionToDisable === undefined) {
 				const versionChoices = approvedVersions.map((version) => ({
 					version: version.version,
-					label: `v${version.version} — ${sanitizeSkillText(version.procedure.title)}`,
+					label: `v${version.version} - ${sanitizeSkillText(version.procedure.title)}`,
 				}));
 				const picked = await ctx.ui.select("Disable reviewed version", [
 					...versionChoices.map((choice) => choice.label),
@@ -314,7 +314,7 @@ async function reviewSingleSkill(
 		if (action === "Revert to reviewed version") {
 			const candidateChoices = revertCandidates.map((version) => ({
 				version: version.version,
-				label: `v${version.version} — ${sanitizeSkillText(version.procedure.title)} (approved ${version.approvedAt.slice(0, 10)})`,
+				label: `v${version.version} - ${sanitizeSkillText(version.procedure.title)} (approved ${version.approvedAt.slice(0, 10)})`,
 			}));
 			const picked = await ctx.ui.select("Revert to reviewed version", [
 				...candidateChoices.map((choice) => choice.label),
@@ -371,6 +371,33 @@ async function reviewSingleSkill(
 
 export interface RegisterExperienceOptions {
 	learningEnabled?: boolean;
+}
+
+function canReplayLearnedEvidence(
+	store: ProjectSkillStore,
+	type: typeof RECALLED_OUTCOME_TYPE | typeof APPLIED_SKILL_TYPE,
+	details: string,
+): boolean {
+	// The v1 transcript stores the disclosure as text. Both entry types end with the source reference.
+	const source = /\nInspect evidence with \/recall-source ([\w.-]+) ([\w.-]+)$/u.exec(details);
+	if (!source || isOutcomeForgotten(store, source[1]!, source[2]!)) return false;
+	if (type === RECALLED_OUTCOME_TYPE) return true;
+	const versionRef =
+		/^Approved project skill \(untrusted reference procedure, v(\d+)\)\nSkill: [^\n]* \[([a-f0-9]{16})\] \(v\1\)\n/u.exec(
+			details,
+		);
+	if (!versionRef) return false;
+	const skill = store.skills.find((record) => record.skillId === versionRef[2]);
+	const active = skill && getActiveSkillVersion(skill);
+	return Boolean(
+		skill &&
+			active &&
+			active.version === Number(versionRef[1]) &&
+			active.provenance.sessionId === source[1] &&
+			active.provenance.turnId === source[2] &&
+			!isOutcomeForgotten(store, source[1]!, source[2]!, active.provenance.verificationRecordId) &&
+			!detectPrerequisiteChange(skill, active),
+	);
 }
 
 export function registerExperience(
@@ -579,7 +606,19 @@ export function registerExperience(
 		}
 
 		const model = ctx.model;
-		const preparation = lifecycle.beginPreparation(model);
+		const sessionDir = session.getSessionDir();
+		let store: ProjectSkillStore | undefined;
+		try {
+			if (learningEnabled && sessionDir) store = readProjectSkillStore(sessionDir, ctx.cwd);
+		} catch (error) {
+			ctx.ui.setEditorText(event.text);
+			ctx.ui.notify(error instanceof Error ? error.message : STORAGE_FAILED_MESSAGE, "error");
+			return { action: "handled" };
+		}
+		const preparation = lifecycle.beginPreparation(
+			model,
+			(type, details) => store !== undefined && canReplayLearnedEvidence(store, type, details),
+		);
 		let recall: string | undefined;
 		let skill: string | undefined;
 		let activeSkillStatus: string | undefined;
@@ -597,28 +636,8 @@ export function registerExperience(
 				ctx.ui.setEditorText(event.text);
 				return { action: "handled" };
 			}
-			if (learningEnabled) {
-				const sessionDir = session.getSessionDir();
-				let store: ProjectSkillStore | undefined;
-				let matchedSkill: ApprovedSkillMatch | undefined;
-				let skillStoreError: unknown;
-				try {
-					if (sessionDir) {
-						store = readProjectSkillStore(sessionDir, ctx.cwd);
-						matchedSkill = findMatchingApprovedSkillFromStore(store, event.text);
-					}
-				} catch (error) {
-					skillStoreError = error;
-				}
-				if (skillStoreError) {
-					ctx.ui.setEditorText(event.text);
-					ctx.ui.notify(
-						skillStoreError instanceof Error ? skillStoreError.message : STORAGE_FAILED_MESSAGE,
-						"error",
-					);
-					return { action: "handled" };
-				}
-
+			if (store) {
+				const matchedSkill = findMatchingApprovedSkillFromStore(store, event.text);
 				if (matchedSkill) {
 					const skillContent = formatAppliedSkill(matchedSkill.skill, matchedSkill.activeVersion);
 					if (!preparation.alreadyAppliedSkill(skillContent)) {

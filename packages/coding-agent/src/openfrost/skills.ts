@@ -146,10 +146,6 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 	return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
-function canonicalProjectId(cwd: string): string {
-	return projectId(canonicalizePath(resolvePath(cwd)));
-}
-
 /** Return the authoritative project-local skill store path inside the project's OpenFrost storage directory. */
 export function skillStorePath(sessionDir: string): string {
 	return join(sessionDir, SKILL_STORE_FILENAME);
@@ -505,7 +501,7 @@ function parseSkillStore(raw: unknown, expectedProjectId: string): ProjectSkillS
 
 /** Read the authoritative project-local skill store without mutating disk state. */
 export function readProjectSkillStore(sessionDir: string, cwd: string): ProjectSkillStore {
-	const expectedProjectId = canonicalProjectId(cwd);
+	const expectedProjectId = projectId(canonicalizePath(resolvePath(cwd)));
 	const empty: ProjectSkillStore = {
 		version: 1,
 		projectId: expectedProjectId,
@@ -535,6 +531,9 @@ export function readProjectSkillStore(sessionDir: string, cwd: string): ProjectS
 		const fdStat = fstatSync(fd);
 		if (!fdStat.isFile() || fdStat.dev !== stat.dev || fdStat.ino !== stat.ino) {
 			throw new Error("OpenFrost skill store changed while reading.");
+		}
+		if (fdStat.size > MAX_STORE_BYTES) {
+			throw new Error("OpenFrost skill store exceeds maximum allowed size.");
 		}
 		const text = readFileSync(fd, "utf8");
 		let parsed: unknown;
@@ -567,6 +566,9 @@ function writeProjectSkillStore(sessionDir: string, store: ProjectSkillStore, as
 
 	const tmpPath = `${target}.${randomUUID()}.tmp`;
 	const serialized = `${JSON.stringify(store, null, 2)}\n`;
+	if (Buffer.byteLength(serialized) > MAX_STORE_BYTES) {
+		throw new Error("OpenFrost skill store exceeds maximum allowed size.");
+	}
 	writeFileSync(tmpPath, serialized, { flag: "wx", mode: 0o600, flush: true });
 	try {
 		assertLease();
@@ -582,29 +584,26 @@ function writeProjectSkillStore(sessionDir: string, store: ProjectSkillStore, as
 	fsyncDirectory(dirname(target));
 }
 
-function isAlreadyProcessed(skill: SkillRecord, sourceVerificationId: string, draftDigest: string): boolean {
-	if (
-		skill.pendingProposal &&
-		skill.pendingProposal.sourceVerificationId === sourceVerificationId &&
-		skill.pendingProposal.draftDigest === draftDigest
-	) {
-		return true;
-	}
-	if (
-		skill.versions.some(
-			(version) => version.sourceVerificationId === sourceVerificationId && version.draftDigest === draftDigest,
-		)
-	) {
-		return true;
-	}
-	if (
-		skill.declinedProposals.some(
-			(declined) => declined.sourceVerificationId === sourceVerificationId && declined.draftDigest === draftDigest,
-		)
-	) {
-		return true;
-	}
-	return false;
+function isAlreadyProcessed(skill: SkillRecord, verificationRecordId: string): boolean {
+	return (
+		skill.pendingProposal?.provenance.verificationRecordId === verificationRecordId ||
+		skill.versions.some((version) => version.provenance.verificationRecordId === verificationRecordId) ||
+		skill.declinedProposals.some((declined) => declined.provenance.verificationRecordId === verificationRecordId)
+	);
+}
+
+function sameItems(left: readonly string[], right: readonly string[]): boolean {
+	return left.length === right.length && left.every((item, index) => item === right[index]);
+}
+
+function sameProcedure(left: SkillProcedure, right: SkillProcedure): boolean {
+	return (
+		left.title === right.title &&
+		left.trigger === right.trigger &&
+		left.verification === right.verification &&
+		sameItems(left.prerequisites, right.prerequisites) &&
+		sameItems(left.steps, right.steps)
+	);
 }
 
 /** Discover existing verified outcomes outside model execution and produce deduplicated project skill drafts. */
@@ -632,6 +631,9 @@ export async function syncProjectSkills(
 		const skillId = deriveSkillId(store.projectId, outcome.sessionId, outcome.turnId);
 		const existing = bySkillId.get(skillId);
 		if (existing?.forgotten) continue;
+		// Preserve an owner edit until review. The latest verification remains in the transcript for the next sync.
+		if (existing?.pendingProposal?.sourceVerificationId.startsWith("edit:")) continue;
+		if (existing && isAlreadyProcessed(existing, sourceVerificationId)) continue;
 
 		const drafted = draftFromOutcome(outcome);
 		const now = new Date().toISOString();
@@ -660,15 +662,12 @@ export async function syncProjectSkills(
 			continue;
 		}
 
-		if (isAlreadyProcessed(existing, drafted.sourceVerificationId, drafted.draftDigest)) {
-			continue;
-		}
-
-		const active =
-			existing.activeVersion !== undefined
-				? existing.versions.find((version) => version.version === existing.activeVersion)
-				: undefined;
-		if (active && active.draftDigest === drafted.draftDigest) {
+		const active = getActiveSkillVersion(existing);
+		if (
+			active &&
+			active.provenance.sourceSha256 === drafted.provenance.sourceSha256 &&
+			sameProcedure(active.procedure, drafted.procedure)
+		) {
 			continue;
 		}
 
@@ -824,10 +823,10 @@ export function proposeSkillUpdate(
 	}
 	const sanitized = sanitizeProcedure(procedure);
 	const draftDigest = computeDraftDigest(sanitized, provenance);
-	if (active && active.draftDigest === draftDigest) {
+	if (active && sameProcedure(active.procedure, sanitized)) {
 		throw new Error("Proposed procedure matches the currently approved version.");
 	}
-	if (!active && skill.pendingProposal && skill.pendingProposal.draftDigest === draftDigest) {
+	if (skill.pendingProposal && sameProcedure(skill.pendingProposal.procedure, sanitized)) {
 		throw new Error("Proposed procedure matches the pending proposal.");
 	}
 	const maxVersion = skill.versions.reduce((max, version) => Math.max(max, version.version), 0);
@@ -1307,18 +1306,14 @@ function computePrerequisitesDigest(prerequisites: readonly string[]): string {
 	return hash.digest("hex");
 }
 
-function stripTriggerBoilerplate(trigger: string): string {
-	return trigger.replace(/^When encountering:\s*/u, "").replace(/^When matching verified outcome from\s+/u, "");
-}
-
-function detectPrerequisiteChange(
+/** Describe prerequisite changes that still need confirmation for this active version. */
+export function detectPrerequisiteChange(
 	skill: SkillRecord,
 	activeVersion: SkillVersion,
 ): SkillPrerequisiteChange | undefined {
 	const currentPrerequisites = activeVersion.procedure.prerequisites;
-	const currentDigest = computePrerequisitesDigest(currentPrerequisites);
 	if (skill.verifiedPrerequisites) {
-		if (skill.verifiedPrerequisites.digest === currentDigest) return undefined;
+		if (sameItems(skill.verifiedPrerequisites.prerequisites, currentPrerequisites)) return undefined;
 		return {
 			previousPrerequisites: skill.verifiedPrerequisites.prerequisites,
 			currentPrerequisites,
@@ -1327,7 +1322,7 @@ function detectPrerequisiteChange(
 	const prior = skill.versions
 		.filter((candidate) => candidate.version < activeVersion.version)
 		.sort((left, right) => right.version - left.version)[0];
-	if (prior && computePrerequisitesDigest(prior.procedure.prerequisites) !== currentDigest) {
+	if (prior && !sameItems(prior.procedure.prerequisites, currentPrerequisites)) {
 		return {
 			previousPrerequisites: prior.procedure.prerequisites,
 			currentPrerequisites,
@@ -1348,7 +1343,11 @@ function scoreApprovedSkill(
 	activeVersion: SkillVersion,
 	queryTokens: readonly QueryToken[],
 ): ScoredSkillCandidate | undefined {
-	const triggerTokens = tokenizeCandidateText(stripTriggerBoilerplate(activeVersion.procedure.trigger));
+	const triggerTokens = tokenizeCandidateText(
+		activeVersion.procedure.trigger
+			.replace(/^When encountering:\s*/u, "")
+			.replace(/^When matching verified outcome from\s+/u, ""),
+	);
 	const titleTokens = tokenizeCandidateText(activeVersion.procedure.title);
 	const bodyTokens = tokenizeCandidateText(
 		[...activeVersion.procedure.steps, activeVersion.provenance.sourceLabel].join("\n"),

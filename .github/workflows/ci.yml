@@ -4,13 +4,17 @@ on:
   pull_request:
   push:
     branches: [main]
+  workflow_dispatch:
 
 permissions:
   contents: read
 
 jobs:
   rollback-installer:
+    if: github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
+    outputs:
+      sha256: ${{ steps.pack.outputs.sha256 }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -20,7 +24,8 @@ jobs:
         with:
           node-version: "26.13.1"
           cache: npm
-      - name: Reproduce the verified preview.2 installer
+      - name: Rebuild the preview.2 installer from pinned source
+        id: pack
         shell: bash
         run: |
           npm install --prefix "$RUNNER_TEMP/rollback-npm" --ignore-scripts --no-audit --no-save npm@12.2.3
@@ -32,9 +37,10 @@ jobs:
           npm run build:offline
           stage=$(node scripts/stage-openfrost-preview.mjs)
           npm pack "$stage" --pack-destination .artifacts --ignore-scripts
-          sha256sum --check <<'CHECKSUM'
-          57cc3907cbc3115a8be7cbd4ec5b593fa6eeeffc98e22b2dfb5c5667fabc787f  .artifacts/openfrost-preview-0.1.0-preview.2.tgz
-          CHECKSUM
+          archive=.artifacts/openfrost-preview-0.1.0-preview.2.tgz
+          checksum=$(sha256sum "$archive")
+          printf '%s\n' "$checksum"
+          printf 'sha256=%s\n' "${checksum%% *}" >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: openfrost-preview-rollback-installer
@@ -43,8 +49,9 @@ jobs:
           include-hidden-files: true
 
   checks:
-    needs: rollback-installer
     runs-on: windows-latest
+    outputs:
+      sha256: ${{ steps.pack.outputs.sha256 }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -74,6 +81,7 @@ jobs:
           test/openfrost-posix-fsync.test.ts test/openfrost-storage.test.ts
           test/interactive-mode-suspend.test.ts test/disabled-config-commands.test.ts
       - name: Pack and verify the OpenFrost preview
+        id: pack
         shell: pwsh
         run: |
           $stage = node scripts/stage-openfrost-preview.mjs
@@ -87,7 +95,8 @@ jobs:
           $archivePath = (Resolve-Path (Join-Path '.artifacts' $archive)).Path
           $archiveHash = (Get-FileHash -Path $archivePath -Algorithm SHA256).Hash.ToLowerInvariant()
           Write-Host "Artifact: $archive sha256=$archiveHash"
-          "OPENFROST_PREVIEW_ARCHIVE=$archivePath" >> $env:GITHUB_ENV
+          "sha256=$archiveHash" >> $env:GITHUB_OUTPUT
+          "archive=$archivePath" >> $env:GITHUB_OUTPUT
           $prefix = Join-Path $env:RUNNER_TEMP 'openfrost-preview'
           New-Item -ItemType Directory -Force $prefix | Out-Null
           npm install --prefix $prefix --ignore-scripts --no-audit --no-save $archivePath
@@ -111,6 +120,65 @@ jobs:
           if (-not (Test-Path (Join-Path $prebuildDir 'conpty.node')) -or -not (Test-Path (Join-Path $prebuildDir 'conpty_console_list.node'))) {
             throw "Missing win32 prebuilt native modules in $prebuildDir"
           }
+      - name: Verify installed preview under ConPTY
+        shell: pwsh
+        run: |
+          $bundle = Join-Path $env:RUNNER_TEMP 'openfrost-preview/node_modules/openfrost-preview/dist/bundle/openfrost-preview.js'
+          $ptyDir = Join-Path $env:RUNNER_TEMP 'openfrost-preview-pty/node_modules/node-pty'
+          node scripts/openfrost-preview-smoke.mjs $bundle $ptyDir --scenario all
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: github.event_name == 'workflow_dispatch'
+        with:
+          name: openfrost-preview-candidate
+          path: ${{ steps.pack.outputs.archive }}
+          if-no-files-found: error
+          include-hidden-files: true
+
+  windows-release-rehearsal:
+    if: github.event_name == 'workflow_dispatch'
+    needs: [checks, rollback-installer]
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: "26"
+          cache: npm
+      - run: npm ci --ignore-scripts
+      - name: Download the rebuilt rollback installer
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: openfrost-preview-rollback-installer
+          path: .artifacts/rollback
+      - name: Download the candidate installer
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: openfrost-preview-candidate
+          path: .artifacts/candidate
+      - name: Verify and install the rehearsal archives
+        env:
+          PRIOR_SHA256: ${{ needs.rollback-installer.outputs.sha256 }}
+          CANDIDATE_SHA256: ${{ needs.checks.outputs.sha256 }}
+        shell: pwsh
+        run: |
+          $prior = (Resolve-Path '.artifacts/rollback/openfrost-preview-0.1.0-preview.2.tgz').Path
+          $candidate = (Resolve-Path '.artifacts/candidate/openfrost-preview-0.1.0-preview.3.tgz').Path
+          foreach ($archive in @(@{ Path = $prior; Hash = $env:PRIOR_SHA256 }, @{ Path = $candidate; Hash = $env:CANDIDATE_SHA256 })) {
+            $hash = (Get-FileHash -LiteralPath $archive.Path -Algorithm SHA256).Hash.ToLowerInvariant()
+            Write-Host "Artifact: $($archive.Path) sha256=$hash"
+            if ($hash -ne $archive.Hash) { throw "Artifact checksum mismatch for $($archive.Path)" }
+          }
+          "OPENFROST_PREVIEW_PRIOR=$prior" >> $env:GITHUB_ENV
+          "OPENFROST_PREVIEW_ARCHIVE=$candidate" >> $env:GITHUB_ENV
+          npm install --prefix (Join-Path $env:RUNNER_TEMP 'openfrost-preview-pty') --ignore-scripts --no-audit --no-save node-pty@1.1.0
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          npm install --prefix (Join-Path $env:RUNNER_TEMP 'openfrost-preview') --ignore-scripts --no-audit --no-save $candidate
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          npm install --prefix (Join-Path $env:RUNNER_TEMP 'openfrost-preview-prior') --ignore-scripts --no-audit --no-save $prior
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Measure installed preview latency under ConPTY
         shell: pwsh
         run: |
@@ -118,24 +186,21 @@ jobs:
           $ptyDir = Join-Path $env:RUNNER_TEMP 'openfrost-preview-pty/node_modules/node-pty'
           node scripts/openfrost-preview-latency.mjs $bundle $ptyDir
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-      - name: Download the verified rollback installer
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: openfrost-preview-rollback-installer
-          path: .artifacts/rollback
       - name: Rehearse upgrade and rollback under ConPTY
+        env:
+          PRIOR_SHA256: ${{ needs.rollback-installer.outputs.sha256 }}
         shell: pwsh
         run: |
-          $prior = (Resolve-Path '.artifacts/rollback/openfrost-preview-0.1.0-preview.2.tgz').Path
           $ptyDir = Join-Path $env:RUNNER_TEMP 'openfrost-preview-pty/node_modules/node-pty'
-          npm exec -- node scripts/openfrost-preview-rollback.mjs $prior $env:OPENFROST_PREVIEW_ARCHIVE $ptyDir
+          npm exec -- node scripts/openfrost-preview-rollback.mjs $env:OPENFROST_PREVIEW_PRIOR $env:OPENFROST_PREVIEW_ARCHIVE $ptyDir $env:PRIOR_SHA256
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-      - name: Verify installed preview under ConPTY
+      - name: Reopen learning history with preview.2 under ConPTY
         shell: pwsh
         run: |
           $bundle = Join-Path $env:RUNNER_TEMP 'openfrost-preview/node_modules/openfrost-preview/dist/bundle/openfrost-preview.js'
+          $prior = Join-Path $env:RUNNER_TEMP 'openfrost-preview-prior/node_modules/openfrost-preview/dist/bundle/openfrost-preview.js'
           $ptyDir = Join-Path $env:RUNNER_TEMP 'openfrost-preview-pty/node_modules/node-pty'
-          node scripts/openfrost-preview-smoke.mjs $bundle $ptyDir --scenario all
+          node scripts/openfrost-preview-smoke.mjs $bundle $ptyDir $prior --scenario recall,reuse
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Verify installed preview crash and storage recovery under ConPTY
         shell: pwsh

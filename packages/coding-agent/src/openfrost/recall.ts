@@ -19,7 +19,6 @@ export type RecalledOutcome = {
 
 export interface FindVerifiedOutcomeOptions {
 	skillStore?: ProjectSkillStore;
-	isExcluded?: (outcome: VerifiedOutcome) => boolean;
 }
 
 export interface ReadVerifiedOutcomeOptions {
@@ -54,7 +53,6 @@ export async function findVerifiedOutcome(
 		if (isOutcomeForgotten(skillStore, outcome.sessionId, outcome.turnId, outcome.verificationRecordId)) {
 			continue;
 		}
-		if (options?.isExcluded?.(outcome)) continue;
 		const scored = scoreOutcome(outcome, queryTokens);
 		if (!scored) continue;
 		if (!best || compareScoredCandidates(scored, best) < 0) {

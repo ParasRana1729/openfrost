@@ -68,6 +68,13 @@ as the preview home. Windows has prior installed lifecycle coverage. The new
 paired and dual-mode scenarios still need a Windows ConPTY run as part of
 [public platform verification](../.scratch/openfrost/issues/05-public-compatibility.md).
 
+Windows run 47328593933 rebuilt preview.2 with a different checksum than the
+earlier rehearsal archive, which skipped the Windows checks job. The Windows
+release rehearsal now records the rebuilt archive's checksum and verifies
+it after transfer. Current-candidate ConPTY release checks, including the
+applied-skill downgrade scenario, and live Windows onboarding and resume
+remain pending.
+
 ### Independent live provider trial
 
 An independent tmux 3.8 run used the same installed bundle bytes and real

@@ -337,6 +337,42 @@ describe("OpenFrost L2 skill drafting and review store", () => {
 		expect(readFileSync(seeded.file)).toEqual(originalBytesAfterUpdate);
 	});
 
+	it.each([approveSkillProposal, declineSkillProposal])(
+		"defers a superseding verification until the owner finishes review with $name",
+		async (review) => {
+			const source = makeSource("sqlite.log", "ERROR SQLITE_BUSY\n");
+			const session = SessionManager.create(alphaDir, alphaSessionDir);
+			const seeded = seedVerifiedOutcome(session, alphaDir, {
+				prompt: "Fix SQLITE_BUSY",
+				source,
+				answer: "Enable WAL mode.",
+				outcomeText: "Enabled WAL mode.",
+			});
+			const sync = () => syncProjectSkills(alphaSessionDir, alphaDir, () => {});
+			const skill = (await sync()).store.skills[0]!;
+			const edited = proposeSkillUpdate(
+				alphaSessionDir,
+				alphaDir,
+				skill.skillId,
+				{ ...skill.pendingProposal!.procedure, verification: "Check the journal mode explicitly." },
+				() => {},
+			).skills[0]!.pendingProposal;
+			const updated = session.appendCustomEntry(VERIFIED_OUTCOME_TYPE, {
+				projectId: projectId(alphaDir),
+				sessionId: seeded.sessionId,
+				turnId: seeded.turnId,
+				answerId: seeded.answerId,
+				sourceSha256: source.sha256,
+				text: "Enabled WAL mode and set busy_timeout=5000.",
+			});
+
+			expect((await sync()).store.skills[0]!.pendingProposal).toEqual(edited);
+			review(alphaSessionDir, alphaDir, skill.skillId, () => {});
+			expect((await sync()).store.skills[0]!.pendingProposal?.provenance.verificationRecordId).toBe(updated);
+			expect((await sync()).changed).toBe(false);
+		},
+	);
+
 	it("disables versions, reverts to reviewed versions, and blocks reverting to disabled versions", async () => {
 		const session = SessionManager.create(alphaDir, alphaSessionDir);
 		const seeded = seedVerifiedOutcome(session, alphaDir, {

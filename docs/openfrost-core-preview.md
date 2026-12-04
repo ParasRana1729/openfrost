@@ -95,15 +95,17 @@ drafts. Both actions show where the local transcript is retained.
 
 Launch with `openfrost-preview --no-learning` to suspend automatic recall,
 drafting, and skill reuse for that invocation. The status line displays
-**Learning disabled**. Normal prompts, resume, and protected history consent
-remain available.
+**Learning disabled**. Resumed provider requests omit recalled outcomes and
+applied skills from earlier turns. The local transcript and consent for
+earlier file attachments remain available.
 
 ## Switch versions or roll back on Windows
 
-Keep the installer for each build you use. The CI artifact
-`openfrost-preview-rollback-installer` contains the earlier preview.2 tarball.
-CI rebuilds it from commit `4734e0244d46f8c0826b241acdc1f7a89ae36ca5` and
-checks it against the checksum from the earlier rehearsal.
+Keep the installer and build checksum for each build you use. The manual
+**CI** workflow rebuilds a preview.2 rehearsal installer from commit
+`4734e0244d46f8c0826b241acdc1f7a89ae36ca5`. It logs the archive's SHA-256
+and checks it again after downloading the artifact on Windows. Use the
+checksum from the build that supplied your installer.
 
 Quit all OpenFrost sessions before replacing the installation. From PowerShell,
 set `$installer` to the earlier tarball and make a timestamped copy of the
@@ -113,7 +115,7 @@ session.
 
 ```powershell
 $installer = (Resolve-Path 'openfrost-preview-0.1.0-preview.2.tgz').Path
-$expected = '57cc3907cbc3115a8be7cbd4ec5b593fa6eeeffc98e22b2dfb5c5667fabc787f'
+$expected = '<SHA-256 from your installer build record>'
 if ((Get-FileHash $installer -Algorithm SHA256).Hash -ne $expected) {
     throw 'Unexpected preview.2 installer checksum.'
 }
@@ -140,7 +142,10 @@ command.
 ## Verify the package
 
 The [CI workflow](../.github/workflows/ci.yml) lists the workspace checks and
-focused tests for the preview.
+focused tests for the preview. Pushes to main and pull requests run the Windows
+installed smoke independently of the preview.2 build. Run **CI** manually in
+GitHub Actions to run the extended Windows latency, installer rollback,
+learning-history downgrade, and repeated crash checks.
 
 To verify the packaged artifact end to end, install the tarball into a clean
 temporary npm prefix and obtain `node-pty@1.1.0` in a separate temporary prefix.

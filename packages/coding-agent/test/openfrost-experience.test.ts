@@ -85,55 +85,67 @@ describe("registerExperience adapter", () => {
 		});
 	});
 
-	test.each(["attachment", "recall"] as const)(
-		"blocks restored %s without approval metadata and rechecks the effective endpoint",
-		async (kind) => {
-			const session = SessionManager.inMemory();
-			if (kind === "attachment") {
-				session.appendMessage(userMsg(`Earlier prompt${SOURCE_MARKER}{"text":"fixture"}`));
-			} else {
-				session.appendMessage(userMsg("Earlier prompt"));
-				session.appendCustomMessageEntry(RECALLED_OUTCOME_TYPE, "Recalled outcome", true);
-			}
-			let dispatch: ReturnType<typeof registerExperience> | undefined;
-			const extension = await loadExtensionFromFactory(
-				(pi) => {
-					dispatch = registerExperience(pi, session, () => {});
-				},
-				process.cwd(),
-				createEventBus(),
-				createExtensionRuntime(),
-			);
-			const model = getModel("anthropic", "claude-sonnet-4-5");
-			expect(() => dispatch!(model)).toThrow("Evidence sharing was blocked");
+	test("blocks a restored attachment without approval metadata and rechecks the effective endpoint", async () => {
+		const session = SessionManager.inMemory();
+		session.appendMessage(userMsg(`Earlier prompt${SOURCE_MARKER}{"text":"fixture"}`));
+		let dispatch: ReturnType<typeof registerExperience> | undefined;
+		const extension = await loadExtensionFromFactory(
+			(pi) => {
+				dispatch = registerExperience(pi, session, () => {});
+			},
+			process.cwd(),
+			createEventBus(),
+			createExtensionRuntime(),
+		);
+		const model = getModel("anthropic", "claude-sonnet-4-5");
+		expect(() => dispatch!(model)).toThrow("Evidence sharing was blocked");
 
-			const ui = {
-				confirm: vi.fn().mockResolvedValue(false),
-				setEditorText: vi.fn(),
-				notify: vi.fn(),
-				setStatus: vi.fn(),
-			};
-			const context = {
-				cwd: process.cwd(),
-				ui,
-				model,
-				modelRegistry: { hasConfiguredAuth: () => true },
-				isIdle: () => true,
-			};
-			const input = extension.handlers.get("input")![0];
-			expect(await input({ text: "Follow up" }, context)).toEqual({ action: "handled" });
-			expect(ui.setEditorText).toHaveBeenCalledWith("Follow up");
-			expect(() => dispatch!(model)).toThrow("Evidence sharing was blocked");
+		const ui = {
+			confirm: vi.fn().mockResolvedValue(false),
+			setEditorText: vi.fn(),
+			notify: vi.fn(),
+			setStatus: vi.fn(),
+		};
+		const context = {
+			cwd: process.cwd(),
+			ui,
+			model,
+			modelRegistry: { hasConfiguredAuth: () => true },
+			isIdle: () => true,
+		};
+		const input = extension.handlers.get("input")![0];
+		expect(await input({ text: "Follow up" }, context)).toEqual({ action: "handled" });
+		expect(ui.setEditorText).toHaveBeenCalledWith("Follow up");
+		expect(() => dispatch!(model)).toThrow("Evidence sharing was blocked");
 
-			ui.confirm.mockResolvedValue(true);
-			await input({ text: "Follow up" }, context);
-			session.appendMessage(userMsg("Follow up"));
-			expect(() => dispatch!({ ...model, baseUrl: "https://example.invalid" })).toThrow(
-				"Evidence sharing was blocked",
-			);
-			expect(() => dispatch!(model)).not.toThrow();
-		},
-	);
+		ui.confirm.mockResolvedValue(true);
+		await input({ text: "Follow up" }, context);
+		session.appendMessage(userMsg("Follow up"));
+		expect(() => dispatch!({ ...model, baseUrl: "https://example.invalid" })).toThrow("Evidence sharing was blocked");
+		expect(() => dispatch!(model)).not.toThrow();
+	});
+
+	test("keeps legacy notices local and requires consent only for projected history", () => {
+		const session = SessionManager.inMemory();
+		const userId = session.appendMessage(userMsg(`Earlier prompt${SOURCE_MARKER}{"text":"fixture"}`));
+		const older = session.appendCustomMessageEntry(RECALLED_OUTCOME_TYPE, LOCAL_RECALL_NOTICE, true);
+		const hidden = session.appendCustomMessageEntry(RECALLED_OUTCOME_TYPE, LOCAL_RECALL_NOTICE, true, "hidden");
+		session.appendContextEdit(userId, { content: "Earlier prompt" });
+		session.appendContextEdit(hidden, null);
+		const lifecycle = new TurnLifecycle(session, () => {});
+		const model = getModel("anthropic", "claude-sonnet-4-5");
+		const prep = lifecycle.beginPreparation(model, () => true);
+		expect(prep.newlyApproved).toEqual([]);
+		lifecycle.commitPreparation(prep, "Follow up");
+		const turnId = session.appendMessage(userMsg("Follow up"));
+		expect(lifecycle.projectContext(session.buildSessionContext().messages)?.messages).toEqual([
+			expect.objectContaining({ role: "user", content: "Earlier prompt" }),
+			expect.objectContaining({ role: "user" }),
+		]);
+		expect(lifecycle.authorizeDispatch(model)).toEqual({ kind: "started", turnId });
+		expect(session.getBranch().map((entry) => entry.id)).toContain(older);
+		expect(session.getBranch().map((entry) => entry.id)).toContain(hidden);
+	});
 
 	test("offers verified recall, projects details only after consent, and restores draft on failed dispatch", async () => {
 		const tempRoot = realpathSync(mkdtempSync(join(tmpdir(), "openfrost-exp-recall-")));

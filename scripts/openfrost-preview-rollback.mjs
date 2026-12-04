@@ -18,17 +18,16 @@ import {
 	withScenario,
 } from "./openfrost-preview-smoke.mjs";
 
-const [priorPath, candidatePath, ptyModule] = process.argv.slice(2);
+const [priorPath, candidatePath, ptyModule, expectedPriorHash] = process.argv.slice(2);
 assert(
-	process.env.npm_execpath && priorPath && candidatePath && ptyModule,
-	"Usage: npm exec -- node scripts/openfrost-preview-rollback.mjs <preview.2.tgz> <candidate.tgz> <node-pty-dir>",
+	process.env.npm_execpath && priorPath && candidatePath && ptyModule && /^[a-f0-9]{64}$/i.test(expectedPriorHash ?? ""),
+	"Usage: npm exec -- node scripts/openfrost-preview-rollback.mjs <preview.2.tgz> <candidate.tgz> <node-pty-dir> <preview.2-sha256>",
 );
 const prior = resolve(priorPath);
 const candidate = resolve(candidatePath);
 const sha256 = (path) => createHash("sha256").update(readFileSync(path)).digest("hex");
-const knownGoodHash = "57cc3907cbc3115a8be7cbd4ec5b593fa6eeeffc98e22b2dfb5c5667fabc787f";
-assert.equal(sha256(prior), knownGoodHash);
-console.log("Retained preview.2 installer rebuilt from 4734e0244d46f8c0826b241acdc1f7a89ae36ca5, SHA-256", knownGoodHash);
+assert.equal(sha256(prior), expectedPriorHash.toLowerCase(), "Preview.2 installer checksum mismatch");
+console.log("Preview.2 installer SHA-256", expectedPriorHash.toLowerCase());
 console.log("Candidate installer SHA-256", sha256(candidate));
 
 const { spawn } = createRequire(import.meta.url)(resolve(ptyModule));

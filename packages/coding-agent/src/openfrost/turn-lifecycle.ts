@@ -6,7 +6,7 @@ import type {
 	BeforeAgentStartEventResult,
 	ContextEventResult,
 } from "../core/extensions/types.ts";
-import type { SessionEntry, SessionManager } from "../core/session-manager.ts";
+import type { ProjectedSessionEntry, SessionEntry, SessionManager } from "../core/session-manager.ts";
 import { SOURCE_MARKER, TURN_END_TYPE, TURN_START_TYPE } from "./verified-outcomes.ts";
 
 export const RECALLED_OUTCOME_TYPE = "openfrost.recalled-outcome.v1";
@@ -17,6 +17,9 @@ export const CONSENT_REQUIRED_MESSAGE =
 	"Evidence sharing was blocked. Retry to approve the current provider or start a new session.";
 export const STORAGE_FAILED_MESSAGE = "Storage failed. Check disk space and reopen this session.";
 export const LEASE_LOST_MESSAGE = "Project access was lost. Reopen OpenFrost before continuing.";
+
+type LearnedEvidenceType = typeof RECALLED_OUTCOME_TYPE | typeof APPLIED_SKILL_TYPE;
+type CanReplayEvidence = (type: LearnedEvidenceType, details: string) => boolean;
 
 export type TurnStartRecord = {
 	turnId: string;
@@ -54,11 +57,7 @@ export type SettlementResult =
 	| { kind: "save-failed" }
 	| { kind: "settled"; status: TurnEndStatus; turnId: string | undefined; restoreDraft: string | undefined };
 
-type PreparedTurn = {
-	recipient: string;
-	history: string[];
-	newlyApproved: string[];
-	previousTurnId?: string;
+type PreparedTurn = TurnPreparation & {
 	recall?: string;
 	skill?: string;
 	draft: string;
@@ -100,24 +99,33 @@ export function recipientFor(model: Model<Api>): string {
 	return createHash("sha256").update(model.provider).update("\0").update(model.baseUrl).digest("hex");
 }
 
-/** Return entry IDs on the branch that contain protected source, recalled, or applied-skill evidence. */
-export function protectedHistoryIds(branch: SessionEntry[]): string[] {
-	return branch.flatMap((entry) => {
-		if (
-			entry.type === "custom_message" &&
-			(entry.customType === RECALLED_OUTCOME_TYPE || entry.customType === APPLIED_SKILL_TYPE)
-		) {
-			return [entry.id];
-		}
-		if (entry.type !== "message" || entry.message.role !== "user") return [];
-		const { content } = entry.message;
-		// A failed or interrupted request may have already saved the user message without a START entry.
-		const hasEvidence =
-			typeof content === "string"
-				? content.includes(SOURCE_MARKER)
-				: content.some((part) => part.type === "text" && part.text.includes(SOURCE_MARKER));
-		return hasEvidence ? [entry.id] : [];
-	});
+function isLearnedEvidence(type: string): type is LearnedEvidenceType {
+	return type === RECALLED_OUTCOME_TYPE || type === APPLIED_SKILL_TYPE;
+}
+
+function protectedHistoryIds(
+	entries: ProjectedSessionEntry[],
+	canReplayEvidence: CanReplayEvidence | undefined,
+	approvedNewEvidence?: string,
+): string[] {
+	return entries
+		.filter(({ sourceEntry, messages }) =>
+			messages.some((message) => {
+				if (message.role === "custom" && isLearnedEvidence(message.customType)) {
+					return (
+						sourceEntry.id === approvedNewEvidence ||
+						(typeof message.details === "string" && canReplayEvidence?.(message.customType, message.details))
+					);
+				}
+				if (message.role !== "user") return false;
+				const { content } = message;
+				// An interrupted request can save a user message with evidence before recording TURN_START.
+				return typeof content === "string"
+					? content.includes(SOURCE_MARKER)
+					: content.some((part) => part.type === "text" && part.text.includes(SOURCE_MARKER));
+			}),
+		)
+		.map(({ sourceEntry }) => sourceEntry.id);
 }
 
 /** Derive the latest user turn ID and its durable outcome status from the current branch. */
@@ -149,6 +157,7 @@ export class TurnLifecycle {
 	private storageFailed = false;
 	private preparing = false;
 	private prepared: PreparedTurn | undefined;
+	private canReplayEvidence: CanReplayEvidence | undefined;
 
 	constructor(session: SessionManager, assertLease: () => void) {
 		this.session = session;
@@ -168,17 +177,25 @@ export class TurnLifecycle {
 	}
 
 	/** Snapshot protected history and destination approval state while preparing a turn. */
-	beginPreparation(model: Model<Api>): TurnPreparation {
+	beginPreparation(model: Model<Api>, canReplayEvidence: CanReplayEvidence = () => false): TurnPreparation {
 		if (this.storageFailed) throw new Error(STORAGE_FAILED_MESSAGE);
 		if (this.preparing) throw new Error("Wait for the current turn to settle.");
 		this.prepared = undefined;
+		this.canReplayEvidence = canReplayEvidence;
 		this.preparing = true;
 		const recipient = recipientFor(model);
 		const branch = this.session.getBranch();
 		const previousTurnId = lastUserTurnId(branch);
-		const history = protectedHistoryIds(branch);
+		const recalled = new Set<string>();
+		const applied = new Set<string>();
+		const history = protectedHistoryIds(this.session.buildSessionProjection().entries, canReplayEvidence);
+		const historyIds = new Set(history);
 		const previouslyApproved = new Set<string>();
 		for (const entry of branch) {
+			if (entry.type === "custom_message" && historyIds.has(entry.id) && typeof entry.details === "string") {
+				if (entry.customType === RECALLED_OUTCOME_TYPE) recalled.add(entry.details);
+				if (entry.customType === APPLIED_SKILL_TYPE) applied.add(entry.details);
+			}
 			if (entry.type !== "custom" || entry.customType !== TURN_START_TYPE) continue;
 			const start = parseTurnStartApproval(entry.data);
 			if (!start || start.recipient !== recipient) continue;
@@ -191,30 +208,15 @@ export class TurnLifecycle {
 			previousTurnId,
 			history,
 			newlyApproved,
-			alreadyRecalled: (details: string) =>
-				branch.some(
-					(entry) =>
-						entry.type === "custom_message" &&
-						entry.customType === RECALLED_OUTCOME_TYPE &&
-						entry.details === details,
-				),
-			alreadyAppliedSkill: (details: string) =>
-				branch.some(
-					(entry) =>
-						entry.type === "custom_message" &&
-						entry.customType === APPLIED_SKILL_TYPE &&
-						entry.details === details,
-				),
+			alreadyRecalled: (details) => recalled.has(details),
+			alreadyAppliedSkill: (details) => applied.has(details),
 		};
 	}
 
 	/** Record approved turn preparation and draft text once interactive checks complete. */
 	commitPreparation(preparation: TurnPreparation, draft: string, recall?: string, skill?: string): void {
 		this.prepared = {
-			recipient: preparation.recipient,
-			history: preparation.history,
-			newlyApproved: preparation.newlyApproved,
-			previousTurnId: preparation.previousTurnId,
+			...preparation,
 			recall,
 			skill,
 			draft,
@@ -257,15 +259,30 @@ export class TurnLifecycle {
 
 	/** Expand recalled outcome and applied skill details into LLM context only when this turn holds consent. */
 	projectContext(messages: AgentMessage[]): ContextEventResult | undefined {
-		if (!this.prepared?.recall && !this.prepared?.skill && !this.prepared?.history.length) return undefined;
+		if (!messages.some((message) => message.role === "custom" && isLearnedEvidence(message.customType))) {
+			return undefined;
+		}
+		const prepared = this.prepared;
+		const approved = prepared?.skill ?? prepared?.recall;
+		const approvedIndex = approved
+			? messages.findLastIndex(
+					(message) =>
+						message.role === "custom" &&
+						message.customType === (prepared?.skill ? APPLIED_SKILL_TYPE : RECALLED_OUTCOME_TYPE) &&
+						message.details === approved,
+				)
+			: -1;
 		return {
-			messages: messages.map((message) =>
-				message.role === "custom" &&
-				(message.customType === RECALLED_OUTCOME_TYPE || message.customType === APPLIED_SKILL_TYPE) &&
-				typeof message.details === "string"
-					? { ...message, content: message.details }
-					: message,
-			),
+			messages: messages.flatMap((message, index) => {
+				if (message.role !== "custom" || !isLearnedEvidence(message.customType)) return [message];
+				if (!prepared || typeof message.details !== "string") return [];
+				const allowed =
+					index === approvedIndex ||
+					(message.customType === RECALLED_OUTCOME_TYPE
+						? prepared.alreadyRecalled(message.details)
+						: prepared.alreadyAppliedSkill(message.details));
+				return allowed ? [{ ...message, content: message.details }] : [];
+			}),
 		};
 	}
 
@@ -287,34 +304,29 @@ export class TurnLifecycle {
 		const userId = lastUserTurnId(branch);
 		if (!userId) throw new Error("The user message could not be recorded.");
 
-		const evidence = protectedHistoryIds(branch);
+		const { recall, skill } = this.prepared ?? {};
 		let approvedNewEvidence: string | undefined;
-		if (evidence.length > 0 || this.prepared?.recall || this.prepared?.skill) {
+		if (skill || recall) {
+			const approved = branch.findLast(
+				(entry) =>
+					entry.type === "custom_message" &&
+					entry.customType === (skill ? APPLIED_SKILL_TYPE : RECALLED_OUTCOME_TYPE) &&
+					entry.parentId === userId &&
+					entry.details === (skill ?? recall),
+			);
+			if (!approved) throw new Error(CONSENT_REQUIRED_MESSAGE);
+			approvedNewEvidence = approved.id;
+		}
+		const evidence = protectedHistoryIds(
+			this.session.buildSessionProjection().entries,
+			this.canReplayEvidence,
+			approvedNewEvidence,
+		);
+		if (evidence.length > 0 || approvedNewEvidence || this.prepared?.history.length) {
 			if (!this.prepared || this.prepared.recipient !== recipientFor(model)) {
 				throw new Error(CONSENT_REQUIRED_MESSAGE);
 			}
-			const { recall, skill, history } = this.prepared;
-			if (skill) {
-				const applied = branch.findLast(
-					(entry) =>
-						entry.type === "custom_message" &&
-						entry.customType === APPLIED_SKILL_TYPE &&
-						entry.parentId === userId &&
-						entry.details === skill,
-				);
-				if (!applied) throw new Error(CONSENT_REQUIRED_MESSAGE);
-				approvedNewEvidence = applied.id;
-			} else if (recall) {
-				const recalled = branch.findLast(
-					(entry) =>
-						entry.type === "custom_message" &&
-						entry.customType === RECALLED_OUTCOME_TYPE &&
-						entry.parentId === userId &&
-						entry.details === recall,
-				);
-				if (!recalled) throw new Error(CONSENT_REQUIRED_MESSAGE);
-				approvedNewEvidence = recalled.id;
-			}
+			const { history } = this.prepared;
 			const approved = approvedNewEvidence ? [...history, approvedNewEvidence] : history;
 			if (evidence.length !== approved.length || evidence.some((id, index) => id !== approved[index])) {
 				throw new Error(CONSENT_REQUIRED_MESSAGE);
@@ -364,6 +376,7 @@ export class TurnLifecycle {
 			this.answerId = undefined;
 			this.succeeded = false;
 			this.prepared = undefined;
+			this.canReplayEvidence = undefined;
 		}
 	}
 
