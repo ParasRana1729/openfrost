@@ -77,12 +77,14 @@ import {
 	type CompatibilityRequestConfig,
 	composeModelProvider,
 	configuredRequestAuthStatus,
+	hasDisabledModelHeaders,
 	type ProviderConfigInput,
 	resolveCompatibilityRequestConfig,
 	resolveConfiguredModelHeaders,
 	validateExtensionProvider,
 } from "./provider-composer.ts";
 import { withPersonalizedCatalog, withRemoteCatalog } from "./remote-catalog-provider.ts";
+import { isConfigCommandsEnabled } from "./resolve-config-value.ts";
 import { RuntimeCredentials } from "./runtime-credentials.ts";
 import {
 	createVirtualModel,
@@ -336,8 +338,26 @@ export class ModelRuntime implements Models {
 		this.snapshot = {
 			...this.snapshot,
 			all,
-			available: all.filter((model) => this.snapshot.configuredProviders.has(model.provider)),
+			available: this.provisionalAvailableModels(all, this.snapshot.configuredProviders),
 		};
+	}
+
+	private provisionalAvailableModels(
+		models: readonly Model<Api>[],
+		configuredProviders: ReadonlySet<string>,
+	): Model<Api>[] {
+		const commandsEnabled = isConfigCommandsEnabled();
+		// Provider-level auth is cached here. A disabled model header can still rule out a model.
+		return models.filter(
+			(model) =>
+				configuredProviders.has(model.provider) &&
+				(commandsEnabled ||
+					!hasDisabledModelHeaders(
+						model,
+						this.config.getProvider(model.provider),
+						this.extensionProviders.get(model.provider),
+					)),
+		);
 	}
 
 	private async runAvailabilityRefresh(seq: number, errorSeq: number, signal: AbortSignal): Promise<void> {
@@ -974,7 +994,7 @@ export class ModelRuntime implements Models {
 			...this.snapshot,
 			auth,
 			configuredProviders,
-			available: this.snapshot.all.filter((model) => configuredProviders.has(model.provider)),
+			available: this.provisionalAvailableModels(this.snapshot.all, configuredProviders),
 		};
 	}
 

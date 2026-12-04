@@ -1,7 +1,8 @@
 # OpenFrost
 
-OpenFrost is a personal terminal agent for work across your projects. It builds
-on [Pi v1.7.0](https://github.com/earendil-works/pi/tree/fb0fe823539f6d04850f6e34748c01f01f212e1f).
+OpenFrost is an independent personal terminal agent for work across your
+projects. Its codebase started from
+[Pi v1.7.0](https://github.com/earendil-works/pi/tree/fb0fe823539f6d04850f6e34748c01f01f212e1f).
 
 ## Core preview
 
@@ -10,6 +11,8 @@ Run `openfrost-preview` from your project directory and choose a configured
 model with `/model`.
 
 - Ask a question or follow up in the composer. Press Escape to cancel a response.
+- When an earlier verified result matches, choose whether to share it with
+  the selected model.
 - Use `/resume` to reopen a project session or `openfrost-preview --continue`
   to reopen the latest one.
 
