@@ -6,33 +6,31 @@ import { SessionManager } from "../src/core/session-manager.ts";
 import { registerExperience } from "../src/openfrost/experience.ts";
 import { userMsg } from "./utilities.ts";
 
-test("explicit source lookup follows a saved outcome across session branches", async () => {
+test("accepts a plain prompt without attachment or outcome commands", async () => {
 	const session = SessionManager.inMemory();
-	const root = session.appendMessage(userMsg("Start"));
-	const turnId = session.appendMessage(userMsg("Read the build log"));
-	session.appendCustomEntry("openfrost.turn-start.v1", {
-		turnId,
-		source: { label: "build.log", sha256: "fixture-hash", text: "The exact excerpt." },
-	});
-	session.appendCustomEntry("openfrost.verified-outcome.v1", { turnId, text: "Verified" });
-	session.branch(root);
-	session.appendMessage(userMsg("Take another path"));
-
+	let dispatch: ReturnType<typeof registerExperience> | undefined;
 	const extension = await loadExtensionFromFactory(
 		(pi) => {
-			registerExperience(pi, session, () => {});
+			dispatch = registerExperience(pi, session, () => {});
 		},
 		process.cwd(),
 		createEventBus(),
 		createExtensionRuntime(),
 	);
-	const command = extension.commands.get("sources")!;
-	const ui = { editor: vi.fn(), notify: vi.fn() };
-	const context = { ui } as unknown as Parameters<typeof command.handler>[1];
-	await command.handler("", context);
-	expect(ui.editor).not.toHaveBeenCalled();
-	await command.handler(turnId, context);
-	expect(ui.editor).toHaveBeenCalledWith("build.log [sha256 fixture-hash]", "The exact excerpt.");
+	expect([...extension.commands.keys()]).toEqual(["archive"]);
+	const model = getModel("anthropic", "claude-sonnet-4-5");
+	const ui = { confirm: vi.fn(), setStatus: vi.fn() };
+	const context = { ui, model, modelRegistry: { hasConfiguredAuth: () => true }, isIdle: () => true };
+	const input = extension.handlers.get("input")![0];
+	const text = "Explain the build failure";
+	expect(await input({ text }, context)).toBeUndefined();
+	expect(ui.confirm).not.toHaveBeenCalled();
+	const turnId = session.appendMessage(userMsg(text));
+	expect(() => dispatch!(model)).not.toThrow();
+	expect(session.getEntries().at(-1)).toMatchObject({
+		customType: "openfrost.turn-start.v1",
+		data: { turnId, provider: model.provider, model: model.id },
+	});
 });
 
 test("blocks restored evidence without start metadata and rechecks the effective endpoint", async () => {

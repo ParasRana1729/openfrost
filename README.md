@@ -9,14 +9,13 @@ Build and install the preview using the [setup guide](docs/openfrost-core-previe
 Run `openfrost-preview` from your project directory and choose a configured
 model with `/model`.
 
-- Attach a text file with `/attach` and review the consent prompt before sharing it.
-- Record a verified result with `/outcome` and open its evidence with `/sources`.
-- Press Escape to cancel an active response. Use `openfrost-preview --continue`
-  to reopen the latest session for the project.
+- Ask a question or follow up in the composer. Press Escape to cancel a response.
+- Use `/resume` to reopen a project session or `openfrost-preview --continue`
+  to reopen the latest one.
 
-The preview stores sessions in `~/.openfrost-preview`. Core release-candidate
-verification and the real-work pilot are still open. Project recall and skill
-learning follow core acceptance. [Product requirements](PRD.md) · [Implementation progress](progress.md)
+The preview stores sessions in `~/.openfrost-preview`. The founder accepted
+the core for learning-layer development. Production-readiness checks remain
+open. [Product requirements](PRD.md) · [Implementation progress](progress.md)
 
 ## Development
 

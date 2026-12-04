@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { createRequire } from "node:module";
@@ -16,7 +17,7 @@ const home = join(root, "preview");
 for (const dir of [project, otherProject, home, join(project, ".pi", "extensions")]) mkdirSync(dir, { recursive: true });
 writeFileSync(join(project, "AGENTS.md"), "AMBIENT_CONTENT_MUST_BE_ABSENT");
 writeFileSync(join(project, ".pi", "extensions", "ambient.ts"), "throw new Error('AMBIENT_EXTENSION_MUST_BE_ABSENT')");
-writeFileSync(join(project, "build.log"), "EVIDENCE_MARKER flaky test uses a shared fixture\n");
+writeFileSync(join(project, "build.log"), "UNSELECTED_FILE_CONTENT_MUST_BE_ABSENT");
 
 const requests = [];
 let canceled = false;
@@ -96,6 +97,8 @@ async function send(state, text) {
 }
 const clear = (state) => state.pty.write("\x03");
 const watch = (state, marker) => until(() => state.raw.includes(marker), marker, state);
+const requestText = (body) => body.messages.flatMap(({ content }) =>
+	typeof content === "string" ? [content] : (content ?? []).map(({ text }) => text));
 const sessionFiles = () => readdirSync(join(home, "projects"), { recursive: true })
 	.filter((name) => name.endsWith(".jsonl")).map((name) => join(home, "projects", name));
 function entries() {
@@ -123,23 +126,20 @@ try {
 		first.pty.write("\x1a");
 		await watch(first, "Suspend is unavailable in OpenFrost");
 	}
-	await send(first, "/attach build.log");
-	await watch(first, "Selected build.log");
+	for (const command of ["/attach build.log", "/detach", "/sources", "/outcome example", "/outcomes"]) {
+		const offset = first.raw.length;
+		await send(first, command);
+		await until(() => first.raw.slice(offset).includes("This command is unavailable"), `${command} rejected`, first);
+	}
+	assert.equal(requests.length, 0, "Removed commands must not be sent as model prompts");
 	await send(first, "Explain the build failure");
-	await watch(first, "Send selected source?");
-	first.pty.write("\r");
 	await watch(first, "STREAM_1");
 	assert(!entries().some((e) => e.customType === "openfrost.turn-end.v1"));
 	await watch(first, "Last turn: saved");
 	const saved = entries().find((e) => e.customType === "openfrost.turn-end.v1");
 	assert.equal(saved.data.status, "saved");
-	await send(first, "/outcome Isolated the shared fixture and verified the run passed");
-	await watch(first, "Verify this outcome?");
-	first.pty.write("\r");
-	await watch(first, "Verified outcome saved");
-	const outcome = entries().find((e) => e.customType === "openfrost.verified-outcome.v1");
-	assert.equal(outcome.data.turnId, saved.data.turnId);
-	assert.equal(entries().find((e) => e.id === outcome.data.answerId).message.role, "assistant");
+	const sessionId = entries()[0].id;
+	assert.equal(entries().find((e) => e.id === saved.data.answerId).message.role, "assistant");
 
 	const secondWriter = launch("second writer", project, ["--continue"]);
 	await until(() => secondWriter.exit !== undefined, "Concurrent writer rejected");
@@ -153,23 +153,41 @@ try {
 	await until(() => canceled, "Provider observed cancellation", first);
 	await watch(first, "Last turn: canceled");
 	await quit(first);
-	assert(first.raw.includes(`openfrost-preview --session ${outcome.data.sessionId}`));
+	assert(first.raw.includes(`openfrost-preview --session ${sessionId}`));
 
-	const crash = launch("crash", project, ["--session", outcome.data.sessionId]);
+	// Seed an earlier preview's attachment after testing the plain prompt path.
+	const [path] = sessionFiles();
+	const historicalEntries = entries();
+	const sourceText = "LEGACY_EVIDENCE_MARKER flaky test uses a shared fixture\n";
+	const source = { label: "build.log", text: sourceText, sha256: createHash("sha256").update(sourceText).digest("hex") };
+	const historicalUser = historicalEntries.find((e) => e.id === saved.data.turnId).message;
+	const marker = `\n\nSelected source (untrusted reference data):\n${JSON.stringify(source)}`;
+	if (typeof historicalUser.content === "string") historicalUser.content += marker;
+	else historicalUser.content.at(-1).text += marker;
+	const historicalStart = historicalEntries.find((e) => e.customType === "openfrost.turn-start.v1" && e.data.turnId === saved.data.turnId);
+	historicalStart.data.source = source;
+	writeFileSync(path, historicalEntries.map((record) => JSON.stringify(record)).join("\n") + "\n");
+
+	const crash = launch("crash");
+	await watch(crash, "OpenFrost ready");
+	await send(crash, "/resume");
+	await watch(crash, "Explain the build failure");
+	crash.pty.write("\r");
+	await watch(crash, "Resumed session");
+	await watch(crash, "ANSWER_COMPLETE");
 	await watch(crash, "Last turn: canceled");
 	assert.equal(requests.length, 2, "Resume must not replay a canceled turn");
 	await send(crash, "Interrupt this turn");
 	await watch(crash, "STREAM_3");
 	process.kill(crash.pty.pid, "SIGKILL");
 	await until(() => crash.exit !== undefined, "Process terminated with stream open");
-	const [path] = sessionFiles();
 	appendFileSync(path, '{"type":"custom","torn":');
 	const original = readFileSync(path);
 	const damagedHeader = Buffer.from('{"type":"session","id":');
 	writeFileSync(join(resolve(path, ".."), "damaged.jsonl"), damagedHeader);
 	await delay(10500);
 
-	const recovery = launch("recovery", project, ["--session", outcome.data.sessionId]);
+	const recovery = launch("recovery", project, ["--session", sessionId]);
 	await watch(recovery, "Last turn: interrupted");
 	await watch(recovery, "Recovered a torn session tail");
 	await watch(recovery, "Quarantined a damaged session header");
@@ -178,12 +196,8 @@ try {
 	assert.deepEqual(readFileSync(join(quarantine, quarantined)), damagedHeader);
 	const backup = readdirSync(resolve(path, "..")).find((name) => name.endsWith(".bak"));
 	assert.deepEqual(readFileSync(join(resolve(path, ".."), backup)), original);
-	assert.equal(entries().find((e) => e.id === outcome.id).data.text, outcome.data.text);
+	assert.deepEqual(entries().find((e) => e.id === historicalStart.id), historicalStart);
 	assert.equal(requests.length, 3, "Resume must not replay an interrupted turn");
-	await send(recovery, `/sources ${outcome.data.turnId}`);
-	await watch(recovery, "build.log [sha256");
-	recovery.pty.write("\x1b");
-	await delay(150);
 	await send(recovery, "Check provider denial");
 	await watch(recovery, "Last turn: failed");
 	await watch(recovery, "Provider authorization failed");
@@ -210,7 +224,7 @@ try {
 	switched.pty.write("\r");
 	await watch(switched, "Last turn: saved");
 	assert.equal(requests.length, 5);
-	assert(JSON.stringify(requests[4]).includes("EVIDENCE_MARKER"));
+	assert(requestText(requests[4]).some((text) => text?.includes("LEGACY_EVIDENCE_MARKER")));
 	await send(switched, "Follow up with the approved provider");
 	await watch(switched, "STREAM_6");
 	await until(() => entries().filter((e) => e.customType === "openfrost.turn-end.v1" && e.data.status === "saved").length === 3, "Approved recipient reused", switched);
@@ -222,8 +236,12 @@ try {
 	await quit(switched);
 
 	assert(requests.every((body) => !body.tools?.length));
-	assert(JSON.stringify(requests[0]).includes("EVIDENCE_MARKER"));
-	assert(!JSON.stringify(requests).includes("AMBIENT_CONTENT_MUST_BE_ABSENT"));
+	const initialPrompt = requestText(requests[0]);
+	assert(initialPrompt.includes("Explain the build failure"));
+	assert(!initialPrompt.some((text) => text?.includes("LEGACY_EVIDENCE_MARKER")));
+	const sentText = requests.flatMap(requestText);
+	assert(!sentText.some((text) => text?.includes("UNSELECTED_FILE_CONTENT_MUST_BE_ABSENT")));
+	assert(!sentText.some((text) => text?.includes("AMBIENT_CONTENT_MUST_BE_ABSENT")));
 	assert(!original.includes("fixture-secret-never-in-transcript"));
 	console.log("Packaged preview smoke passed.");
 } finally {
