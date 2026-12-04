@@ -54,6 +54,23 @@ disabled. Quit to release the project lock before opening another preview for
 the same project. Recovery preserves damaged headers in the project’s
 quarantine directory and keeps a backup of repaired tails.
 
+### Recall an earlier result
+
+Ask your question in a fresh session. If the project's active history contains
+a matching verified outcome, OpenFrost offers it along with its original
+session, turn, and source fingerprint. The dialog names the destination and
+offers to send the prompt with or without the recalled outcome. Escape keeps
+the draft.
+
+Recall uses verified outcomes already recorded in the project. It searches
+up to 256 recent active sessions within a read budget of 16 MiB.
+
+Use the displayed `/recall-source <session-id> <turn-id>` command to inspect
+the saved excerpt locally. The viewer displays control characters as escapes
+where they could affect terminal rendering. The approved model request includes
+the outcome and its provenance. Sessions containing recalled context ask before
+sharing that history with a different provider or endpoint.
+
 ## Verify the package
 
 Install the tarball into a clean temporary npm prefix and obtain
@@ -64,11 +81,19 @@ installed bundle. Both arguments are file system paths.
 node scripts/openfrost-preview-smoke.mjs <installed-openfrost-bundle-js> <node-pty-module-dir>
 ```
 
+Pass the previous installed bundle as a third argument to also verify that
+it can reopen the new session and continue without sharing recalled details.
+
 The smoke test uses a loopback fixture with no production credentials. It checks
 plain prompts, streamed output, the `/resume` picker, concurrent access,
 cancellation, process termination, torn-tail recovery, and project isolation.
 It also reopens a healthy session beside a damaged header and verifies consent
 when a session containing an earlier attachment changes providers.
+
+The L1 cases seed two projects with a shared symptom and conflicting fixes.
+The smoke verifies that each fresh session offers the correct outcome, opens
+the saved evidence, and excludes failed or interrupted attempts. It also
+verifies sending without recall and re-consent on a provider switch.
 
 ## Implementation checkpoint
 
@@ -198,3 +223,96 @@ The preview configures a 30-second HTTP timeout, then the interactive
 runtime reapplies the five-minute default. A repeat probe was still
 active at 40 seconds and canceled with Escape. Starting under an unwritable
 preview home exited with a raw `EACCES` diagnostic and needs recovery guidance.
+
+### Production checks after core acceptance
+
+The candidate was `2fd42a41b`, the same source tree as the `9515baaa3`
+merge of PR #72. Its local preview.3 tarball had SHA-256
+`ae4a523e2741c1e6d9241fc48055fa78c98c316bf3968efb0f03b90afc2e5578`.
+The reference host was Omarchy Linux x86_64, kernel `7.3.6-11-omarchy`,
+with an Intel Core i5-1240P and Node `26.13.1`.
+The PR's Windows CI passed the build, focused tests, and installed version
+check. [Windows CI run](https://github.com/ParasRana1729/openfrost/actions/runs/47285604699/job/144881440341)
+
+The installed candidate passed a live AMD Radeon Token Factory check in
+tmux `3.8` with `DeepSeek-V4-Flash` in a fresh preview home. A synthetic
+prompt streamed and saved the expected answer. A new process selected the
+session with `/resume`, showed the saved answer and status, and used that
+conversation in a live follow-up. Both invocations exited normally.
+
+The loopback fault matrix ran again against this candidate with 20 forced
+exits each at acceptance, mid-stream, before the final durable append,
+and after it. All 80 previously acknowledged turns survived. All 20
+post-commit turns reopened as saved. The other 60 reopened as interrupted
+and saved a distinct turn on explicit retry. Reopening sent zero provider
+requests. One injected `ENOSPC` and one injected `EROFS` at the final append
+displayed a save failure and preserved the prior answer.
+
+A same-prefix Linux trial installed preview.2 rebuilt from `4734e0244`,
+upgraded to the candidate, rolled back to preview.2, and reinstalled the
+candidate. Both versions reopened and added turns to one project session.
+The original attachment and verified outcome remained readable after
+rollback. The candidate asked for consent before sending the old attachment.
+Five submitted turns produced five loopback requests. Every reopen and
+terminal exit passed. The rebuilt preview.2 tarball had SHA-256
+`57cc3907cbc3115a8be7cbd4ec5b593fa6eeeffc98e22b2dfb5c5667fabc787f`.
+A separate Hydrogen High run passed the same round trip with both preview.3
+artifacts and verified terminal cleanup after quit and an invalid model launch.
+
+Hydrogen High also verified verbatim mixed Unicode and multiline input,
+editing during a 120×40 to 80×24 resize, composer focus after tmux scrollback,
+and legible status in ANSI-stripped output. The recovery probes reproduced
+both known issues. A stalled response was active at 35 seconds and closed
+on Escape. An unwritable preview home exited with raw `EACCES`.
+
+#### Linux PTY latency
+
+A Hydrogen High run compared the installed candidate with the published
+stock Pi v1.7.0 package. Both used the same loopback provider, a 120×40
+`xterm-256color` node-pty terminal, and CPU affinity `4,6`.
+
+| Measurement | Samples per build | OpenFrost p95 | Stock Pi p95 | Target |
+| --- | ---: | ---: | ---: | ---: |
+| Warm launch through the first visible input probe | 30 | 539.92 ms | 516.64 ms | ≤2,000 ms |
+| Keystroke to visible edit during a 60-second stream over 1,100 saved lines | 100 | 1.29 ms | 1.96 ms | ≤100 ms |
+| Escape to visible cancellation acknowledgment | 30 | 28.72 ms | 30.79 ms | ≤250 ms |
+
+Both builds submitted the exact 100-character draft and disconnected the
+provider on all 30 cancellations. The launch measurement includes a key
+sent immediately after the ready frame. PTY timings end at the emitted
+terminal frame. GUI compositor presentation and Windows terminal timings
+remain outside this run.
+
+#### Automated return-visit rehearsal
+
+Hydrogen High ran six visits across three fresh profiles with a loopback
+provider and populated project history. Each visit used the `/resume`
+picker to recover the saved answer and conversation.
+
+| Profile | Visit 1 | Visit 2 |
+| --- | --- | --- |
+| Build triage | Found a canceled SQLite triage session by keyword. | Found an interrupted cache-key session by navigation and saved a distinct retry. |
+| API authentication | Found a key-rotation session by its name and continued with its context. | Restored a canceled rate-limiter session and verified a live cancel and follow-up. |
+| Terminal input | Found a Unicode session and submitted a multiline follow-up after resize. | Recovered an interrupted resize investigation and verified project isolation. |
+
+All six visits recovered the intended answer and context. Reopening sent
+zero requests, no other project's sessions appeared, and each visit exited
+cleanly. The founder and invited-user pilot with real work remains open.
+
+#### Regression tests
+
+The workspace check and all 271 focused TUI tests passed. The broader
+coding-agent run passed 90 of 91 tests. The startup-input test failed
+because its mock mode lacks the constructor's `options` object. The same
+failure reproduced in preview.2. Adding the missing object in the scratch
+checkout passed all three tests in that file.
+
+#### Optional upstream experiment
+
+The Pi v1.8.0 rehearsal at `867444aa6` was exploratory. OpenFrost selects
+upstream changes on its own schedule. A standard merge in an isolated
+checkout reported unrelated histories because
+OpenFrost imported the Pi source tree into its existing default branch.
+Using the pinned v1.7.0 tree as the explicit merge base produced six
+conflicts in package manifests, lockfiles, the agent session runtime, and
+the session manager.
