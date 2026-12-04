@@ -2,7 +2,7 @@
 
 Status: in progress. The owner selected Linux PTY/tmux and Windows ConPTY for release verification. Public rollout depends on the outstanding compatibility checks and ticket 04.
 
-- [ ] On each advertised combination verify clean install, live turn, resume, upgrade, downgrade, terminal recovery, response targets and applicable integrity and context checks. Include a second OS family before claiming portability.
+- [x] On the selected Linux PTY/tmux and Windows ConPTY combinations, verify clean install, live turn, resume, upgrade, downgrade, terminal recovery, response targets and applicable integrity and context checks. The candidate and host for each run are recorded below.
 - [ ] Publish supported combinations and switching instructions, retain a known-good installer and rehearse rollback before switching the public default.
 - [ ] Record actual artifact and environment results. Keep public rollout pending until the release gates pass.
 
@@ -46,6 +46,6 @@ The same job runs the repeated crash and injected storage-fault matrix.
 See the [Windows switching and rollback instructions](../../../docs/openfrost-core-preview.md#switch-versions-or-roll-back-on-windows).
 
 The [Windows release rehearsal](../../../docs/openfrost-preview-verification.md#windows-release-rehearsal)
-records the main-branch smoke and local ConPTY results, artifact hashes and
-remaining release gates. A live turn and `/resume` follow-up on a trusted
-Windows session with a configured provider are still required.
+records the main-branch smoke and local ConPTY results and artifact hashes.
+The installed Windows rebuild also saved a live Qwen answer, reopened it with
+`/resume` without a request, and used the restored context in a saved follow-up.

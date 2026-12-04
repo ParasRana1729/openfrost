@@ -164,14 +164,24 @@ All three targets passed. The loopback stream ran for 60.05 seconds after
 observed all 30 canceled requests disconnect. Timings end at the ConPTY frame,
 not the desktop compositor.
 
-**Live provider: pending.** This host had no configured preview model or
-provider credential available for the run. To finish [#79](https://github.com/ParasRana1729/openfrost/issues/79),
-use the recorded candidate in a clean prefix and fresh preview home on a
-trusted Windows machine. Ask the configured model to repeat a unique synthetic
-identifier, wait for `Last turn: saved`, and `/quit`. Relaunch in the same
-project, select the answer with `/resume`, then ask for the identifier without
-including it in the follow-up. Record the model, restored identifier and saved
-status of both turns; keep credentials out of the record.
+**Live provider: passed.** On the same Windows x64 host, the rebuilt tarball
+(SHA-256 `334749b6…8fa1`, application source committed in `dfd91b344`) was
+installed into a new npm prefix. The installed `openfrost-preview.cmd` ran
+under ConPTY in an empty project with a fresh preview home. Its `models.json`
+selected `local/qwen2.5-0.5b-instruct` over the OpenAI-compatible API.
+[llama.cpp b8159](https://github.com/ggml-org/llama.cpp/releases/tag/b8159)
+ran [Qwen2.5-0.5B-Instruct Q4_K_M](https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct-GGUF/tree/9217f5db79a29953eb74d5343926648285ec7e67)
+on the host CPU. Both answers came from model inference; no hosted credential
+was used.
+
+The first turn asked for a randomly generated identifier and saved the answer
+`FROST-9E4F95`. After `/quit`, a new process selected that conversation with
+`/resume`. Reopening displayed the saved turn and made zero inference requests.
+The follow-up asked “What was the identifier from our previous turn? Reply with
+just the identifier.” The outgoing history included the previous assistant
+answer. The model returned `FROST-9E4F95` again. The transcript contained two
+distinct saved turns in the same session; both processes exited normally.
+[Turn IDs, request counts and model checksum](verification/windows-conpty-79.txt)
 
 ## Production checks after core acceptance
 
