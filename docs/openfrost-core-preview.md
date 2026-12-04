@@ -88,7 +88,9 @@ node scripts/openfrost-preview-smoke.mjs <installed-openfrost-bundle-js> <node-p
 Pass the previous installed bundle as a third argument to also verify that it
 can reopen the new session and continue without sharing recalled details.
 
-The smoke test uses a loopback fixture with no production credentials. It checks
+The smoke test runs `core`, `recall`, and `recovery` in isolated preview homes
+with loopback providers. Pass `--scenario core`, `--scenario recall`, or
+`--scenario recovery` to run one scenario. The core scenario checks
 plain prompts, streamed output, the `/resume` picker, concurrent access,
 cancellation, process termination, torn-tail recovery, and project isolation. It
 also reopens a healthy session beside a damaged header and verifies consent when
@@ -98,6 +100,12 @@ The L1 cases seed two projects with a shared symptom and conflicting fixes. The
 smoke verifies that each fresh session offers the correct outcome, opens the
 saved evidence, and excludes failed or interrupted attempts. It also verifies
 sending without recall and re-consent on a provider switch.
+
+The recovery scenario withholds provider response headers and checks that
+OpenFrost times out after about 30 seconds, keeps the draft, and saves a new
+turn when you retry. It also verifies startup guidance for an unusable
+preview home. A permission check runs when the host enforces read-only
+directory permissions for the test process.
 
 ## Status and verification records
 

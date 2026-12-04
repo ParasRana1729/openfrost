@@ -146,12 +146,13 @@ terminal output and history. A refused connection showed retry guidance. An
 unreadable attachment and an attachment containing a terminal control sequence
 were rejected before dispatch.
 
-Two recovery cases remain open. A loopback endpoint that accepted the request
+Two recovery cases failed in this build. A loopback endpoint that accepted the request
 and withheld response headers was still active at 65 seconds. The preview
 configures a 30-second HTTP timeout, then the interactive runtime reapplies the
 five-minute default. A repeat probe was still active at 40 seconds and canceled
 with Escape. Starting under an unwritable preview home exited with a raw
-`EACCES` diagnostic and needs recovery guidance.
+`EACCES` diagnostic. The later packaged recovery scenario verified both fixes on
+Linux. [Recovery changes in PR #76](https://github.com/ParasRana1729/openfrost/pull/76)
 
 ## Earlier core preview checkpoints
 

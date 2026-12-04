@@ -1,65 +1,28 @@
-import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, realpathSync, renameSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import type { Api, Model } from "@earendil-works/pi-ai";
 import { Text } from "@earendil-works/pi-tui";
 import type { ExtensionAPI, ExtensionUIContext } from "../core/extensions/index.ts";
-import type { SessionEntry, SessionManager } from "../core/session-manager.ts";
+import type { SessionManager } from "../core/session-manager.ts";
+import { pathsEqual } from "../utils/paths.ts";
 import { findVerifiedOutcome, type RecalledOutcome, readVerifiedOutcome } from "./recall.ts";
+import {
+	CONSENT_REQUIRED_MESSAGE,
+	LEASE_LOST_MESSAGE,
+	LOCAL_RECALL_NOTICE,
+	lastTurnState,
+	RECALLED_OUTCOME_TYPE,
+	STORAGE_FAILED_MESSAGE,
+	TurnLifecycle,
+} from "./turn-lifecycle.ts";
 
-const START = "openfrost.turn-start.v1";
-const END = "openfrost.turn-end.v1";
-const SOURCE_MARKER = "\n\nSelected source (untrusted reference data):\n";
-const RECALL = "openfrost.recalled-outcome.v1";
-const LOCAL_RECALL_NOTICE = "A prior outcome was recalled from local project history.";
-const CONSENT_REQUIRED = "Evidence sharing was blocked. Retry to approve the current provider or start a new session.";
 const SHARE_RECALL = "Send with recalled outcome";
 const SKIP_RECALL = "Send without recalled outcome";
 const DISPLAY_OUTCOME_LIMIT = 600;
 
-type TurnStart = {
-	turnId: string;
-	provider: string;
-	model: string;
-	// Earlier previews stored the selected snapshot here on the recipient's approved turn.
-	source?: { label: string; text: string; sha256: string };
-	recipient?: string;
-	approvedSourceTurns?: string[];
-};
-type TurnEnd = { turnId: string; status: "saved" | "canceled" | "failed"; answerId?: string };
-
 function sessionStatus(session: SessionManager): string {
-	let status: TurnEnd["status"] | undefined;
-	let userId: string | undefined;
-	for (const entry of session.getBranch()) {
-		if (entry.type === "message" && entry.message.role === "user") {
-			userId = entry.id;
-			status = undefined;
-		}
-		if (entry.type === "custom" && entry.customType === END) {
-			const end = entry.data as TurnEnd;
-			if (end.turnId === userId) status = end.status;
-		}
-	}
-	return userId ? `Last turn: ${status ?? "interrupted"}` : "OpenFrost ready";
-}
-
-function recipientFor(model: Model<Api>): string {
-	return createHash("sha256").update(model.provider).update("\0").update(model.baseUrl).digest("hex");
-}
-
-function protectedEntries(branch: SessionEntry[]): string[] {
-	return branch.flatMap((entry) => {
-		if (entry.type === "custom_message" && entry.customType === RECALL) return [entry.id];
-		if (entry.type !== "message" || entry.message.role !== "user") return [];
-		const { content } = entry.message;
-		// A failed or interrupted request may have already saved the user message without a START entry.
-		const hasEvidence =
-			typeof content === "string"
-				? content.includes(SOURCE_MARKER)
-				: content.some((part) => part.type === "text" && part.text.includes(SOURCE_MARKER));
-		return hasEvidence ? [entry.id] : [];
-	});
+	const state = lastTurnState(session.getBranch());
+	return state ? `Last turn: ${state.status}` : "OpenFrost ready";
 }
 
 function formatRecall(outcome: RecalledOutcome): string {
@@ -86,25 +49,8 @@ export function registerExperience(
 	session: SessionManager,
 	assertLease: () => void,
 ): (model: Model<Api>) => void {
-	let running: TurnStart | undefined;
-	let answerId: string | undefined;
-	let succeeded = false;
-	let storageFailed = false;
-	let draft: string | undefined;
-	let consent:
-		| { recipient: string; history: string[]; newlyApproved: string[]; previousTurnId?: string; recall?: string }
-		| undefined;
-	let preparing = false;
+	const lifecycle = new TurnLifecycle(session, assertLease);
 	let turnUi: ExtensionUIContext | undefined;
-
-	function save(type: string, data: TurnStart | TurnEnd): void {
-		try {
-			session.appendCustomEntry(type, data);
-		} catch (error) {
-			storageFailed = true;
-			throw error;
-		}
-	}
 
 	pi.on("session_start", (_event, ctx) => {
 		ctx.ui.setStatus("openfrost", sessionStatus(session));
@@ -117,7 +63,7 @@ export function registerExperience(
 		}
 		if (!event.targetSessionFile) return;
 		try {
-			if (dirname(realpathSync(event.targetSessionFile)) === realpathSync(session.getSessionDir())) return;
+			if (pathsEqual(dirname(realpathSync(event.targetSessionFile)), realpathSync(session.getSessionDir()))) return;
 		} catch {
 			// The session may have been removed after the picker was opened.
 		}
@@ -164,18 +110,17 @@ export function registerExperience(
 			await ctx.ui.editor(`${label.replace(/[\p{Cc}\p{Cf}]/gu, "")} [sha256 ${sha256}]`, terminalEvidence(text));
 		},
 	});
-	pi.registerMessageRenderer(RECALL, (message) => {
+	pi.registerMessageRenderer(RECALLED_OUTCOME_TYPE, (message) => {
 		const text = typeof message.details === "string" ? message.details : LOCAL_RECALL_NOTICE;
 		return new Text(terminalEvidence(text), 1, 0);
 	});
 
 	pi.on("input", async (event, ctx) => {
-		if (storageFailed || preparing || !ctx.isIdle() || event.streamingBehavior) {
+		const gate = lifecycle.checkInputGate(ctx.isIdle(), Boolean(event.streamingBehavior));
+		if (gate.kind === "blocked") {
 			ctx.ui.setEditorText(event.text);
 			ctx.ui.notify(
-				storageFailed
-					? "Storage failed. Check disk space and reopen this session."
-					: "Wait for the current turn to settle.",
+				gate.reason === "storage-failed" ? STORAGE_FAILED_MESSAGE : "Wait for the current turn to settle.",
 				"warning",
 			);
 			return { action: "handled" };
@@ -185,30 +130,16 @@ export function registerExperience(
 			ctx.ui.notify("Configure a provider credential, then choose a model with /model.", "error");
 			return { action: "handled" };
 		}
-		consent = undefined;
-		draft = undefined;
+
 		const model = ctx.model;
-		const recipient = recipientFor(model);
-		const branch = session.getBranch();
-		const previousTurnId = branch.findLast((entry) => entry.type === "message" && entry.message.role === "user")?.id;
-		const history = protectedEntries(branch);
-		const previouslyApproved = new Set<string>();
-		for (const entry of branch) {
-			if (entry.type !== "custom" || entry.customType !== START) continue;
-			const start = entry.data as TurnStart;
-			if (start.recipient !== recipient) continue;
-			if (start.source) previouslyApproved.add(start.turnId);
-			for (const id of start.approvedSourceTurns ?? []) previouslyApproved.add(id);
-		}
-		const newlyApproved = history.filter((id) => !previouslyApproved.has(id));
-		preparing = true;
+		const preparation = lifecycle.beginPreparation(model);
 		let recall: string | undefined;
 		try {
 			const url = URL.parse(model.baseUrl);
 			const endpoint = url ? ` (${url.origin}${url.pathname})` : "";
 			const target = `${model.provider}/${model.id}${endpoint}`;
 			if (
-				newlyApproved.length > 0 &&
+				preparation.newlyApproved.length > 0 &&
 				!(await ctx.ui.confirm(
 					"Share session history?",
 					`This session contains previously attached or recalled evidence. Send the conversation to ${target}? Decline to keep the draft, or use /new to start a fresh session.`,
@@ -225,10 +156,7 @@ export function registerExperience(
 			);
 			if (outcome) {
 				const content = formatRecall(outcome);
-				const alreadyRecalled = branch.some(
-					(entry) => entry.type === "custom_message" && entry.customType === RECALL && entry.details === content,
-				);
-				if (!alreadyRecalled) {
+				if (!preparation.alreadyRecalled(content)) {
 					const choice = await ctx.ui.select(
 						`Share recalled outcome?\nSend to ${target}\n\n${content}`,
 						[SHARE_RECALL, SKIP_RECALL],
@@ -241,43 +169,26 @@ export function registerExperience(
 					if (choice === SHARE_RECALL) recall = content;
 				}
 			}
+			lifecycle.commitPreparation(preparation, event.text, recall);
+			turnUi = ctx.ui;
 		} catch {
 			ctx.ui.setEditorText(event.text);
-			ctx.ui.notify(CONSENT_REQUIRED, "warning");
+			ctx.ui.notify(CONSENT_REQUIRED_MESSAGE, "warning");
 			return { action: "handled" };
 		} finally {
-			preparing = false;
-		}
-		consent = { recipient, history, newlyApproved, previousTurnId, recall };
-		turnUi = ctx.ui;
-		draft = event.text;
-	});
-
-	pi.on("before_agent_start", (event) => {
-		if (event.messageType === "user" && consent?.recall) {
-			// Earlier previews replay content but do not know to ask before sharing recalled details.
-			return {
-				message: { customType: RECALL, content: LOCAL_RECALL_NOTICE, details: consent.recall, display: true },
-			};
+			lifecycle.endPreparation();
 		}
 	});
 
-	pi.on("context", (event) => {
-		if (!consent?.recall && !consent?.history.length) return;
-		return {
-			messages: event.messages.map((message) =>
-				message.role === "custom" && message.customType === RECALL && typeof message.details === "string"
-					? { ...message, content: message.details }
-					: message,
-			),
-		};
-	});
+	pi.on("before_agent_start", (event) => lifecycle.getBeforeAgentStartMessage(event.messageType));
+
+	pi.on("context", (event) => lifecycle.projectContext(event.messages));
 
 	pi.on("message_update", (_event, ctx) => ctx.ui.setStatus("openfrost", "Streaming"));
 	pi.on("message_end", (event) => {
 		if (event.message.role !== "assistant" || event.message.stopReason !== "error") return;
 		const error = event.message.errorMessage ?? "";
-		if (error === CONSENT_REQUIRED) {
+		if (error === CONSENT_REQUIRED_MESSAGE || error === STORAGE_FAILED_MESSAGE || error === LEASE_LOST_MESSAGE) {
 			return;
 		} else if (/\b(?:401|403)\b|no api key|unauthorized|invalid api key/i.test(error)) {
 			event.message.errorMessage = "Provider authorization failed. Check the configured credential and retry.";
@@ -292,76 +203,41 @@ export function registerExperience(
 	});
 	pi.on("turn_end", (event) => {
 		if (event.message.role !== "assistant") return;
-		answerId = event.messageEntryId;
-		succeeded = event.message.stopReason === "stop";
+		lifecycle.recordAssistantTurn(event.messageEntryId, event.message.stopReason === "stop");
 	});
 	pi.on("agent_settled", (event, ctx) => {
-		const status = event.aborted ? "canceled" : succeeded && running ? "saved" : "failed";
 		try {
-			if (storageFailed) return;
-			const latest = session
-				.getBranch()
-				.findLast((entry) => entry.type === "message" && entry.message.role === "user");
-			// A failed user-message append leaves the previous turn as the branch's last user message.
-			const turnId = running?.turnId ?? (consent && latest?.id !== consent.previousTurnId ? latest?.id : undefined);
-			if (turnId) save(END, { turnId, status, answerId });
-			if (status === "failed" && draft && !ctx.ui.getEditorText()) {
-				ctx.ui.setEditorText(draft);
+			const settlement = lifecycle.settle(event.aborted);
+			switch (settlement.kind) {
+				case "skipped-storage-failed":
+					return;
+				case "save-failed":
+					ctx.ui.setStatus("openfrost", "Save failed · reopen after checking storage");
+					return;
+				case "settled":
+					if (settlement.restoreDraft && !ctx.ui.getEditorText()) {
+						ctx.ui.setEditorText(settlement.restoreDraft);
+					}
+					if (settlement.turnId) {
+						ctx.ui.setStatus("openfrost", `Last turn: ${settlement.status}`);
+					}
 			}
-			if (turnId) ctx.ui.setStatus("openfrost", `Last turn: ${status}`);
-		} catch {
-			ctx.ui.setStatus("openfrost", "Save failed · reopen after checking storage");
 		} finally {
-			running = undefined;
-			answerId = undefined;
-			succeeded = false;
-			draft = undefined;
-			consent = undefined;
 			turnUi = undefined;
 		}
 	});
+
 	return (model) => {
-		assertLease();
-		if (storageFailed) throw new Error("Storage failed. Check disk space and reopen this session.");
-		const branch = session.getBranch();
-		const user = branch.findLast((entry) => entry.type === "message" && entry.message.role === "user");
-		if (!user) throw new Error("The user message could not be recorded.");
-		const evidence = protectedEntries(branch);
-		let approvedNewRecall: string | undefined;
-		if (evidence.length > 0 || consent?.recall) {
-			if (!consent || consent.recipient !== recipientFor(model)) throw new Error(CONSENT_REQUIRED);
-			const { recall, history } = consent;
-			if (recall) {
-				const recalled = branch.findLast(
-					(entry) =>
-						entry.type === "custom_message" &&
-						entry.customType === RECALL &&
-						entry.parentId === user.id &&
-						entry.details === recall,
-				);
-				if (!recalled) throw new Error(CONSENT_REQUIRED);
-				approvedNewRecall = recalled.id;
-			}
-			const approved = approvedNewRecall ? [...history, approvedNewRecall] : history;
-			if (evidence.length !== approved.length || evidence.some((id, i) => id !== approved[i])) {
-				throw new Error(CONSENT_REQUIRED);
-			}
-		}
-		if (running) return;
-		const newApprovals = consent?.newlyApproved ?? [];
-		const approvedSourceTurns = approvedNewRecall ? [...newApprovals, approvedNewRecall] : newApprovals;
-		running = {
-			turnId: user.id,
-			provider: model.provider,
-			model: model.id,
-			recipient: consent?.recipient,
-			approvedSourceTurns: approvedSourceTurns.length ? approvedSourceTurns : undefined,
-		};
+		const wasStorageFailed = lifecycle.isStorageFailed();
 		try {
-			save(START, running);
-			turnUi?.setStatus("openfrost", "Accepted · waiting for response");
+			const dispatch = lifecycle.authorizeDispatch(model);
+			if (dispatch.kind === "started") {
+				turnUi?.setStatus("openfrost", "Accepted · waiting for response");
+			}
 		} catch (error) {
-			turnUi?.setStatus("openfrost", "Save failed · reopen after checking storage");
+			if (!wasStorageFailed && lifecycle.isStorageFailed()) {
+				turnUi?.setStatus("openfrost", "Save failed · reopen after checking storage");
+			}
 			throw error;
 		}
 	};
