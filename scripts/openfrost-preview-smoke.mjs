@@ -20,9 +20,9 @@ import { setTimeout as delay } from "node:timers/promises";
 import { pathToFileURL } from "node:url";
 import { parseArgs, stripVTControlCharacters } from "node:util";
 
-const SCENARIOS = ["core", "recall", "skills", "recovery"];
+const SCENARIOS = ["core", "recall", "skills", "reuse", "recovery"];
 const USAGE =
-	"Usage: node scripts/openfrost-preview-smoke.mjs <installed-openfrost-bundle-js> <node-pty-module-dir> [prior-openfrost-bundle-js] [--scenario <core|recall|skills|recovery|all>]";
+	"Usage: node scripts/openfrost-preview-smoke.mjs <installed-openfrost-bundle-js> <node-pty-module-dir> [prior-openfrost-bundle-js] [--scenario <core|recall|skills|reuse|recovery|all>]";
 const ENV_ALLOWLIST =
 	/^(SystemRoot|SystemDrive|windir|ComSpec|PATH|PATHEXT|TEMP|TMP|LOCALAPPDATA|APPDATA|USERPROFILE|HOME)$/i;
 const SECRET = "fixture-secret-never-in-transcript";
@@ -1852,6 +1852,461 @@ async function runSkillsScenario(spawnPty, entry) {
 	});
 }
 
+async function runReuseScenario(spawnPty, entry, priorEntry) {
+	await withScenario("reuse", spawnPty, entry, async ({ root, home, launch, writeModels, cleanups }) => {
+		const provider = await startProvider(async ({ res, turn }) => {
+			await sendStreamResponse(res, turn);
+		});
+		cleanups.push(provider.close);
+		writeModels(provider.modelsConfig);
+		const { requests, fixtureProvider } = provider;
+
+		const alphaDir = join(root, "alpha");
+		const betaDir = join(root, "beta");
+
+		const alphaOutcome1 = {
+			seedPrompt: "Investigate ERR_POOL_EXHAUSTED in worker pool",
+			sourceLabel: "worker.log",
+			sourceText: "ERR_POOL_EXHAUSTED alpha/pool.ts:42 leaked test handle\n",
+			outcomeText: "ALPHA_SKILL_FIX: Close leaked test handles in afterEach.",
+			failedPrompt: "Investigate ERR_POOL_EXHAUSTED failed attempt",
+			failedSourceText: "ERR_POOL_EXHAUSTED alpha/failed.ts:9\n",
+			failedDecoyFix: "ALPHA_FAILED_DECOY_FIX",
+			interruptedPrompt: "Investigate ERR_POOL_EXHAUSTED interrupted attempt",
+			interruptedSourceText: "ERR_POOL_EXHAUSTED alpha/interrupted.ts:12\n",
+			interruptedDecoyFix: "ALPHA_INTERRUPTED_DECOY_FIX",
+		};
+		const alphaOutcome2 = {
+			seedPrompt: "Investigate ERR_DECLINE_TARGET in cache layer",
+			sourceLabel: "cache.log",
+			sourceText: "ERR_DECLINE_TARGET cache/store.ts:10 stale entry\n",
+			outcomeText: "DECLINE_TARGET_FIX: Flush stale cache entries.",
+		};
+		const betaOutcome = {
+			seedPrompt: "Investigate ERR_POOL_EXHAUSTED in worker pool",
+			sourceLabel: "worker.log",
+			sourceText: "ERR_POOL_EXHAUSTED beta/pool.ts:17 pool size cap\n",
+			outcomeText: "BETA_REUSE_FIX: Increase beta worker pool limit to 16.",
+			failedPrompt: "Beta failed",
+			failedSourceText: "ERR_POOL_EXHAUSTED beta/failed.ts:4\n",
+			failedDecoyFix: "BETA_FAILED_DECOY",
+			interruptedPrompt: "Beta interrupted",
+			interruptedSourceText: "ERR_POOL_EXHAUSTED beta/interrupted.ts:5\n",
+			interruptedDecoyFix: "BETA_INTERRUPTED_DECOY",
+		};
+
+		const data1 = await seedL1Project({ home, launch }, "alpha-1", alphaDir, alphaOutcome1);
+		writeFileSync(join(alphaDir, "AGENTS.md"), "AMBIENT_CONTENT_MUST_BE_ABSENT");
+		writeFileSync(join(alphaDir, "unselected.log"), "UNSELECTED_FILE_CONTENT_MUST_BE_ABSENT");
+
+		const existingAlphaFiles = new Set(projectSessions(home, alphaDir));
+		const seed2 = launch("alpha-2 seed", alphaDir);
+		await watch(seed2, "OpenFrost ready");
+		await send(seed2, alphaOutcome2.seedPrompt);
+		await watch(seed2, "Last turn: saved");
+		await quit(seed2);
+
+		const [session2File] = projectSessions(home, alphaDir).filter((file) => !existingAlphaFiles.has(file));
+		assert(session2File, "Expected second seeded session file in alpha");
+		const records2 = readEntries(session2File);
+		const header2 = records2[0];
+		const end2 = records2.find((entry) => entry.type === "custom" && entry.customType === "openfrost.turn-end.v1");
+		const start2 = records2.find(
+			(entry) => entry.type === "custom" && entry.customType === "openfrost.turn-start.v1" && entry.data.turnId === end2.data.turnId,
+		);
+		const user2 = records2.find((entry) => entry.type === "message" && entry.id === end2.data.turnId);
+		const source2 = {
+			label: alphaOutcome2.sourceLabel,
+			text: alphaOutcome2.sourceText,
+			sha256: sha256Hex(alphaOutcome2.sourceText),
+		};
+		const marker2 = `\n\nSelected source (untrusted reference data):\n${JSON.stringify(source2)}`;
+		if (typeof user2.message.content === "string") user2.message.content += marker2;
+		else user2.message.content.at(-1).text += marker2;
+		start2.data.source = source2;
+		const alphaPid = projectIdFor(alphaDir);
+		records2.push({
+			type: "custom",
+			customType: "openfrost.verified-outcome.v1",
+			data: {
+				projectId: alphaPid,
+				sessionId: header2.id,
+				turnId: end2.data.turnId,
+				answerId: end2.data.answerId,
+				sourceSha256: source2.sha256,
+				text: alphaOutcome2.outcomeText,
+			},
+			id: randomUUID().slice(0, 8),
+			parentId: records2.at(-1).id,
+			timestamp: new Date().toISOString(),
+		});
+		writeFileSync(session2File, `${records2.map((record) => JSON.stringify(record)).join("\n")}\n`);
+
+		const betaData = await seedL1Project({ home, launch }, "beta", betaDir, betaOutcome);
+		writeFileSync(join(betaDir, "AGENTS.md"), "AMBIENT_CONTENT_MUST_BE_ABSENT");
+		const betaPid = projectIdFor(betaDir);
+
+		const skillId1 = sha256Hex(`${alphaPid}\0${data1.sessionId}\0${data1.turnId}`).slice(0, 16);
+		const skillId2 = sha256Hex(`${alphaPid}\0${header2.id}\0${end2.data.turnId}`).slice(0, 16);
+		const betaSkillId = sha256Hex(`${betaPid}\0${betaData.sessionId}\0${betaData.turnId}`).slice(0, 16);
+		const alphaStoreFile = join(home, "projects", alphaPid, "skills.json");
+		const readAlphaStore = () => JSON.parse(readFileSync(alphaStoreFile, "utf8"));
+
+		// Review alpha: approve skill 1 and decline skill 2.
+		const reviewAlpha = launch("alpha review for reuse", alphaDir);
+		await watch(reviewAlpha, "2 skill drafts (/skills)");
+		await send(reviewAlpha, `/skills ${skillId1}`);
+		await watch(reviewAlpha, "Approve draft");
+		const approveOffset = reviewAlpha.raw.length;
+		reviewAlpha.pty.write("\r");
+		await until(() => stripAnsi(reviewAlpha.raw.slice(approveOffset)).includes("Approved skill"), "Alpha skill 1 approved", reviewAlpha);
+		await send(reviewAlpha, `/skills ${skillId2}`);
+		const skill2Offset = reviewAlpha.raw.length;
+		await until(() => stripAnsi(reviewAlpha.raw.slice(skill2Offset)).includes("Decline draft"), "Alpha skill 2 menu opened", reviewAlpha);
+		const moveDeclineOffset = reviewAlpha.raw.length;
+		reviewAlpha.pty.write("\x1b[B");
+		await until(() => stripAnsi(reviewAlpha.raw.slice(moveDeclineOffset)).includes("→ Decline draft"), "Selected decline draft", reviewAlpha);
+		const declineOffset = reviewAlpha.raw.length;
+		reviewAlpha.pty.write("\r");
+		await until(() => stripAnsi(reviewAlpha.raw.slice(declineOffset)).includes("Declined draft"), "Alpha skill 2 declined", reviewAlpha);
+		await quit(reviewAlpha);
+
+		// Review beta: approve beta skill.
+		const reviewBeta = launch("beta review for reuse", betaDir);
+		await watch(reviewBeta, "1 skill draft (/skills)");
+		await send(reviewBeta, `/skills ${betaSkillId}`);
+		await watch(reviewBeta, "Approve draft");
+		const betaApproveOffset = reviewBeta.raw.length;
+		reviewBeta.pty.write("\r");
+		await until(() => stripAnsi(reviewBeta.raw.slice(betaApproveOffset)).includes("Approved skill"), "Beta skill approved", reviewBeta);
+		await quit(reviewBeta);
+
+		// 1. Fresh alpha session: declined draft never guides as a skill (raw L1 outcome still requires explicit L1 consent); approved v1 discloses version before dispatch; Escape keeps draft; Send without skill sends plain prompt.
+		let reqCount = requests.length;
+		const reuse1 = launch("alpha reuse disclosure and skip", alphaDir);
+		await watch(reuse1, "1 approved skill (/skills)");
+		assert.equal(requests.length, reqCount, "Launch must send zero requests");
+
+		const declinedPromptOffset = reuse1.raw.length;
+		await send(reuse1, "Why does ERR_DECLINE_TARGET happen in cache layer?");
+		await until(
+			() => stripAnsi(reuse1.raw.slice(declinedPromptOffset)).includes("Send without recalled outcome"),
+			"Declined skill draft falls back only to explicit L1 recall consent",
+			reuse1,
+		);
+		assert(!stripAnsi(reuse1.raw.slice(declinedPromptOffset)).includes("Use approved project skill?"));
+		assert(!stripAnsi(reuse1.raw.slice(declinedPromptOffset)).includes("Send with skill"));
+		assert.equal(requests.length, reqCount, "L1 recall prompt must send zero requests before consent");
+		const declinedSelectOffset = reuse1.raw.length;
+		reuse1.pty.write("\x1b[B");
+		await until(
+			() => stripAnsi(reuse1.raw.slice(declinedSelectOffset)).includes("→ Send without recalled outcome"),
+			"Selected send without recalled outcome for declined skill's outcome",
+			reuse1,
+		);
+		const declinedSaveOffset = reuse1.raw.length;
+		reuse1.pty.write("\r");
+		await until(() => reuse1.raw.slice(declinedSaveOffset).includes("Last turn: saved"), "Declined draft turn saved without recall", reuse1);
+		assert.equal(requests.length, reqCount + 1);
+		const declinedPayload = requestText(requests.at(-1)).join("\n");
+		assertExcludesAll(
+			declinedPayload,
+			[alphaOutcome2.outcomeText, alphaOutcome1.outcomeText, betaOutcome.outcomeText, skillId2],
+			"Declined draft excluded from request",
+		);
+
+		reqCount = requests.length;
+		const reusePrompt = "Why does ERR_POOL_EXHAUSTED happen in worker pool?";
+		await send(reuse1, reusePrompt);
+		await watch(reuse1, "Use approved project skill?");
+		await until(() => stripAnsi(reuse1.raw).includes("Send without skill"), "Skill v1 options rendered", reuse1);
+		const disclosureText = compactText(reuse1.raw);
+		assertContainsAll(
+			disclosureText,
+			[
+				"Send with skill v1",
+				"Send without skill",
+				"fixture/fixture-model",
+				fixtureProvider.baseUrl,
+				skillId1,
+				"(v1)",
+				"Prerequisites:",
+				"In canonical project workspace",
+				data1.sessionId,
+				data1.turnId,
+				data1.source.sha256.slice(0, 12),
+			],
+			"Alpha skill v1 disclosure",
+		);
+		assertExcludesAll(disclosureText, [betaOutcome.outcomeText, betaSkillId, SECRET], "Alpha disclosure isolation");
+
+		reuse1.pty.write("\x1b");
+		await delay(200);
+		assert.equal(requests.length, reqCount, "Escape on skill disclosure must send zero requests");
+		const reopenOffset = reuse1.raw.length;
+		reuse1.pty.write("\r");
+		await until(() => stripAnsi(reuse1.raw.slice(reopenOffset)).includes("Send without skill"), "Retained draft reopens skill disclosure", reuse1);
+
+		const skipSelectOffset = reuse1.raw.length;
+		reuse1.pty.write("\x1b[B");
+		await until(() => stripAnsi(reuse1.raw.slice(skipSelectOffset)).includes("→ Send without skill"), "Selected send without skill", reuse1);
+		const skipSaveOffset = reuse1.raw.length;
+		reuse1.pty.write("\r");
+		await until(() => reuse1.raw.slice(skipSaveOffset).includes("Last turn: saved"), "Send without skill saved", reuse1);
+		assert.equal(requests.length, reqCount + 1);
+		assertExcludesAll(
+			requestText(requests.at(-1)).join("\n"),
+			[alphaOutcome1.outcomeText, skillId1, data1.sessionId, data1.turnId],
+			"Send without skill excludes skill payload",
+		);
+		await quit(reuse1);
+
+		// 2. Fresh alpha session: approve sending skill v1 and inspect request & session persistence.
+		reqCount = requests.length;
+		const reuseApprove = launch("alpha reuse approve v1", alphaDir);
+		await watch(reuseApprove, "1 approved skill (/skills)");
+		await send(reuseApprove, reusePrompt);
+		await watch(reuseApprove, "Send with skill v1");
+		const v1SaveOffset = reuseApprove.raw.length;
+		reuseApprove.pty.write("\r");
+		await until(() => reuseApprove.raw.slice(v1SaveOffset).includes("Last turn: saved"), "Reuse with skill v1 saved", reuseApprove);
+		assert.equal(requests.length, reqCount + 1);
+		const v1Payload = requestText(requests.at(-1)).join("\n");
+		assertContainsAll(
+			v1Payload,
+			[reusePrompt, "(v1)", skillId1, alphaOutcome1.outcomeText, data1.sessionId, data1.turnId, data1.source.sha256],
+			"Skill v1 request payload",
+		);
+		assertExcludesAll(
+			v1Payload,
+			[
+				betaOutcome.outcomeText,
+				alphaOutcome2.outcomeText,
+				"CURRENT_DISK_FILE_MUST_NOT_REPLACE_SNAPSHOT",
+				"AMBIENT_CONTENT_MUST_BE_ABSENT",
+				"UNSELECTED_FILE_CONTENT_MUST_BE_ABSENT",
+			],
+			"Skill v1 payload exclusions",
+		);
+		const alphaReuseSessionId = readEntries(
+			projectSessions(home, alphaDir).find((file) => {
+				const entries = readEntries(file);
+				return entries.some((e) => e.type === "custom_message" && e.customType === "openfrost.applied-skill.v1");
+			}),
+		)[0].id;
+		assert.equal(readAlphaStore().skills.find((s) => s.skillId === skillId1)?.verifiedPrerequisites?.version, 1);
+		await quit(reuseApprove);
+
+		// 3. Beta project stays scoped to beta's own approved skill.
+		reqCount = requests.length;
+		const betaReuse = launch("beta reuse scope", betaDir);
+		await watch(betaReuse, "1 approved skill (/skills)");
+		await send(betaReuse, reusePrompt);
+		await watch(betaReuse, "Use approved project skill?");
+		await until(() => stripAnsi(betaReuse.raw).includes("Send without skill"), "Beta skill options rendered", betaReuse);
+		const betaDisclosure = compactText(betaReuse.raw);
+		assertContainsAll(betaDisclosure, [betaSkillId, "(v1)", betaOutcome.outcomeText], "Beta skill disclosure");
+		assertExcludesAll(betaDisclosure, [alphaOutcome1.outcomeText, skillId1, data1.sessionId], "Beta disclosure excludes alpha");
+		betaReuse.pty.write("\x1b");
+		await delay(150);
+		assert.equal(requests.length, reqCount);
+		clear(betaReuse);
+		await delay(50);
+		await quit(betaReuse);
+
+		// 4. Cross-provider replay consent for applied skill history + old-client rollback safety.
+		const crossProvider = launch("alpha skill cross-provider", alphaDir, [
+			"--session",
+			alphaReuseSessionId,
+			"--model",
+			"other/fixture-model",
+		]);
+		await watch(crossProvider, "Last turn: saved");
+		reqCount = requests.length;
+		await send(crossProvider, "Follow up on the applied skill");
+		await watch(crossProvider, "Share session history?");
+		crossProvider.pty.write("\x1b");
+		await delay(200);
+		assert.equal(requests.length, reqCount, "Declining cross-provider skill history must send zero requests");
+		const crossRetryOffset = crossProvider.raw.length;
+		crossProvider.pty.write("\r");
+		await until(() => crossProvider.raw.slice(crossRetryOffset).includes("Share session history?"), "Cross-provider prompt reopened", crossProvider);
+		crossProvider.pty.write("\r");
+		await until(() => crossProvider.raw.slice(crossRetryOffset).includes("Last turn: saved"), "Cross-provider follow-up saved", crossProvider);
+		assert.equal(requests.length, reqCount + 1);
+		assert(requestText(requests.at(-1)).some((part) => part.includes(alphaOutcome1.outcomeText)));
+		await quit(crossProvider);
+
+		if (priorEntry) {
+			const rollback = launch(
+				"alpha skill history after rollback",
+				alphaDir,
+				["--session", alphaReuseSessionId, "--model", "other/fixture-model"],
+				priorEntry,
+			);
+			await watch(rollback, "Last turn: saved");
+			reqCount = requests.length;
+			const rollbackOffset = rollback.raw.length;
+			await send(rollback, "Continue after rolling back");
+			await until(() => rollback.raw.slice(rollbackOffset).includes("Last turn: saved"), "Prior preview saved after reopening applied skill history", rollback);
+			assert.equal(requests.length, reqCount + 1);
+			const rollbackPayload = requestText(requests.at(-1)).join("\n");
+			assertContainsAll(rollbackPayload, ["An approved project skill was applied locally."], "Skill rollback placeholder");
+			assertExcludesAll(
+				rollbackPayload,
+				[alphaOutcome1.outcomeText, skillId1, data1.sessionId, data1.turnId, data1.source.sha256],
+				"Skill rollback exclusions",
+			);
+			await quit(rollback);
+		}
+
+		// 5. Unapproved v2 update leaves v1 active; approving v2 with changed prerequisites requires confirmation before reuse.
+		const updatedOutcomeText = "ALPHA_SKILL_FIX_V2: Close leaked handles and reset pool metrics.";
+		const actualSession1File = data1.originals[0][0];
+		const entries1 = readEntries(actualSession1File);
+		appendFileSync(
+			actualSession1File,
+			`${JSON.stringify({
+				type: "custom",
+				customType: "openfrost.verified-outcome.v1",
+				data: {
+					projectId: alphaPid,
+					sessionId: data1.sessionId,
+					turnId: data1.turnId,
+					answerId: data1.answerId,
+					sourceSha256: data1.source.sha256,
+					text: updatedOutcomeText,
+				},
+				id: randomUUID().slice(0, 8),
+				parentId: entries1.at(-1).id,
+				timestamp: new Date().toISOString(),
+			})}\n`,
+		);
+
+		const unapprovedV2 = launch("alpha unapproved v2 keeps v1 active", alphaDir);
+		await watch(unapprovedV2, "1 skill draft (/skills)");
+		await send(unapprovedV2, reusePrompt);
+		await watch(unapprovedV2, "Send with skill v1");
+		const unapprovedText = compactText(unapprovedV2.raw);
+		assertExcludesAll(unapprovedText, ["Send with skill v2", updatedOutcomeText], "Unapproved v2 must not be offered");
+		unapprovedV2.pty.write("\x1b");
+		await delay(150);
+		clear(unapprovedV2);
+		await delay(50);
+		await quit(unapprovedV2);
+
+		// Mutate the pending v2 proposal's prerequisites to simulate a prerequisite change, then approve v2 via /skills.
+		const storeWithProposal = readAlphaStore();
+		const targetSkill = storeWithProposal.skills.find((s) => s.skillId === skillId1);
+		assert(targetSkill?.pendingProposal);
+		targetSkill.pendingProposal.procedure.prerequisites.push("Node >= 22");
+		writeFileSync(alphaStoreFile, `${JSON.stringify(storeWithProposal, null, 2)}\n`);
+
+		const approveV2 = launch("alpha approve v2 with changed prerequisites", alphaDir);
+		await watch(approveV2, "1 skill draft (/skills)");
+		await send(approveV2, `/skills ${skillId1}`);
+		await watch(approveV2, "Approve update");
+		const v2ApproveOffset = approveV2.raw.length;
+		approveV2.pty.write("\r");
+		await until(() => stripAnsi(approveV2.raw.slice(v2ApproveOffset)).includes("(v2)"), "Alpha skill v2 approved", approveV2);
+		await quit(approveV2);
+
+		reqCount = requests.length;
+		const changedPrereq = launch("alpha confirm changed prerequisites", alphaDir);
+		await watch(changedPrereq, "1 approved skill (/skills)");
+		await send(changedPrereq, reusePrompt);
+		await watch(changedPrereq, "Send with skill v2");
+		assertContainsAll(
+			compactText(changedPrereq.raw),
+			["Changed prerequisites require confirmation before reuse.", "+ Prerequisites: Node >= 22"],
+			"Changed prerequisite notice in v2 disclosure",
+		);
+		const confirmOffset = changedPrereq.raw.length;
+		changedPrereq.pty.write("\r");
+		await until(() => stripAnsi(changedPrereq.raw.slice(confirmOffset)).includes("Confirm changed prerequisites?"), "Changed prerequisite confirmation shown", changedPrereq);
+		assertContainsAll(compactText(changedPrereq.raw.slice(confirmOffset)), ["+ Prerequisites: Node >= 22"], "Changed prerequisite diff in confirm");
+		changedPrereq.pty.write("\x1b");
+		await delay(200);
+		assert.equal(requests.length, reqCount, "Declining changed prerequisites must send zero requests");
+		assert.equal(readAlphaStore().skills.find((s) => s.skillId === skillId1)?.verifiedPrerequisites?.version, 1);
+
+		const acceptV2Offset = changedPrereq.raw.length;
+		changedPrereq.pty.write("\r");
+		await until(() => stripAnsi(changedPrereq.raw.slice(acceptV2Offset)).includes("Send with skill v2"), "Retained draft reopens v2 disclosure", changedPrereq);
+		const acceptV2ConfirmOffset = changedPrereq.raw.length;
+		changedPrereq.pty.write("\r");
+		await until(() => stripAnsi(changedPrereq.raw.slice(acceptV2ConfirmOffset)).includes("Confirm changed prerequisites?"), "Changed prerequisite confirm reopened", changedPrereq);
+		const acceptV2SaveOffset = changedPrereq.raw.length;
+		changedPrereq.pty.write("\r");
+		await until(() => changedPrereq.raw.slice(acceptV2SaveOffset).includes("Last turn: saved"), "Reuse with v2 saved after prerequisite confirmation", changedPrereq);
+		assert.equal(requests.length, reqCount + 1);
+		assertContainsAll(
+			requestText(requests.at(-1)).join("\n"),
+			["(v2)", updatedOutcomeText, "Node >= 22"],
+			"Skill v2 payload",
+		);
+		assert.equal(readAlphaStore().skills.find((s) => s.skillId === skillId1)?.verifiedPrerequisites?.version, 2);
+		await quit(changedPrereq);
+
+		// 6. Learning-disabled mode (--no-learning): verify screen, request, and behavior after reopening.
+		const storeBytesBeforeDisabled = readFileSync(alphaStoreFile);
+		reqCount = requests.length;
+		const disabled1 = launch("alpha learning disabled", alphaDir, ["--no-learning"]);
+		await watch(disabled1, "OpenFrost ready");
+		await watch(disabled1, "Learning disabled");
+		assert.equal(requests.length, reqCount);
+		assertExcludesAll(compactText(disabled1.raw), ["1 approved skill", "skill draft"], "Learning-disabled status bar");
+
+		const disabledTurnOffset = disabled1.raw.length;
+		await send(disabled1, reusePrompt);
+		await until(() => disabled1.raw.slice(disabledTurnOffset).includes("Last turn: saved"), "Learning-disabled turn saved", disabled1);
+		assert.equal(requests.length, reqCount + 1);
+		assertExcludesAll(
+			disabled1.raw.slice(disabledTurnOffset),
+			["Use approved project skill?", "Share recalled outcome?"],
+			"Learning-disabled skips disclosure",
+		);
+		assertExcludesAll(
+			requestText(requests.at(-1)).join("\n"),
+			[alphaOutcome1.outcomeText, updatedOutcomeText, skillId1, data1.sessionId],
+			"Learning-disabled request excludes skill and recall",
+		);
+		await quit(disabled1);
+		assert.deepEqual(readFileSync(alphaStoreFile), storeBytesBeforeDisabled, "--no-learning must not mutate skills.json");
+
+		// Reopen with --continue --no-learning: reopening sends 0 requests and follow-up stays learning-disabled.
+		const disabledContinue = launch("alpha reopen learning disabled", alphaDir, ["--continue", "--no-learning"]);
+		await watch(disabledContinue, "Last turn: saved");
+		await watch(disabledContinue, "Learning disabled");
+		assert.equal(requests.length, reqCount + 1, "Reopening with --no-learning must send zero requests");
+		const disabledFollowOffset = disabledContinue.raw.length;
+		await send(disabledContinue, "Follow up with learning still disabled");
+		await until(() => disabledContinue.raw.slice(disabledFollowOffset).includes("Last turn: saved"), "Learning-disabled follow-up saved", disabledContinue);
+		assert.equal(requests.length, reqCount + 2);
+		assertExcludesAll(
+			requestText(requests.at(-1)).join("\n"),
+			[alphaOutcome1.outcomeText, updatedOutcomeText, skillId1],
+			"Learning-disabled follow-up excludes skills",
+		);
+		await quit(disabledContinue);
+
+		// Reopening a fresh session without --no-learning restores approved skill v2 disclosure.
+		const reenabled = launch("alpha learning reenabled", alphaDir);
+		await watch(reenabled, "1 approved skill (/skills)");
+		await send(reenabled, reusePrompt);
+		await watch(reenabled, "Send with skill v2");
+		reenabled.pty.write("\x1b");
+		await delay(150);
+		clear(reenabled);
+		await delay(50);
+		await quit(reenabled);
+
+		provider.assertNoErrors();
+		assert(requests.every((body) => !body.tools?.length), "Normal turn tool permissions (no tools) must be preserved");
+		assert(!readFileSync(alphaStoreFile, "utf8").includes(SECRET));
+	});
+}
+
 async function main() {
 	const { entry, ptyModule, priorEntry, scenarios } = parseCli(process.argv.slice(2));
 	const { spawn } = createRequire(import.meta.url)(resolve(ptyModule));
@@ -1860,6 +2315,7 @@ async function main() {
 		if (scenario === "core") await runCoreScenario(spawn, entry);
 		else if (scenario === "recall") await runRecallScenario(spawn, entry, priorEntry);
 		else if (scenario === "skills") await runSkillsScenario(spawn, entry);
+		else if (scenario === "reuse") await runReuseScenario(spawn, entry, priorEntry);
 		else if (scenario === "recovery") await runRecoveryScenario(spawn, entry);
 	}
 
