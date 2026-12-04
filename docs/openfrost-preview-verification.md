@@ -12,6 +12,57 @@ production-readiness gates are tracked in [progress.md](../progress.md) against
 checks verified later Linux builds, core production gates, and L1 project
 recall.
 
+## OpenFrost 0.1.0 Linux release
+
+The candidate was built from `a80b84a6b` with the pinned Pi v1.7.0 model
+catalog. The SHA-256 of `openfrost-preview-0.1.0.tgz` was
+`f2587e30b65f5db3f0808f74ad2852eb3878ba9372cbb62a30ef0325f6e9337d`.
+The retained preview.2 tarball had SHA-256
+`57cc3907cbc3115a8be7cbd4ec5b593fa6eeeffc98e22b2dfb5c5667fabc787f`.
+Both installed into empty npm prefixes and reported their expected versions.
+The host ran Omarchy Linux x86_64, kernel `7.3.6-11-omarchy`, Node `26.13.1`,
+npm `12.2.3`, tmux `3.8`, and `node-pty@1.1.0` with a 120×40
+`xterm-256color` PTY. Automated tests used a loopback HTTP fixture. The
+workspace check, 88 focused preview tests, and 13 smoke harness tests passed.
+
+A live AMD Radeon Token Factory `DeepSeek-V4-Flash` turn saved a synthetic
+code word in a fresh preview home. A new tmux process reopened the session
+with `/resume` and saved a follow-up that returned the same code word.
+Both turns had distinct durable IDs. Terminal settings matched before and
+after exit. A separate tmux fixture preserved the Unicode draft during
+scrollback and a 120×40 to 80×24 resize and restored terminal settings after
+both quit and a handled startup failure.
+
+| PTY measurement | Samples | p95 | Target |
+| --- | ---: | ---: | ---: |
+| Warm launch to a visible edit | 30 | 450.70 ms | ≤2,000 ms |
+| Keystroke to visible edit | 100 | 5.48 ms | ≤100 ms |
+| Escape to visible cancellation | 30 | 34.29 ms | ≤250 ms |
+
+The fixture ran for 60.14 seconds over 1,100 saved lines, received all
+100 edits verbatim, and observed all 30 canceled requests close. The crash
+matrix passed 20/20 forced exits at each of acceptance, streaming, immediately
+before commit, and immediately after commit. Injected `ENOSPC` and `EROFS`
+also passed. Every acknowledged answer survived and reopening sent zero
+requests.
+
+Six automated return visits recovered the intended answer and context
+unaided. The visits covered a canceled SQLite triage, an interrupted cache
+investigation, API key rotation, a canceled rate-limit follow-up, Unicode
+search and multiline input during resize, and an interrupted resize
+investigation. All six exited cleanly with no wrong-project history or
+automatic provider requests on reopen.
+
+All nine installed smoke scenarios passed, including outcome recording and
+core and recovery with learning disabled. The recording test created an
+outcome through the terminal, checked its evidence and fingerprint after
+restart, confirmed zero provider requests during recording, and exercised
+duplicate refusal, failed writes, recall consent, drafting, reuse, and
+forgetting. Preview.2 reopened the same conversation and saved a follow-up
+without the v2 outcome in its provider request. Re-upgrade restored local
+evidence inspection. The same-prefix installer rehearsal made three explicit
+requests, saved three turns, and preserved the verified outcome and skill draft.
+
 ## L1 project recall verification
 
 The installed Linux L1 candidate passed the loopback test. Two fresh sessions
