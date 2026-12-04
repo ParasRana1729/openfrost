@@ -17,6 +17,7 @@ import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
+import { pathToFileURL } from "node:url";
 import { parseArgs, stripVTControlCharacters } from "node:util";
 
 const SCENARIOS = ["core", "recall", "recovery"];
@@ -190,7 +191,33 @@ function stallHeaders(res, onClose) {
 	res.on("close", () => onClose?.(res));
 }
 
-async function startProvider(handleRequest) {
+const PROBE_METHODS = new Set(["GET", "HEAD", "OPTIONS"]);
+
+function requestPathname(rawUrl) {
+	if (!rawUrl || rawUrl === "*") return rawUrl ?? "";
+	try {
+		return new URL(rawUrl, "http://127.0.0.1").pathname;
+	} catch {
+		return rawUrl;
+	}
+}
+
+export function isUnrelatedLoopbackProbe(req, rawBody) {
+	if (!PROBE_METHODS.has(req.method ?? "")) return false;
+	if (rawBody.length > 0) return false;
+	if (requestPathname(req.url) !== "/") return false;
+	const headers = req.headers ?? {};
+	if (headers["transfer-encoding"] || (headers["content-length"] !== undefined && headers["content-length"] !== "0")) {
+		return false;
+	}
+	if (headers.authorization || headers["x-api-key"] || headers["api-key"]) return false;
+	if (Object.keys(headers).some((name) => name.toLowerCase().startsWith("x-stainless-"))) return false;
+	const userAgent = typeof headers["user-agent"] === "string" ? headers["user-agent"] : "";
+	if (/openai|openfrost|\bpi\//i.test(userAgent)) return false;
+	return true;
+}
+
+export async function startProvider(handleRequest) {
 	const requests = [];
 	const openSockets = new Set();
 	let serverError;
@@ -201,8 +228,15 @@ async function startProvider(handleRequest) {
 		try {
 			const chunks = [];
 			for await (const chunk of req) chunks.push(chunk);
+			const rawBody = Buffer.concat(chunks);
+			if (isUnrelatedLoopbackProbe(req, rawBody)) {
+				res.writeHead(404, { "Content-Type": "text/plain", Connection: "close" });
+				res.end();
+				return;
+			}
 			assert(["/v1/chat/completions", "/other/chat/completions"].includes(req.url), `Unexpected URL: ${req.url}`);
-			const body = JSON.parse(Buffer.concat(chunks));
+			assert.equal(req.method, "POST", `Unexpected method: ${req.method} ${req.url}`);
+			const body = JSON.parse(rawBody);
 			requests.push(body);
 			await handleRequest({ req, res, body, turn: requests.length, prompt: lastUserPrompt(body) });
 		} catch (error) {
@@ -1106,16 +1140,22 @@ async function runRecoveryScenario(spawnPty, entry) {
 	});
 }
 
-const { entry, ptyModule, priorEntry, scenarios } = parseCli(process.argv.slice(2));
-const { spawn } = createRequire(import.meta.url)(resolve(ptyModule));
+async function main() {
+	const { entry, ptyModule, priorEntry, scenarios } = parseCli(process.argv.slice(2));
+	const { spawn } = createRequire(import.meta.url)(resolve(ptyModule));
 
-for (const scenario of scenarios) {
-	if (scenario === "core") await runCoreScenario(spawn, entry);
-	else if (scenario === "recall") await runRecallScenario(spawn, entry, priorEntry);
-	else if (scenario === "recovery") await runRecoveryScenario(spawn, entry);
+	for (const scenario of scenarios) {
+		if (scenario === "core") await runCoreScenario(spawn, entry);
+		else if (scenario === "recall") await runRecallScenario(spawn, entry, priorEntry);
+		else if (scenario === "recovery") await runRecoveryScenario(spawn, entry);
+	}
+
+	console.log(`Packaged preview smoke passed (${scenarios.join(", ")}).`);
+
+	// On Windows, native ConPTY handles may outlive an observed exit after SIGKILL.
+	process.stdout.write("", () => process.exit(0));
 }
 
-console.log(`Packaged preview smoke passed (${scenarios.join(", ")}).`);
-
-// On Windows, native ConPTY handles may outlive an observed exit after SIGKILL.
-process.stdout.write("", () => process.exit(0));
+if (process.argv[1] && pathToFileURL(realpathSync(process.argv[1])).href === import.meta.url) {
+	await main();
+}
