@@ -22,6 +22,76 @@ zero replay or history changes from the lookup. The previous preview reopened
 an L1 session and carried on without sending the recalled details. The workspace
 check and 38 focused tests passed.
 
+## Paired learning trials
+
+The installed Linux package was `0.1.0-preview.3` from `7b0b954ad`, with
+tarball SHA-256
+`931e0bd38e7215b5020f7c7497d401279926b24d5fad8ea16f0fba8bbb359177`.
+The run used Omarchy Linux x86_64, kernel `7.3.6-11-omarchy`, Node
+`26.13.1`, npm `12.2.3`, and a 120×40 `xterm-256color` PTY with
+`node-pty@1.1.0`.
+
+The package scenarios use a loopback provider. The `trials` scenario seeds
+verified records with distinct fixes in two synthetic projects. It runs each
+prompt in fresh sessions and alternates which mode goes first. The fixture
+returns the expected answer when the submitted context includes the matching
+procedure. Each run checks the displayed choice, the provider request,
+and durable answer. The elapsed interval starts at prompt submission and
+ends at the saved result. It includes confirmation when offered, the fixture's
+250 ms response delay per request, and any repeated explanation. These are
+single observations. The fixture asserts request counts and answers.
+
+| Task | Correct on first turn, enabled / disabled | Repeated explanations, enabled / disabled | Time to saved result, enabled / disabled |
+| --- | --- | --- | --- |
+| Alpha worker pool | Yes / No | 0 / 1 | 797 / 1,595 ms |
+| Alpha cache rebuild | Yes / No | 0 / 1 | 951 / 1,286 ms |
+| Beta worker pool | Yes / No | 0 / 1 | 876 / 1,390 ms |
+| Alpha auth retry, disabled skill | No / No | 1 / 1 | 2,256 / 1,518 ms |
+
+All eight arms eventually saved the expected result. All measured turns had
+zero tool steps and no other project's procedure in the request.
+
+The installed `skills` and `reuse` scenarios exercised draft deduplication,
+decline, approval, explicit version disclosure, changed prerequisites, editing,
+disable, revert, and forgetting with transcript retention. The disabled-skill
+trial left the original outcome available under separate L1 consent. Declining
+that offer on both the initial prompt and the follow-up excluded recalled
+context from both requests. The disabled version never appeared as an option.
+
+Core passed with learning enabled and with `--no-learning`, including resume,
+concurrent-open rejection, cancellation, process termination, torn-tail backup,
+header quarantine, project isolation, provider-switch consent, and archiving.
+In both modes the stalled-header request timed out after about 30 seconds,
+the connection closed, and the retained draft saved on retry with a new turn ID.
+Both modes showed startup guidance for an unwritable directory and a file used
+as the preview home. Windows has prior installed lifecycle coverage. The new
+paired and dual-mode scenarios still need a Windows ConPTY run as part of
+[public platform verification](../.scratch/openfrost/issues/05-public-compatibility.md).
+
+### Independent live provider trial
+
+An independent tmux 3.8 run used the same installed bundle bytes and real
+AMD Radeon Token Factory `DeepSeek-V4-Flash` responses. It asked both synthetic
+projects for their exact prior fix for the same `ERR_POOL_EXHAUSTED` symptom.
+Each enabled arm explicitly selected the approved skill. Each disabled arm
+received one explanation after its first answer. The elapsed times run from
+prompt submission through the final saved answer, including provider time.
+
+| Project | Learning | First answer correct | Final answer correct | Repeated explanations | Elapsed |
+| --- | --- | --- | --- | ---: | ---: |
+| Alpha | Enabled | Yes | Yes | 0 | 7.46 s |
+| Alpha | Disabled | No | Yes | 1 | 8.25 s |
+| Beta | Enabled | Yes | Yes | 0 | 2.43 s |
+| Beta | Disabled | No | Yes | 1 | 28.66 s |
+
+Alpha's disabled arm guessed a different fix on its first turn. Beta's
+disabled arm reported missing context. The final Beta answer named
+`beta/config.ts` at line 19 and raised `maxConnections` from 1 to 8. Reading
+the answer confirmed the expected fix after the literal `beta/config.ts:19`
+matcher marked it incorrectly. All four arms avoided the other project's fix.
+The preview disables tools in both modes. These are individual observations
+from two synthetic projects with one provider and model.
+
 ## Production checks after core acceptance
 
 The candidate was `2fd42a41b`, the same source tree as the `9515baaa3` merge of
