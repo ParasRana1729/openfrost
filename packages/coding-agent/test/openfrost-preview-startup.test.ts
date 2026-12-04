@@ -351,11 +351,11 @@ describe("OpenFrost preview startup", () => {
 		expect(learningDisabledStatus).toBe("Learning disabled");
 	});
 
-	it("reports the OpenFrost 0.1.0 version and help text without leaking Pi's workspace version", async () => {
+	it("reports the OpenFrost 0.1.0 version and help text without Pi references or workspace version leakage", async () => {
 		const logSpy = vi.spyOn(console, "log").mockImplementation(() => {});
 
 		await startOpenFrost(["--version"]);
-		expect(logSpy).toHaveBeenCalledWith("OpenFrost 0.1.0 · Pi fb0fe823539f6d04850f6e34748c01f01f212e1f");
+		expect(logSpy).toHaveBeenCalledWith("OpenFrost 0.1.0");
 
 		logSpy.mockClear();
 		await startOpenFrost(["--help"]);
@@ -365,6 +365,7 @@ describe("OpenFrost preview startup", () => {
 		expect(helpOutput).toContain("Usage: openfrost-preview");
 		expect(helpOutput).toContain("/verify-outcome");
 		expect(helpOutput).not.toContain("1.7.0");
+		expect(helpOutput).not.toMatch(/\bPi\b/i);
 	});
 
 	it("allowlists /verify-outcome", async () => {

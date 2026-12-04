@@ -1,11 +1,10 @@
 #!/usr/bin/env node
 // Preview builds of pi's packages on pkg.earendil.com, served by the earendil-works/pkg worker.
-// Used by .github/workflows/ci.yml (pack) and .github/workflows/preview-packages.yml (publish, delete-ref).
+// OpenFrost release archives are staged separately with stage-openfrost-preview.mjs.
 //
 //   pack        Point internal dependencies at this commit's builds, then `npm pack` every public package.
-//               Runs in the regular CI job after the build.
 //   publish     Upload the packed tarballs and move refs (main, pr-1234), or release a tag (v1.2.3) and move `latest`.
-//               Runs in the trusted workflow_run job and authenticates with the job's GitHub OIDC token
+//               Authenticates with the job's GitHub OIDC token
 //               (`permissions: id-token: write`). A release keeps the packages for good under the tag.
 //   delete-ref  Remove a ref, e.g. pr-1234 when the PR closes.
 
@@ -19,8 +18,6 @@ const BASE_URL = "https://pkg.earendil.com";
 const FULL_SHA = /^[0-9a-f]{40}$/;
 // Release tags as CI builds them (v*.*.*); a suffix marks a pre-release (v1.2.3-rc.1).
 const RELEASE_TAG = /^v\d+\.\d+\.\d+(-[0-9A-Za-z.]+)?$/;
-// Its daemon binaries are cross-compiled only by the release workflow; previews would ship without them.
-const EXCLUDED = new Set(["@earendil-works/pi-env"]);
 
 class UsageError extends Error {}
 
@@ -37,7 +34,7 @@ async function pack(argv) {
 	});
 	assertSha(values.sha);
 	const sha = values.sha;
-	const packages = getPublicWorkspacePackages().filter((pkg) => !EXCLUDED.has(pkg.name));
+	const packages = getPublicWorkspacePackages();
 	const names = new Set(packages.map((pkg) => pkg.name));
 	const outDir = resolve(values.out);
 	await mkdir(outDir, { recursive: true });

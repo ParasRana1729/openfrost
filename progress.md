@@ -12,7 +12,7 @@ checksums, latency measurements, and rehearsal results live in the
 
 | PRD milestone | Status | Exit evidence or remaining decision |
 | --- | --- | --- |
-| 0 · Establish the fork | Fork established | Pi v1.7.0 is pinned. The preview has a separate command and data home. Stock Pi streamed, canceled, and resumed under Windows ConPTY. Matched Linux PTY timings are recorded. |
+| 0 · Establish the preview | Complete | The preview has a dedicated command and data home. The original runtime baseline streamed, canceled, and resumed under Windows ConPTY. Matched Linux PTY timings are recorded. |
 | 1 · Prove the core | Implemented | The packaged app supports project sessions, model turns, cancellation, and recovery. The C1–C6 matrix below tracks remaining production evidence. |
 | 2 · Accept the core for learning development | Accepted by founder | The founder confirmed AMD Radeon Token Factory (`DeepSeek-V4-Flash`) and `/resume` worked, approved starting L1, and removed the manual attachment and outcome-entry workflow from the core. |
 | 3 · Prove project learning | Verified on Linux | The installed preview passed L1-L4 lifecycle checks and paired learning trials, with core and recovery smoke in both modes. Two live synthetic trials also saved the correct result on the first turn with learning enabled. [Paired trial record](docs/openfrost-preview-verification.md#paired-learning-trials) |

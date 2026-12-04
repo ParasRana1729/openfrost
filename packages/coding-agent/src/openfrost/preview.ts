@@ -21,7 +21,6 @@ import { registerExperience } from "./experience.ts";
 import { openProjectStorage, recoverProjectSessions } from "./storage.ts";
 import { LEASE_LOST_MESSAGE } from "./turn-lifecycle.ts";
 
-const PI_BASE = "fb0fe823539f6d04850f6e34748c01f01f212e1f";
 const OPENFROST_VERSION = PACKAGE_NAME === "openfrost-preview" ? VERSION : "0.1.0";
 const STORAGE_ACCESS_CODES = new Set(["EACCES", "EPERM", "EROFS", "ENOTDIR", "EEXIST"]);
 
@@ -71,7 +70,7 @@ export async function startOpenFrost(args: string[]): Promise<void> {
 	});
 	const learningEnabled = !values["no-learning"];
 	if (values.help) return void console.log(HELP);
-	if (values.version) return void console.log(`OpenFrost ${OPENFROST_VERSION} · Pi ${PI_BASE}`);
+	if (values.version) return void console.log(`OpenFrost ${OPENFROST_VERSION}`);
 	if (!process.stdin.isTTY || !process.stdout.isTTY)
 		throw new Error("Launch the preview from an interactive terminal.");
 	if (values.continue && values.session !== undefined) throw new Error("Choose --continue or --session.");

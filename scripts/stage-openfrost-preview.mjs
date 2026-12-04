@@ -9,7 +9,7 @@ const source = JSON.parse(readFileSync(join(agent, "package.json"), "utf8"));
 const bin = { "openfrost-preview": "dist/bundle/openfrost-preview.js" };
 const external = ["@silvia-odwyer/photon-node", "jiti"];
 if (!existsSync(join(agent, bin["openfrost-preview"]))) {
-	throw new Error("Build the fork before staging the preview.");
+	throw new Error("Build OpenFrost before staging the preview.");
 }
 
 const manifest = {

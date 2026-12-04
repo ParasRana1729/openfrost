@@ -49,6 +49,4 @@ Sections (in order):
 - `### Fixed` - Bug fixes
 - `### Removed` - Removed features
 
-Attribution:
-- Internal: `Fixed foo ([#123](https://github.com/earendil-works/pi/issues/123))`
-- External: `Added bar ([#456](https://github.com/earendil-works/pi/pull/456) by [@user](https://github.com/user))`
+Use the attribution formats in [AGENTS.md](../../AGENTS.md#changelog).

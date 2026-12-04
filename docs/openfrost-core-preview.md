@@ -1,15 +1,13 @@
 # OpenFrost Core Preview
 
-This checkout is the OpenFrost successor. It starts at Pi v1.7.0, commit
-`fb0fe823539f6d04850f6e34748c01f01f212e1f`. The preview uses Pi’s renderer,
-editor, agent loop, provider integration, and JSONL history. The preview
-command is `openfrost-preview`. The development artifact has its own package
-name and installs one application command.
+OpenFrost is a personal terminal agent with durable JSONL session history and
+project-scoped learning. The preview command is `openfrost-preview`. The
+staged package has its own package name and installs one application command.
 
 ## Build and pack on Windows
 
 Run the following in PowerShell from the repository root using Node 22.19 or
-later as required by Pi.
+later.
 
 ```powershell
 npm ci --ignore-scripts
@@ -24,9 +22,9 @@ npm install -g --ignore-scripts ./.artifacts/openfrost-preview-0.1.0.tgz
 openfrost-preview --version
 ```
 
-Using the v1.7.0 catalog snapshot keeps the baseline tied to its published model
-IDs. Live catalog hydration changes those IDs over time. Some upstream tests
-reference exact historical IDs.
+Using the pinned `@earendil-works/pi-ai@1.7.0` catalog snapshot keeps model IDs
+reproducible. Live catalog hydration changes those IDs over time, and existing
+tests reference exact snapshot IDs.
 
 ## Try the workflow
 
@@ -48,7 +46,7 @@ select another local directory. Earlier sessions retain their saved excerpts.
 These sessions ask for consent before sharing history with a new provider or
 endpoint. Declining keeps the draft in the composer. The preview reads provider
 credentials and disables shell commands in their configuration. OpenFrost uses
-Pi’s model runtime, packaged catalog, and terminal UI. The preview loads its
+its bundled model runtime, packaged catalog, and terminal UI. The preview loads its
 bundled commands and runs with tools disabled. Quit to release the project lock
 before opening another preview for the same project. Recovery preserves damaged
 headers in the project’s quarantine directory and keeps a backup of repaired

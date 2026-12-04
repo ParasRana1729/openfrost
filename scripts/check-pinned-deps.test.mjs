@@ -20,7 +20,7 @@ test("rejects internal and external registry dependency ranges in every direct d
 	const result = await check(t, {
 		dependencies: {
 			"@earendil-works/pi-codemode": "^1.2.0",
-			"@earendil-works/chord": "~1.2.0",
+			"@earendil-works/pi-mcp": "~1.2.0",
 			external: "^1.0.0",
 		},
 		devDependencies: { "@earendil-works/pi-ai": "1.x" },
@@ -29,7 +29,7 @@ test("rejects internal and external registry dependency ranges in every direct d
 	assert.equal(result.status, 1);
 	for (const dependency of [
 		"dependencies.@earendil-works/pi-codemode",
-		"dependencies.@earendil-works/chord",
+		"dependencies.@earendil-works/pi-mcp",
 		"dependencies.external",
 		"devDependencies.@earendil-works/pi-ai",
 		"optionalDependencies.@earendil-works/pi-tui",
@@ -42,7 +42,7 @@ test("accepts exact internal and external versions, exact registry aliases, and 
 	const result = await check(t, {
 		dependencies: {
 			"@earendil-works/pi-codemode": "1.2.0",
-			"@earendil-works/chord": "1.2.0",
+			"@earendil-works/pi-mcp": "1.2.0",
 			external: "1.0.0",
 			alias: "npm:@earendil-works/pi-ai@1.1.0",
 			local: "file:../local",
