@@ -578,11 +578,15 @@ async function backToJobsMenu(state, detailOffset, label) {
 
 async function closeJobsMenu(state, menuOffset, label) {
 	const closed = await selectOption(state, menuOffset, "Close", `${label}: Close /jobs`);
+	const probe = "COMPOSER_FOCUS_CHECK";
+	await delay(40);
+	state.pty.write(probe);
 	await until(
-		() => /Ask Frost|Message Frost/.test(cleanTerminalLines(state.raw.slice(closed.offset))),
+		() => cleanTerminalLines(state.raw.slice(closed.offset)).includes(probe),
 		`${label}: composer regains focus`,
 		state,
 	);
+	state.pty.write("\x03");
 	return closed.offset;
 }
 
@@ -606,7 +610,7 @@ async function submitReviewJob(state, menuOffset, { rubricPath, reportPaths, ins
 		nextOffset = await fillInput(
 			state,
 			nextOffset,
-			"Report path (one at a time, blank when done)",
+			"Report path (up to 8, blank when done)",
 			reportPath,
 			`Report path ${index + 1}`,
 		);
@@ -614,7 +618,7 @@ async function submitReviewJob(state, menuOffset, { rubricPath, reportPaths, ins
 	const instructionOffset = await fillInput(
 		state,
 		nextOffset,
-		"Report path (one at a time, blank when done)",
+		"Report path (up to 8, blank when done)",
 		"",
 		"Finish report paths",
 	);
@@ -767,6 +771,7 @@ async function runPriorityTrial({ spawnPty, entry, mode, timeZone, todayStr, tom
 		});
 
 		await report1Arrived.promise;
+		writeFileSync(join(project, REPORT_PATHS[1]), "This edit followed approval of the selected snapshot.\n");
 		const refreshedReview = await selectOption(term, reviewJob.detailOffset, "Refresh", `${mode}: refresh review`);
 		await until(
 			() => cleanTerminalLines(term.raw.slice(refreshedReview.offset)).includes("Reviewing report 1 of 3"),

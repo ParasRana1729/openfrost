@@ -61,6 +61,15 @@ and permission regression passed. Reproduce the fixture and capture the
 provider trace with the answer and draft screens by passing `--json` to the
 packaged jobs scenario. [Verification commands](openfrost-core-preview.md#verify-the-package)
 
+The post-review candidate had SHA-256
+`cee325e25025edda9061fb3cb8db08ebc4ef6d102dd6bdd2c7d20c50613a7633`.
+It passed the same PTY and tmux scenarios. With other verification processes
+running, submission to answer took 2,676 ms in the queued trial and 950 ms
+in the priority trial. Both orders and peak concurrency matched the first
+run. In each trial, editing report 2 after approval left the dispatched
+snapshot intact. The `ENOSPC` check also held a client open and verified
+that the worker disconnected it and allowed a fresh worker to recover.
+
 ## OpenFrost 0.1.0 Linux release
 
 The candidate was built from `a80b84a6b` with the pinned Pi v1.7.0 model

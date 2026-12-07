@@ -142,8 +142,23 @@ async function checkPublication(trial) {
 async function checkStorageFailure(trial) {
 	const { exit } = await startWorker(trial, trial.fault);
 	const before = provider.requests.length;
-	const id = await submit(trial, ["first.md", "second.md"]);
-	await until(() => provider.requests.length === before + 1, "first review dispatched");
+	await withConnection(trial, async (send) => {
+		await assert.rejects(send({ kind: "prepare", submission: {
+			kind: "review", rubric: "rubric.md", reports: [...Array(8).fill("first.md"), "too-many.md"],
+			instruction: "Check the rubric.", model: { provider: "fixture", id: "fixture-model" },
+		} }), /too-many\.md exceeds the 8-report limit/);
+	});
+	const observer = createConnection(trial.socket);
+	let id;
+	try {
+		await once(observer, "connect");
+		const disconnected = once(observer, "close", { signal: AbortSignal.timeout(5000) });
+		id = await submit(trial, ["first.md", "second.md"]);
+		await until(() => provider.requests.length === before + 1, "first review dispatched");
+		await disconnected;
+	} finally {
+		observer.destroy();
+	}
 	await exit;
 	assert.equal(provider.requests.length, before + 1, "Storage failure must prevent the second dispatch");
 	await startWorker(trial);

@@ -15,7 +15,8 @@ export async function snapshotJobInput(
 ): Promise<JobInput> {
 	const path = resolve(project, input);
 	const name = relative(project, path);
-	const file = await openFile(path, constants.O_RDONLY).catch(() => {
+	const file = await openFile(path, constants.O_RDONLY).catch((error: unknown) => {
+		if (error instanceof Error && "code" in error && error.code === "ECOMPROMISED") throw error;
 		throw new Error(`Cannot open ${input}. Choose a regular file inside the current project.`);
 	});
 	try {
@@ -64,7 +65,7 @@ export async function resolveJobModel(agentDir: string, ref: JobModel, signal: A
 	}).catch(() => {
 		throw new Error("Could not load the preview model configuration. Check models.json and auth.json.");
 	});
-	const model = runtime.getModel(ref.provider, ref.id);
+	const model = runtime.getPhysicalModel(ref.provider, ref.id);
 	if (!model) throw new Error("The job model is unavailable. Restore its preview configuration and retry.");
 	const auth = await runtime.getAuth(model, { signal }).catch(() => undefined);
 	if (!auth) throw new Error("Configure the job model credential in the preview home, then retry.");

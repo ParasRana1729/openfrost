@@ -10,8 +10,8 @@ import {
 	type JobDetails,
 	type JobDisclosure,
 	type JobRequest,
+	type JobResponse,
 	type JobSummary,
-	MAX_JOB_REPORTS,
 } from "./jobs-types.ts";
 import { projectId } from "./storage.ts";
 
@@ -31,7 +31,7 @@ const submission = Type.Union([
 	Type.Object({
 		kind: Type.Literal("review"),
 		rubric: path,
-		reports: Type.Array(path, { minItems: 1, maxItems: MAX_JOB_REPORTS }),
+		reports: Type.Array(path, { minItems: 1 }),
 		instruction,
 		model,
 	}),
@@ -40,7 +40,7 @@ const submission = Type.Union([
 const requestSchema = Type.Object({
 	version: Type.Literal(VERSION),
 	request: Type.Union([
-		Type.Object({ kind: Type.Union([Type.Literal("list"), Type.Literal("status")]) }),
+		Type.Object({ kind: Type.Literal("list") }),
 		Type.Object({ kind: Type.Literal("prepare"), submission }),
 		Type.Object({
 			kind: Type.Union(
@@ -101,7 +101,7 @@ export function parseJobRequest(line: string): JobRequest {
 
 export function serveJobRequests(
 	socket: Socket,
-	handle: (request: JobRequest) => Promise<unknown>,
+	handle: (request: JobRequest) => Promise<JobResponse>,
 	dispatch: () => void,
 ): void {
 	let busy = false;
@@ -133,9 +133,7 @@ type Response<Request extends JobRequest> = Request["kind"] extends "list"
 	? JobSummary[]
 	: Request["kind"] extends "prepare" | "prepare-consent"
 		? JobDisclosure
-		: Request["kind"] extends "status"
-			? { pid: number }
-			: JobDetails;
+		: JobDetails;
 
 export class JobsClient {
 	private readonly socket: Socket;

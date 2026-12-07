@@ -7,10 +7,6 @@ function pathDenied(): Error {
 	return new Error("Permission denied. OpenFrost can access regular files inside the current project only.");
 }
 
-function isMissing(error: unknown): boolean {
-	return error instanceof Error && "code" in error && error.code === "ENOENT";
-}
-
 export function projectFileAccess(cwd: string, agentDir: string, assertLease: () => void) {
 	const noFollow = constants.O_NOFOLLOW | constants.O_NONBLOCK;
 
@@ -36,7 +32,7 @@ export function projectFileAccess(cwd: string, agentDir: string, assertLease: ()
 			}
 			candidate = join(candidate, part);
 			const stats = await lstat(candidate).catch((error: unknown) => {
-				if (allowMissing && isMissing(error)) return undefined;
+				if (allowMissing && error instanceof Error && "code" in error && error.code === "ENOENT") return undefined;
 				throw error;
 			});
 			if (!stats) continue;

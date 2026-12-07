@@ -14,18 +14,20 @@ export type JobWork =
 	| { kind: "review"; rubric: JobInput; reports: JobInput[] }
 	| { kind: "question"; schedule: JobInput; submittedAt: string; localDate: string; timeZone: string };
 
-export type JobState =
-	| "queued"
-	| "running"
-	| "paused"
-	| "interrupted"
-	| "canceled"
-	| "failed"
-	| "consent"
-	| "draft"
-	| "publishing"
-	| "published"
-	| "completed";
+export const JOB_STATES = [
+	"queued",
+	"running",
+	"paused",
+	"interrupted",
+	"canceled",
+	"failed",
+	"consent",
+	"draft",
+	"publishing",
+	"published",
+	"completed",
+] as const;
+export type JobState = (typeof JOB_STATES)[number];
 
 export type Draft = {
 	text: string;
@@ -60,8 +62,6 @@ export type JobSummary = {
 };
 
 export type JobDetails = JobSummary & {
-	files: string[];
-	instruction: string;
 	results: { label: string; text: string }[];
 	draft?: Pick<Draft, "name" | "text" | "token">;
 };
@@ -79,11 +79,10 @@ export type JobDisclosure = {
 
 export type JobRequest =
 	| { kind: "list" }
-	| { kind: "status" }
 	| { kind: "prepare"; submission: JobSubmission }
 	| { kind: "submit" | "inspect" | "pause" | "resume" | "retry" | "cancel" | "prepare-consent"; id: string }
 	| { kind: "consent"; id: string; recipient: JobRecipient }
 	| { kind: "rename"; id: string; name: string }
 	| { kind: "approve"; id: string; token: string };
 
-export type JobResponse = JobSummary[] | JobDetails | JobDisclosure | { pid: number };
+export type JobResponse = JobSummary[] | JobDetails | JobDisclosure;

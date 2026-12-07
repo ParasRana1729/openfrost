@@ -18,7 +18,7 @@ import {
 import { join } from "node:path";
 import { Type } from "typebox";
 import { Value } from "typebox/value";
-import { JOB_ID_PATTERN, type Job, type JobState, MAX_JOB_REPORTS, validJobFilename } from "./jobs-types.ts";
+import { JOB_ID_PATTERN, JOB_STATES, type Job, MAX_JOB_REPORTS, validJobFilename } from "./jobs-types.ts";
 import { fsyncDirectory } from "./storage.ts";
 
 const id = Type.String({ pattern: JOB_ID_PATTERN });
@@ -26,23 +26,10 @@ const string = Type.String();
 const input = Type.Object({ path: string, text: string });
 const unsigned = Type.String({ pattern: "^[0-9]+$" });
 const count = Type.Integer({ minimum: 0, maximum: Number.MAX_SAFE_INTEGER });
-const states = [
-	"queued",
-	"running",
-	"paused",
-	"interrupted",
-	"canceled",
-	"failed",
-	"consent",
-	"draft",
-	"publishing",
-	"published",
-	"completed",
-] as const satisfies readonly JobState[];
 const schema = Type.Object({
 	version: Type.Literal(1),
 	id,
-	state: Type.Union(states.map((state) => Type.Literal(state))),
+	state: Type.Union(JOB_STATES.map((state) => Type.Literal(state))),
 	priority: Type.Union([Type.Literal("priority"), Type.Literal("review"), Type.Literal("after-reviews")]),
 	order: count,
 	createdAt: count,

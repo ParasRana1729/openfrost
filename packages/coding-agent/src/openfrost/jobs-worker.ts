@@ -16,6 +16,7 @@ import {
 	type JobSubmission,
 	type JobSummary,
 	type JobWork,
+	MAX_JOB_REPORTS,
 	validJobFilename,
 } from "./jobs-types.ts";
 import { projectFileAccess } from "./project-files.ts";
@@ -41,10 +42,22 @@ export async function runJobsWorker(agentDir: string, project: string): Promise<
 
 async function serveJobs(lease: ProjectStorageLease, agentDir: string, project: string, path: string): Promise<void> {
 	const closed = Promise.withResolvers<void>();
+	const stopped = Promise.withResolvers<void>();
 	const clients = new Set<Socket>();
 	let idleTimer: NodeJS.Timeout | undefined;
 	const scheduleIdle = () => {
 		clearTimeout(idleTimer);
+		if (worker.stopping) {
+			if (server.listening) {
+				server.close();
+				// Let any in-progress RPC write its failure before closing the connected clients.
+				setImmediate(() => {
+					for (const socket of clients) socket.destroySoon();
+				});
+			}
+			if (worker.idle) stopped.resolve();
+			return;
+		}
 		if (clients.size === 0 && worker.idle && server.listening) {
 			idleTimer = setTimeout(() => server.close(), 2000);
 		}
@@ -66,10 +79,7 @@ async function serveJobs(lease: ProjectStorageLease, agentDir: string, project: 
 	});
 	server.once("close", () => closed.resolve());
 	server.once("error", (error) => closed.reject(error));
-	const shutdown = () => {
-		worker.stop();
-		for (const socket of clients) socket.destroy();
-	};
+	const shutdown = () => worker.stop();
 	process.on("SIGTERM", shutdown);
 	try {
 		lease.assertActive();
@@ -80,6 +90,7 @@ async function serveJobs(lease: ProjectStorageLease, agentDir: string, project: 
 		}
 		server.listen(path, () => worker.dispatch());
 		await closed.promise;
+		if (worker.stopping) await stopped.promise;
 	} finally {
 		process.off("SIGTERM", shutdown);
 		clearTimeout(idleTimer);
@@ -105,8 +116,6 @@ function details(job: Job): JobDetails {
 	const labels = job.work.kind === "review" ? job.work.reports.map((report) => report.path) : ["Answer"];
 	return {
 		...summary(job),
-		files: inputs(job.work).map(({ path }) => path),
-		instruction: job.instruction,
 		results: job.steps
 			.slice(0, job.nextStep)
 			.map(({ result }, index) => ({ label: labels[index], text: result ?? "" })),
@@ -157,6 +166,10 @@ class JobsWorker {
 		return !this.active && (this.stopped || ![...this.jobs.values()].some((job) => job.state === "queued"));
 	}
 
+	get stopping(): boolean {
+		return this.stopped;
+	}
+
 	stop(): void {
 		this.stopped = true;
 		this.active?.controller.abort();
@@ -183,6 +196,9 @@ class JobsWorker {
 		const snap = (path: string) => snapshotJobInput(openFile, this.project, path);
 		let work: SelectedWork;
 		if (submission.kind === "review") {
+			if (submission.reports.length > MAX_JOB_REPORTS) {
+				throw new Error(`${submission.reports[MAX_JOB_REPORTS]} exceeds the ${MAX_JOB_REPORTS}-report limit.`);
+			}
 			const [rubric, ...reports] = await Promise.all([submission.rubric, ...submission.reports].map(snap));
 			if (new Set([rubric.path, ...reports.map((report) => report.path)]).size !== reports.length + 1) {
 				throw new Error("Use a different file for each report and the rubric.");
@@ -209,7 +225,6 @@ class JobsWorker {
 	async handle(request: JobRequest, proposals: Map<string, JobProposal>): Promise<JobResponse> {
 		if (this.stopped) throw new Error(STORAGE_ERROR);
 		this.lease.assertActive();
-		if (request.kind === "status") return { pid: process.pid };
 		if (request.kind === "list")
 			return [...this.jobs.values()].sort((left, right) => right.createdAt - left.createdAt).map(summary);
 		if (request.kind === "prepare") {

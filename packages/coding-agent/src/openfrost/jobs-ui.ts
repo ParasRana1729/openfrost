@@ -14,6 +14,7 @@ import {
 const REVIEW = "Review reports";
 const PRIORITY_QUESTION = "Ask with priority";
 const QUEUED_QUESTION = "Ask in queue";
+type SubmissionAction = typeof REVIEW | typeof PRIORITY_QUESTION | typeof QUEUED_QUESTION;
 const REFRESH = "Refresh";
 const BACK = "Back";
 const CANCEL = "Cancel job";
@@ -65,7 +66,10 @@ function disclosureText(proposal: JobDisclosure): string {
 	);
 }
 
-async function collectSubmission(ctx: ExtensionCommandContext, action: string): Promise<JobSubmission | undefined> {
+async function collectSubmission(
+	ctx: ExtensionCommandContext,
+	action: SubmissionAction,
+): Promise<JobSubmission | undefined> {
 	if (!ctx.model) {
 		ctx.ui.notify("Choose a configured model with /model before creating a job.", "warning");
 		return;
@@ -83,7 +87,7 @@ async function collectSubmission(ctx: ExtensionCommandContext, action: string): 
 	if (!rubric?.trim()) return;
 	const reports: string[] = [];
 	while (reports.length < MAX_JOB_REPORTS) {
-		const path = await ctx.ui.input("Report path (one at a time, blank when done)");
+		const path = await ctx.ui.input(`Report path (up to ${MAX_JOB_REPORTS}, blank when done)`);
 		if (path === undefined) return;
 		if (!path.trim()) break;
 		reports.push(path);
@@ -99,7 +103,7 @@ async function collectSubmission(ctx: ExtensionCommandContext, action: string): 
 async function submitJob(
 	client: JobsClient,
 	ctx: ExtensionCommandContext,
-	action: string,
+	action: SubmissionAction,
 ): Promise<string | undefined> {
 	const submission = await collectSubmission(ctx, action);
 	if (!submission) return;
