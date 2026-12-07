@@ -18,6 +18,9 @@ import { InteractiveMode } from "../modes/interactive/interactive-mode.ts";
 import { initTheme, stopThemeWatcher } from "../modes/interactive/theme/theme.ts";
 import { pathsEqual } from "../utils/paths.ts";
 import { registerExperience } from "./experience.ts";
+import { JOBS_WORKER_FLAG } from "./jobs-transport.ts";
+import { registerJobs } from "./jobs-ui.ts";
+import { runJobsWorker } from "./jobs-worker.ts";
 import { openProjectStorage, recoverProjectSessions } from "./storage.ts";
 import { LEASE_LOST_MESSAGE } from "./turn-lifecycle.ts";
 
@@ -44,6 +47,7 @@ const HELP = `OpenFrost ${OPENFROST_VERSION}
 Usage: openfrost-preview [--continue | --session ID] [--model provider/model] [--no-learning]
 
 Run from the project directory. Use /model to choose from configured providers.
+/jobs reviews reports and runs priority questions in the background on Linux.
 /recall-source <session-id> <turn-id> opens the evidence for a recalled outcome.
 /verify-outcome records a verified outcome and evidence for the latest saved turn.
 /skills inspects, reviews, edits, disables, reverts, and forgets project skills.
@@ -57,8 +61,9 @@ Set a provider API key in the environment before launching. The preview uses
 `;
 
 export async function startOpenFrost(args: string[]): Promise<void> {
+	const workerMode = args.length === 1 && args[0] === JOBS_WORKER_FLAG;
 	const { values } = parseArgs({
-		args,
+		args: workerMode ? [] : args,
 		options: {
 			help: { type: "boolean", short: "h" },
 			version: { type: "boolean", short: "v" },
@@ -71,7 +76,7 @@ export async function startOpenFrost(args: string[]): Promise<void> {
 	const learningEnabled = !values["no-learning"];
 	if (values.help) return void console.log(HELP);
 	if (values.version) return void console.log(`OpenFrost ${OPENFROST_VERSION}`);
-	if (!process.stdin.isTTY || !process.stdout.isTTY)
+	if (!workerMode && (!process.stdin.isTTY || !process.stdout.isTTY))
 		throw new Error("Launch the preview from an interactive terminal.");
 	if (values.continue && values.session !== undefined) throw new Error("Choose --continue or --session.");
 
@@ -82,6 +87,11 @@ export async function startOpenFrost(args: string[]): Promise<void> {
 	process.env.PI_OFFLINE = "1";
 	process.env.PI_SKIP_VERSION_CHECK = "1";
 	disableConfigCommands();
+	if (workerMode) {
+		process.title = "openfrost-jobs";
+		configureHttpDispatcher(30_000);
+		return runJobsWorker(realpathSync(agentDir), cwd);
+	}
 	process.title = "openfrost-preview";
 
 	const storage = await withProjectStorageError(agentDir, () => openProjectStorage(agentDir, cwd));
@@ -134,6 +144,7 @@ export async function startOpenFrost(args: string[]): Promise<void> {
 			}
 			const { resources, assertDispatchAllowed } = await createResources(
 				cwd,
+				realpathSync(agentDir),
 				sessionManager,
 				storage.assertActive,
 				learningEnabled,
@@ -170,6 +181,7 @@ export async function startOpenFrost(args: string[]): Promise<void> {
 			},
 			allowedSlashCommands: new Set([
 				"model",
+				"jobs",
 				"new",
 				"resume",
 				"archive",
@@ -218,6 +230,7 @@ export async function startOpenFrost(args: string[]): Promise<void> {
 
 async function createResources(
 	cwd: string,
+	agentDir: string,
 	session: SessionManager,
 	assertLease: () => void,
 	learningEnabled: boolean,
@@ -232,6 +245,7 @@ async function createResources(
 	const extension = await loadExtensionFromFactory(
 		(pi) => {
 			assertDispatchAllowed = registerExperience(pi, session, assertLease, { learningEnabled });
+			registerJobs(pi, cwd, agentDir);
 		},
 		cwd,
 		createEventBus(),

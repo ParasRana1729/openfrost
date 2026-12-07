@@ -12,6 +12,55 @@ production-readiness gates are tracked in [progress.md](../progress.md) against
 checks verified later Linux builds, core production gates, and L1 project
 recall.
 
+## Linux project jobs rehearsal
+
+The jobs candidate installed in an empty npm prefix from
+`openfrost-preview-0.1.0.tgz`, SHA-256
+`4595295fc9fddf88cbd2442e05eeac0d55ff3c58ee7b318b15b3e2deef4b3c62`.
+The build included the pending preview presentation and permissions changes.
+The host ran Omarchy Linux 7.3.6-11-omarchy x86_64, Node 26.13.1,
+npm 12.2.3, node-pty 1.1.0, and tmux 3.8. The packaged scenario used a
+120×40 `xterm-256color` PTY, a loopback provider, the date 2026-12-07 UTC,
+and a schedule with a known deadline on 2026-12-08. The first report was
+held until the question had been submitted. The fixture used a 450 ms
+response delay on each request after release.
+
+| Question scheduling | Dispatch order | Submission to answer | Peak active requests |
+| --- | --- | ---: | ---: |
+| Behind the complete review | Report 1 → report 2 → report 3 → question | 1,881 ms | 1 |
+| Priority at the next step boundary | Report 1 → question → report 2 → report 3 | 952 ms | 1 |
+
+The fixture returned the dated scheduler milestone and verified the exact
+selected rubric, report, and schedule bytes. Job requests had zero tools
+and contained no ambient project text. The provider received report 3
+while the terminal was closed. Reopening the original ID showed report 3
+running, with reports 1 and 2 saved and zero extra requests. Escape left
+the draft private. The existing `feedback.md` survived a collision and
+explicit approval created `feedback-approved.md` in selection order.
+The tmux rehearsal repeated the priority order, detachment, and approval.
+
+Killing the worker during report 2 preserved report 1 and required explicit
+retry of report 2. Pause completed the active step before yielding, and
+cancel aborted the active HTTP request. Another project could not see the
+job, and a changed endpoint received zero requests before consent. Replaying
+a submission after disconnect returned its original ID and dispatched one
+request total. Killing the worker just before and after publication exercised
+both draft recovery and inode reconciliation. Repeated approval preserved
+the saved bytes and inode. Injecting `ENOSPC` at the first result checkpoint
+stopped the queue, and reopening displayed the interrupted step.
+
+A separate tmux rehearsal with AMD Radeon Token Factory `DeepSeek-V4-Flash`
+reviewed a synthetic cache report and saved `feedback.md` after approval.
+It cited the reported p95 change from 12 ms to 48 ms, asked whether the
+baseline used the same workload, and suggested repeated runs at three
+cache sizes. The live run used the preceding candidate with SHA-256
+`93c39099b41bc4a14c75027c6ee8873fe85db7070d4b5751ede88e7fc3c48677`.
+
+The workspace check, isolated test suite, core and learning smoke scenarios,
+and permission regression passed. Reproduce the fixture and capture the
+provider trace with the answer and draft screens by passing `--json` to the
+packaged jobs scenario. [Verification commands](openfrost-core-preview.md#verify-the-package)
+
 ## OpenFrost 0.1.0 Linux release
 
 The candidate was built from `a80b84a6b` with the pinned Pi v1.7.0 model

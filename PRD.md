@@ -65,9 +65,13 @@ Accept behavior through the **installed `openfrost-preview` terminal**. Extend t
 | L2–L4 · Skill lifecycle | Replay the same outcome twice and inspect the single draft. Reject a draft, approve a version, reuse it in a fresh session, change a prerequisite, and exercise edit, disable, revert, and forget. Check the version shown, permissions, and retained transcript. Compare recurring tasks with learning enabled and disabled for correctness, time to a verified result, repeated explanations, and unnecessary tool steps. Require a visible improvement and zero wrong-project recall, silent activation, or reuse of disabled versions. Repeat core regressions in both modes. |
 | Public compatibility | The first public release supports verified Linux x86_64 PTY and tmux combinations. Verify clean install, a real turn, resume, upgrade, downgrade, and terminal cleanup from release artifacts. Test a second OS family before advertising cross-platform support. A previous build must reopen safely or offer versioned recovery that preserves newer work. |
 
+## Linux Project Jobs
+
+On Linux, `/jobs` runs background report reviews and priority questions with explicitly selected text files and local approval of the resulting feedback. [Project jobs guide](docs/openfrost-core-preview.md#review-reports-with-jobs-on-linux)
+
 ## Out of Scope
 
-The core accepts text through the composer. The earlier file-attachment workflow is outside the current scope. Cross-project skill promotion, broader tool access, voice, scheduled or background work, additional providers, and other interfaces remain later candidates.
+The earlier file-attachment workflow, cross-project skill promotion, broader tool access, voice, scheduled jobs, additional providers, and other interfaces remain outside the current scope.
 
 ## Further Notes
 
