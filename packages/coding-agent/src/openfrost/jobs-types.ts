@@ -42,6 +42,7 @@ export type Job = {
 	state: JobState;
 	priority: JobPriority;
 	order: number;
+	submittedOrder?: number;
 	createdAt: number;
 	work: JobWork;
 	instruction: string;

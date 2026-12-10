@@ -1,4 +1,4 @@
-import { Container, Markdown, type MarkdownTheme } from "@earendil-works/pi-tui";
+import { type Component, Container, Markdown, type MarkdownTheme } from "@earendil-works/pi-tui";
 import type { MarkdownTransformer } from "../../../core/extensions/types.ts";
 import { getMarkdownTheme, theme } from "../theme/theme.ts";
 import { createMarkdownTransform } from "./markdown-transform.ts";
@@ -17,6 +17,7 @@ export class UserMessageComponent extends Container {
 	private markdownTransformers: readonly MarkdownTransformer[];
 	private messageId?: string;
 	private timestamp?: string;
+	private readonly wrapBody?: (body: Component) => Component;
 	private zoneLines?: { source: readonly string[]; lines: string[] };
 
 	constructor(
@@ -26,6 +27,7 @@ export class UserMessageComponent extends Container {
 		markdownTransformers: readonly MarkdownTransformer[] = [],
 		messageId?: string,
 		timestamp?: string,
+		wrapBody?: (body: Component) => Component,
 	) {
 		super();
 		this.text = text;
@@ -34,6 +36,7 @@ export class UserMessageComponent extends Container {
 		this.markdownTransformers = markdownTransformers;
 		this.messageId = messageId;
 		this.timestamp = timestamp;
+		this.wrapBody = wrapBody;
 		this.rebuild();
 	}
 
@@ -46,29 +49,28 @@ export class UserMessageComponent extends Container {
 		this.clear();
 		// The Markdown pads and colors its own background: a Box around it would keep a second full-width copy of every
 		// line, with identical output.
-		this.addChild(
-			new Markdown(
-				this.text,
-				this.outputPad,
-				1,
-				this.markdownTheme,
-				{
-					color: (content: string) => theme.fg("userMessageText", content),
-					bgColor: (content: string) => theme.bg("userMessageBg", content),
-				},
-				{
-					preserveOrderedListMarkers: true,
-					preserveBackslashEscapes: true,
-					transform: createMarkdownTransform(
-						"user",
-						() => false,
-						this.markdownTransformers,
-						this.messageId,
-						this.timestamp,
-					),
-				},
-			),
+		const body = new Markdown(
+			this.text,
+			this.outputPad,
+			this.wrapBody ? 0 : 1,
+			this.markdownTheme,
+			{
+				color: (content: string) => theme.fg("userMessageText", content),
+				bgColor: this.wrapBody ? undefined : (content: string) => theme.bg("userMessageBg", content),
+			},
+			{
+				preserveOrderedListMarkers: true,
+				preserveBackslashEscapes: true,
+				transform: createMarkdownTransform(
+					"user",
+					() => false,
+					this.markdownTransformers,
+					this.messageId,
+					this.timestamp,
+				),
+			},
 		);
+		this.addChild(this.wrapBody?.(body) ?? body);
 	}
 
 	override render(width: number): readonly string[] {

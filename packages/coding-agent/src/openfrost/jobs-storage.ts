@@ -32,6 +32,7 @@ const schema = Type.Object({
 	state: Type.Union(JOB_STATES.map((state) => Type.Literal(state))),
 	priority: Type.Union([Type.Literal("priority"), Type.Literal("review"), Type.Literal("after-reviews")]),
 	order: count,
+	submittedOrder: Type.Optional(count),
 	createdAt: count,
 	work: Type.Union([
 		Type.Object({

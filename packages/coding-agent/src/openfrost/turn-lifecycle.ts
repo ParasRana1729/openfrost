@@ -130,6 +130,31 @@ function protectedHistoryIds(
 		.map(({ sourceEntry }) => sourceEntry.id);
 }
 
+function fileToolTurns(branch: SessionEntry[]): Map<string, string | undefined> {
+	const turns = new Map<string, string | undefined>();
+	let turnId: string | undefined;
+	let recipient: string | undefined;
+	for (const entry of branch) {
+		if (entry.type === "message" && entry.message.role === "user") {
+			turnId = entry.id;
+			recipient = undefined;
+		}
+		if (entry.type === "custom" && entry.customType === TURN_START_TYPE) {
+			const start = parseTurnStartApproval(entry.data);
+			if (start && start.turnId === turnId) recipient = start.recipient;
+		}
+		if (
+			turnId &&
+			entry.type === "message" &&
+			(entry.message.role === "toolResult" ||
+				(entry.message.role === "assistant" && entry.message.content.some((part) => part.type === "toolCall")))
+		) {
+			turns.set(turnId, recipient);
+		}
+	}
+	return turns;
+}
+
 /** Derive the latest user turn ID and its durable outcome status from the current branch. */
 export function lastTurnState(
 	branch: SessionEntry[],
@@ -210,9 +235,12 @@ export class TurnLifecycle {
 		const previousTurnId = lastUserTurnId(branch);
 		const recalled = new Set<string>();
 		const applied = new Set<string>();
-		const history = protectedHistoryIds(this.session.buildSessionProjection().entries, canReplayEvidence);
-		const historyIds = new Set(history);
+		const historyIds = new Set(protectedHistoryIds(this.session.buildSessionProjection().entries, canReplayEvidence));
 		const previouslyApproved = new Set<string>();
+		for (const [id, originalRecipient] of fileToolTurns(branch)) {
+			historyIds.add(id);
+			if (originalRecipient === recipient) previouslyApproved.add(id);
+		}
 		for (const entry of branch) {
 			if (entry.type === "custom_message" && historyIds.has(entry.id) && typeof entry.details === "string") {
 				if (entry.customType === RECALLED_OUTCOME_TYPE) recalled.add(entry.details);
@@ -224,6 +252,7 @@ export class TurnLifecycle {
 			if (start.hasSource && start.turnId) previouslyApproved.add(start.turnId);
 			for (const id of start.approvedSourceTurns) previouslyApproved.add(id);
 		}
+		const history = [...historyIds];
 		const newlyApproved = history.filter((id) => !previouslyApproved.has(id));
 		return {
 			recipient,
@@ -339,18 +368,26 @@ export class TurnLifecycle {
 			if (!approved) throw new Error(CONSENT_REQUIRED_MESSAGE);
 			approvedNewEvidence = approved.id;
 		}
-		const evidence = protectedHistoryIds(
-			this.session.buildSessionProjection().entries,
-			this.canReplayEvidence,
-			approvedNewEvidence,
+		const evidence = new Set(
+			protectedHistoryIds(
+				this.session.buildSessionProjection().entries,
+				this.canReplayEvidence,
+				approvedNewEvidence,
+			),
 		);
-		if (evidence.length > 0 || approvedNewEvidence || this.prepared?.history.length) {
-			if (!this.prepared || this.prepared.recipient !== recipientFor(model)) {
+		const toolTurns = fileToolTurns(branch);
+		// Tools in this turn may produce new messages between requests to the same provider.
+		const currentToolTurn = toolTurns.delete(userId);
+		const recipient = recipientFor(model);
+		if (currentToolTurn && this.running?.recipient !== recipient) throw new Error(CONSENT_REQUIRED_MESSAGE);
+		for (const id of toolTurns.keys()) evidence.add(id);
+		if (evidence.size > 0 || this.prepared?.history.length) {
+			if (!this.prepared || this.prepared.recipient !== recipient) {
 				throw new Error(CONSENT_REQUIRED_MESSAGE);
 			}
 			const { history } = this.prepared;
 			const approved = approvedNewEvidence ? [...history, approvedNewEvidence] : history;
-			if (evidence.length !== approved.length || evidence.some((id, index) => id !== approved[index])) {
+			if (evidence.size !== approved.length || approved.some((id) => !evidence.has(id))) {
 				throw new Error(CONSENT_REQUIRED_MESSAGE);
 			}
 		}
@@ -366,7 +403,7 @@ export class TurnLifecycle {
 			turnId: userId,
 			provider: model.provider,
 			model: model.id,
-			recipient: this.prepared?.recipient,
+			recipient,
 			approvedSourceTurns: approvedSourceTurns.length > 0 ? approvedSourceTurns : undefined,
 		};
 		this.save(TURN_START_TYPE, startRecord);

@@ -638,10 +638,10 @@ describe.each(Object.keys(BACKENDS))("%s backend", (name) => {
 		});
 
 		// #10283: the host keeps all output, so a script that prints in a loop must not grow it without bound.
-		it("fails a script whose output passes the limits, even if it catches the error", async () => {
-			const sandbox = createSandbox();
-			for (const print of ["text(s)", "console.log(s)", 'image("data:image/png;base64," + p)']) {
-				const result = await sandbox.execute(`
+		it.each(["text(s)", "console.log(s)", 'image("data:image/png;base64," + p)'])(
+			"enforces the character limit for %s even if the script catches the error",
+			async (print) => {
+				const result = await createSandbox().execute(`
 					const s = "x".repeat(1 << 20);
 					const p = "iVBORw0KGgoA" + "A".repeat(1 << 20);
 					for (;;) { try { ${print}; } catch {} }
@@ -660,9 +660,11 @@ describe.each(Object.keys(BACKENDS))("%s backend", (name) => {
 				);
 				expect(chars).toBeLessThanOrEqual(MAX_OUTPUT_CHARS);
 				expect(chars).toBeGreaterThan(MAX_OUTPUT_CHARS - (2 << 20));
-			}
+			},
+		);
 
-			const empty = await sandbox.execute(`for (;;) text("");`);
+		it("enforces the item limit for empty output", { timeout: 15_000 }, async () => {
+			const empty = await createSandbox().execute(`for (;;) text("");`);
 			expect(empty).toMatchObject({ ok: false, error: { name: "RangeError" } });
 			expect(empty.output).toHaveLength(MAX_OUTPUT_ITEMS);
 		});

@@ -1,7 +1,8 @@
 import { join } from "node:path";
-import { Text } from "@earendil-works/pi-tui";
+import { SelectList, Text } from "@earendil-works/pi-tui";
 import type { ExtensionAPI, ExtensionCommandContext, ExtensionUIContext } from "../core/extensions/types.ts";
-import { keyHint } from "../modes/interactive/components/keybinding-hints.ts";
+import { keyHint, rawKeyHint } from "../modes/interactive/components/keybinding-hints.ts";
+import { getSelectListTheme } from "../modes/interactive/theme/theme.ts";
 import { type JobsClient, openJobsClient } from "./jobs-transport.ts";
 import {
 	type JobDetails,
@@ -18,7 +19,6 @@ type SubmissionAction = typeof REVIEW | typeof PRIORITY_QUESTION | typeof QUEUED
 const REFRESH = "Refresh";
 const BACK = "Back";
 const CANCEL = "Cancel job";
-const PERMISSION_DIALOG = { blockedKind: "permission" } as const;
 
 function visible(text: string): string {
 	return text.replace(/[\p{Cf}]|[^\P{Cc}\n]/gu, (value) => `\\u{${value.codePointAt(0)!.toString(16)}}`);
@@ -55,15 +55,12 @@ function progress(job: JobSummary): string {
 
 function disclosureText(proposal: JobDisclosure): string {
 	const { recipient, files, instruction } = proposal;
-	return visible(
-		[
-			"Approve job inputs",
-			`Model  ${recipient.provider}/${recipient.id}`,
-			`Endpoint  ${recipient.endpoint}`,
-			...files.map(({ path, bytes }) => `${path} (${bytes} bytes)`),
-			`Request  ${instruction}`,
-		].join("\n"),
-	);
+	return [
+		`Model  ${recipient.provider}/${recipient.id}`,
+		`Endpoint  ${recipient.endpoint}`,
+		...files.map(({ path, bytes }) => `${path} (${bytes} bytes)`),
+		`Request  ${instruction}`,
+	].join("\n");
 }
 
 async function collectSubmission(
@@ -96,7 +93,11 @@ async function collectSubmission(
 		ctx.ui.notify("Choose at least one report.", "warning");
 		return;
 	}
-	const instruction = await ctx.ui.input("Review instruction");
+	const instruction = await ctx.ui.input(
+		reports.length === MAX_JOB_REPORTS
+			? `Review instruction (${MAX_JOB_REPORTS}-report limit reached)`
+			: "Review instruction",
+	);
 	if (instruction?.trim()) return { kind: "review", rubric, reports, instruction, model };
 }
 
@@ -108,64 +109,97 @@ async function submitJob(
 	const submission = await collectSubmission(ctx, action);
 	if (!submission) return;
 	const proposal = await client.send({ kind: "prepare", submission });
-	const choice = await ctx.ui.select(disclosureText(proposal), ["Cancel", "Submit job"], PERMISSION_DIALOG);
+	const choice = await showJobText(
+		ctx.ui,
+		"Approve job inputs",
+		disclosureText(proposal),
+		["Cancel", "Submit job"],
+		true,
+	);
 	if (choice !== "Submit job") return;
 	try {
 		const job = await client.send({ kind: "submit", id: proposal.id });
 		ctx.ui.notify(`Job saved · ${job.id}`);
 		return job.id;
 	} catch (error) {
-		ctx.ui.notify(`Check /jobs for submission ${proposal.id} before submitting again.`, "warning");
-		throw error;
+		const detail = error instanceof Error ? error.message : "Job submission failed.";
+		throw new Error(`${detail}\nCheck /jobs for submission ${proposal.id} before submitting again.`);
 	}
 }
 
-async function readResult(ui: ExtensionUIContext, title: string, text: string, next: string): Promise<boolean> {
-	return ui.custom<boolean>((tui, theme, keybindings, done) => {
-		const heading = new Text(theme.fg("accent", visible(title)), 1, 0);
-		const contents = new Text(visible(text), 1, 0);
-		let offset = 0;
-		let pageSize = 1;
-		return {
-			capturesViewportInput: true,
-			render(width) {
-				const header = heading.render(width);
-				pageSize = Math.max(1, tui.terminal.rows - header.length - 8);
-				const lines = contents.render(width);
-				offset = Math.max(0, Math.min(offset, lines.length - pageSize));
-				const hints = new Text(
-					theme.fg("muted", `${keyHint("tui.select.confirm", next)}  ${keyHint("tui.select.cancel", "Back")}`),
-					1,
-					0,
-				);
-				const position =
-					lines.length > pageSize
-						? new Text(
-								theme.fg(
-									"muted",
-									`Lines ${offset + 1}–${Math.min(offset + pageSize, lines.length)} of ${lines.length} · ${keyHint("tui.select.pageDown", "next page")}`,
-								),
-								1,
-								0,
-							).render(width)
-						: [];
-				return [...header, "", ...lines.slice(offset, offset + pageSize), "", ...position, ...hints.render(width)];
-			},
-			invalidate() {
-				heading.invalidate();
-				contents.invalidate();
-			},
-			handleInput(data) {
-				if (keybindings.matches(data, "tui.select.confirm")) return done(true);
-				if (keybindings.matches(data, "tui.select.cancel")) return done(false);
-				if (keybindings.matches(data, "tui.select.up")) offset--;
-				if (keybindings.matches(data, "tui.select.down")) offset++;
-				if (keybindings.matches(data, "tui.select.pageUp")) offset -= pageSize;
-				if (keybindings.matches(data, "tui.select.pageDown")) offset += pageSize;
-				tui.requestRender();
-			},
-		};
-	});
+async function showJobText(
+	ui: ExtensionUIContext,
+	title: string,
+	text: string,
+	actions: string[],
+	permission = false,
+): Promise<string | undefined> {
+	return ui.custom<string | undefined>(
+		(tui, theme, keybindings, done) => {
+			const heading = new Text(theme.fg("accent", visible(title)), 1, 0);
+			const contents = new Text(visible(text), 1, 0);
+			const actionList = new SelectList(
+				actions.map((label) => ({ label, value: label })),
+				actions.length,
+				getSelectListTheme(),
+			);
+			actionList.onSelect = ({ value }) => done(value);
+			actionList.onCancel = () => done(undefined);
+			const hints = new Text(
+				[
+					actions.length > 1 ? rawKeyHint("↑↓", "navigate") : "",
+					keyHint("tui.select.confirm", "select"),
+					keyHint("tui.select.cancel", "cancel"),
+				]
+					.filter(Boolean)
+					.join("  "),
+				1,
+				0,
+			);
+			const position = new Text("", 1, 0);
+			let offset = 0;
+			let pageSize = 1;
+			return {
+				capturesViewportInput: true,
+				render(width) {
+					const header = heading.render(width);
+					const actionLines = actionList.render(width);
+					const hintLines = hints.render(width);
+					pageSize = Math.max(1, tui.terminal.rows - header.length - actionLines.length - hintLines.length - 8);
+					const lines = contents.render(width);
+					offset = Math.max(0, Math.min(offset, lines.length - pageSize));
+					position.setText(
+						lines.length > pageSize
+							? theme.fg("muted", `Lines ${offset + 1}–${offset + pageSize} of ${lines.length}`) +
+									` · ${keyHint("tui.select.pageUp", "previous page")} · ${keyHint("tui.select.pageDown", "next page")}`
+							: "",
+					);
+					return [
+						...header,
+						"",
+						...lines.slice(offset, offset + pageSize),
+						...position.render(width),
+						"",
+						...actionLines,
+						...hintLines,
+					];
+				},
+				invalidate() {
+					heading.invalidate();
+					contents.invalidate();
+				},
+				handleInput(data) {
+					if (keybindings.matches(data, "tui.select.pageUp")) offset -= pageSize;
+					else if (keybindings.matches(data, "tui.select.pageDown")) offset += pageSize;
+					else if (actions.length === 1 && keybindings.matches(data, "tui.select.up")) offset--;
+					else if (actions.length === 1 && keybindings.matches(data, "tui.select.down")) offset++;
+					else actionList.handleInput(data);
+					tui.requestRender();
+				},
+			};
+		},
+		permission ? { blocked: { kind: "permission", message: title } } : undefined,
+	);
 }
 
 async function reviewDraft(
@@ -177,12 +211,17 @@ async function reviewDraft(
 	if (!job.draft) return;
 	const { name, text, token } = job.draft;
 	const destination = join(project, name);
-	if (!(await readResult(ui, `Draft for ${job.id}\nDestination  ${destination}`, text, "Review save options"))) return;
+	if (
+		!(await showJobText(ui, `Draft for ${job.id}`, `Destination  ${destination}\n\n${text}`, ["Review save options"]))
+	)
+		return;
 	if (job.state === "published") return;
-	const choice = await ui.select(
-		visible(`Save reviewed draft\n${destination}`),
+	const choice = await showJobText(
+		ui,
+		"Save reviewed draft",
+		destination,
 		[BACK, "Change filename", "Approve and save"],
-		PERMISSION_DIALOG,
+		true,
 	);
 	if (choice === "Change filename") {
 		const newName = await ui.input("New Markdown filename in the project root");
@@ -236,10 +275,12 @@ async function showJob(client: JobsClient, ctx: ExtensionCommandContext, id: str
 					break;
 				case "Review destination": {
 					const proposal = await client.send({ kind: "prepare-consent", id });
-					const choice = await ui.select(
+					const choice = await showJobText(
+						ui,
+						"Approve job inputs",
 						disclosureText(proposal),
 						[BACK, "Approve destination"],
-						PERMISSION_DIALOG,
+						true,
 					);
 					if (choice === "Approve destination")
 						await client.send({ kind: "consent", id, recipient: proposal.recipient });
@@ -250,12 +291,9 @@ async function showJob(client: JobsClient, ctx: ExtensionCommandContext, id: str
 					break;
 				case "Read answer":
 				case "Read saved reviews":
-					await readResult(
-						ui,
-						action,
-						job.results.map(({ label, text }) => `${label}\n\n${text}`).join("\n\n"),
+					await showJobText(ui, action, job.results.map(({ label, text }) => `${label}\n\n${text}`).join("\n\n"), [
 						BACK,
-					);
+					]);
 					break;
 			}
 		} catch (error) {

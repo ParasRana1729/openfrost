@@ -283,6 +283,8 @@ export interface MarkdownTheme {
 	highlightCode?: (code: string, lang?: string) => string[];
 	/** Prefix applied to each rendered code block line (default: "  ") */
 	codeBlockIndent?: string;
+	/** Frame a fenced block after highlighting, with its opening and closing fences included. */
+	frameCodeBlock?: (lines: string[], width: number) => string[];
 }
 
 export interface MarkdownOptions {
@@ -660,10 +662,11 @@ export class Markdown implements Component {
 					}
 				}
 				lines.push(this.theme.codeBlockBorder("```"));
+				const framed = this.theme.frameCodeBlock?.(lines, width) ?? lines;
 				if (nextTokenType && nextTokenType !== "space") {
-					lines.push(""); // Add spacing after code blocks (unless space token follows)
+					framed.push(""); // Add spacing after code blocks (unless space token follows)
 				}
-				break;
+				return framed;
 			}
 
 			case "list": {

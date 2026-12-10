@@ -3,6 +3,7 @@ import { lstatSync, mkdirSync } from "node:fs";
 import { createConnection, type Socket } from "node:net";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
+import { stripVTControlCharacters } from "node:util";
 import { Type } from "typebox";
 import { Value } from "typebox/value";
 import {
@@ -13,12 +14,16 @@ import {
 	type JobResponse,
 	type JobSummary,
 } from "./jobs-types.ts";
+import { sanitizeSkillText } from "./skills.ts";
 import { projectId } from "./storage.ts";
 
 export const JOBS_WORKER_FLAG = "--jobs-worker";
+export const JOBS_WORKER_LEASE_BUSY = 75;
 const VERSION = 1;
 const REQUEST_LIMIT = 64 * 1024;
 const RESPONSE_LIMIT = 8 * 1024 * 1024;
+const STDERR_CAPTURE_LIMIT = 4 * 1024;
+const MAX_DIAGNOSTIC_CHARS = 300;
 const DISCONNECTED = "Job worker disconnected. Reopen /jobs to check saved work.";
 
 const id = Type.String({ pattern: JOB_ID_PATTERN });
@@ -194,6 +199,18 @@ async function connect(path: string): Promise<JobsClient | undefined> {
 	});
 }
 
+function sanitizeJobsDiagnostic(text: string): string {
+	const redacted = sanitizeSkillText(stripVTControlCharacters(text))
+		.replace(
+			/(\b[A-Z0-9_]+_(?:API_KEY|AUTH_TOKEN|ACCESS_TOKEN|SECRET_KEY|PASSWORD)\b\s*[:=]\s*)(["']?)([^\s"']+?)(?=[.,;:!?)]*(?:\s|$)|["'])/giu,
+			"$1$2<redacted>",
+		)
+		.replace(/^OpenFrost:\s*/u, "")
+		.trim();
+	if (redacted.length <= MAX_DIAGNOSTIC_CHARS) return redacted;
+	return `${redacted.slice(0, MAX_DIAGNOSTIC_CHARS - 1).trimEnd()}…`;
+}
+
 export async function openJobsClient(agentDir: string, project: string): Promise<JobsClient> {
 	const path = jobsSocketPath(agentDir, project);
 	const existing = await connect(path);
@@ -201,24 +218,61 @@ export async function openJobsClient(agentDir: string, project: string): Promise
 	const executable = process.argv[1];
 	if (!executable) throw new Error("Launch /jobs from openfrost-preview.");
 	const deadline = performance.now() + 8_000;
-	let startError: Error | undefined;
 	while (performance.now() < deadline) {
 		const worker = spawn(process.execPath, [executable, JOBS_WORKER_FLAG], {
 			cwd: project,
 			detached: true,
-			stdio: "ignore",
-		});
-		worker.once("error", (error) => {
-			startError = error;
+			stdio: ["ignore", "ignore", "pipe"],
 		});
 		worker.unref();
-		// A concurrent starter may win the lease, or a crashed lease may still be expiring.
-		for (let attempt = 0; attempt < 10; attempt++) {
+
+		let diagnostic = "";
+		const stderr = worker.stderr;
+		stderr?.setEncoding("utf8").on("data", (chunk: string) => {
+			diagnostic += chunk.slice(0, STDERR_CAPTURE_LIMIT - diagnostic.length);
+		});
+		stderr?.on("error", () => {});
+
+		const closed = Promise.withResolvers<void>();
+		let exit: { code: number | null; signal: NodeJS.Signals | null } | undefined;
+		let spawnError: Error | undefined;
+		worker.once("error", (error) => {
+			spawnError = error;
+			closed.resolve();
+		});
+		worker.once("close", (code, signal) => {
+			exit = { code, signal };
+			closed.resolve();
+		});
+
+		try {
+			do {
+				const client = await connect(path);
+				if (client) return client;
+				if (exit || spawnError) break;
+				await Promise.race([closed.promise, delay(100)]);
+			} while (performance.now() < deadline);
+
+			if (exit?.code !== JOBS_WORKER_LEASE_BUSY) {
+				const detail = sanitizeJobsDiagnostic(spawnError?.message ?? diagnostic);
+				if (detail) throw new Error(`Could not start the job worker: ${detail}`);
+				const status = exit?.signal ?? exit?.code;
+				const suffix = status == null ? "" : ` (${exit?.signal ? "signal" : "exit code"} ${status})`;
+				throw new Error(
+					`Could not start the job worker${suffix}. Check preview home permissions and reopen /jobs.`,
+				);
+			}
+		} finally {
+			stderr?.destroy();
+		}
+
+		// The lease holder may still be starting, or its lease may be about to expire after a crash.
+		const retryAt = Math.min(deadline, performance.now() + 800);
+		while (performance.now() < retryAt) {
 			await delay(100);
-			if (startError) throw new Error("Could not launch the OpenFrost job worker.", { cause: startError });
 			const client = await connect(path);
 			if (client) return client;
 		}
 	}
-	throw new Error("Could not start the job worker. Check preview home permissions and reopen /jobs.");
+	throw new Error("The project job worker is still holding its lease. Reopen /jobs to try again.");
 }

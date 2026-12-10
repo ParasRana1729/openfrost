@@ -18,7 +18,7 @@ import {
 	writeSseChunk,
 } from "./openfrost-preview-smoke.mjs";
 
-const SCENARIOS = ["priority", "detach", "controls"];
+const SCENARIOS = ["priority", "detach", "controls", "consent-layout"];
 const USAGE = `Usage: node scripts/openfrost-preview-jobs.mjs <installed-openfrost-bundle-js> <node-pty-module-dir> [--scenario <${SCENARIOS.join("|")}|all>] [--json <report-path>]`;
 const SECRET = "fixture-secret-never-in-transcript";
 const AMBIENT_MARKER = "AMBIENT_CONTENT_MUST_BE_ABSENT";
@@ -1392,6 +1392,44 @@ async function runControlsScenario(spawnPty, entry, { timeZone, todayStr, tomorr
 	return summary;
 }
 
+async function runConsentLayoutScenario(spawnPty, entry) {
+	await withScenario("jobs-consent-layout", spawnPty, entry, async ({ root, launch, writeModels, cleanups }) => {
+		const project = join(root, "project");
+		mkdirSync(project);
+		writeFileSync(join(project, "rubric.md"), "Check the conclusion.\n");
+		writeFileSync(join(project, "report.md"), "The outcome was repeatable.\n");
+		const provider = await startProvider(() => { throw new Error("Consent inspection dispatched a request"); });
+		cleanups.push(provider.close);
+		writeModels(provider.modelsConfig);
+		const term = launch("80×24 consent", project);
+		term.pty.resize(80, 24);
+		await watch(term, "OpenFrost ready");
+		const menuOffset = await openJobsMenu(term, "consent layout");
+		const rubric = await selectOption(term, menuOffset, "Review reports", "Open review form");
+		const report = await fillInput(term, rubric.offset, "Review rubric path", "rubric.md", "Review rubric");
+		const done = await fillInput(term, report, "Report path", "report.md", "Review report");
+		const instructionOffset = await fillInput(term, done, "Report path", "", "Finish report selection");
+		const instructionEnd = "END_OF_REVIEW_INSTRUCTION";
+		const instruction = `${"Review each section against the rubric and cite the evidence for each observation. ".repeat(40)}${instructionEnd}`;
+		const disclosure = await fillInput(term, instructionOffset, "Review instruction", instruction, "Long instruction");
+		await until(() => {
+			const text = cleanTerminalLines(term.raw.slice(disclosure));
+			return text.includes("Approve job inputs") && text.includes(provider.fixtureProvider.baseUrl) && text.includes("Submit job");
+		}, "Consent shows the endpoint and Submit job together at 80×24", term, 2000);
+		const paged = term.raw.length;
+		term.pty.write("\x1b[6~".repeat(5));
+		await until(() => cleanTerminalLines(term.raw.slice(paged)).includes(instructionEnd), "Consent scrolls to the end of the instruction", term, 2000);
+		const cancelled = term.raw.length;
+		term.pty.write("\x1b");
+		await until(() => cleanTerminalLines(term.raw.slice(cancelled)).includes("Project jobs"), "Consent can be dismissed", term);
+		await closeJobsMenu(term, cancelled, "consent layout");
+		await quit(term);
+		provider.assertNoErrors();
+		assert.equal(provider.requests.length, 0);
+	});
+	return { width: 80, height: 24, approvalVisible: true, disclosureScrollable: true };
+}
+
 async function main() {
 	const { entry, ptyModule, jsonPath, scenarios } = parseCli(process.argv.slice(2));
 	const { spawn } = createRequire(import.meta.url)(resolve(ptyModule));
@@ -1419,6 +1457,8 @@ async function main() {
 			results.scenarios.detach = await runDetachScenario(spawn, entry, { timeZone, todayStr, tomorrowStr });
 		} else if (scenario === "controls") {
 			results.scenarios.controls = await runControlsScenario(spawn, entry, { timeZone, todayStr, tomorrowStr });
+		} else if (scenario === "consent-layout") {
+			results.scenarios.consentLayout = await runConsentLayoutScenario(spawn, entry);
 		}
 	}
 

@@ -802,7 +802,7 @@ export function registerExperience(
 				preparation.newlyApproved.length > 0 &&
 				!(await ctx.ui.confirm(
 					"Share session history?",
-					`This session contains previously attached, recalled, or skill evidence. Send the conversation to ${target}? Decline to keep the draft, or use /new to start a fresh session.`,
+					`This session contains file tool history or previously attached, recalled, or skill evidence. Send the conversation to ${target}? Decline to keep the draft, or use /new to start a fresh session.`,
 				))
 			) {
 				ctx.ui.setEditorText(event.text);

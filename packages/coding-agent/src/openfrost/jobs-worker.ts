@@ -10,9 +10,9 @@ import {
 	type JobDetails,
 	type JobDisclosure,
 	type JobInput,
-	type JobPriority,
 	type JobRequest,
 	type JobResponse,
+	type JobState,
 	type JobSubmission,
 	type JobSummary,
 	type JobWork,
@@ -22,7 +22,7 @@ import {
 import { projectFileAccess } from "./project-files.ts";
 import { openStorageLease, type ProjectStorageLease, projectId } from "./storage.ts";
 
-const PRIORITY: Record<JobPriority, number> = { priority: 0, review: 1, "after-reviews": 2 };
+const TERMINAL_STATES = new Set<JobState>(["canceled", "draft", "publishing", "published", "completed"]);
 const MODEL_TIMEOUT = 5 * 60_000;
 const STORAGE_ERROR = "Job storage failed. Check available space and permissions, then reopen /jobs.";
 type SelectedWork = Extract<JobWork, { kind: "review" }> | { kind: "question"; schedule: JobInput };
@@ -88,7 +88,10 @@ async function serveJobs(lease: ProjectStorageLease, agentDir: string, project: 
 			if (!previous.isSocket()) throw new Error("The OpenFrost jobs socket path is occupied.");
 			unlinkSync(path);
 		}
-		server.listen(path, () => worker.dispatch());
+		server.listen(path, () => {
+			if (worker.stopping) scheduleIdle();
+			else worker.dispatch();
+		});
 		await closed.promise;
 		if (worker.stopping) await stopped.promise;
 	} finally {
@@ -108,10 +111,6 @@ function summary(job: Job): JobSummary {
 	};
 }
 
-function inputs(work: SelectedWork) {
-	return work.kind === "review" ? [work.rubric, ...work.reports] : [work.schedule];
-}
-
 function details(job: Job): JobDetails {
 	const labels = job.work.kind === "review" ? job.work.reports.map((report) => report.path) : ["Answer"];
 	return {
@@ -124,9 +123,10 @@ function details(job: Job): JobDetails {
 }
 
 function disclosure(job: JobProposal): JobDisclosure {
+	const files = job.work.kind === "review" ? [job.work.rubric, ...job.work.reports] : [job.work.schedule];
 	return {
 		id: job.id,
-		files: inputs(job.work).map(({ path, text }) => ({ path, bytes: Buffer.byteLength(text) })),
+		files: files.map(({ path, text }) => ({ path, bytes: Buffer.byteLength(text) })),
 		instruction: job.instruction,
 		recipient: job.recipient,
 	};
@@ -141,6 +141,7 @@ class JobsWorker {
 	private readonly onIdle: () => void;
 	private active: { id: string; controller: AbortController } | undefined;
 	private order = 0;
+	private submittedOrder = 0;
 	private stopped = false;
 
 	constructor(lease: ProjectStorageLease, project: string, agentDir: string, onIdle: () => void) {
@@ -149,15 +150,28 @@ class JobsWorker {
 		this.agentDir = agentDir;
 		this.onIdle = onIdle;
 		this.storage = new JobsStorage(lease.directory, project, lease.assertActive);
+		const legacy: Job[] = [];
 		for (const job of this.storage.read()) {
-			if (job.state === "running") {
-				job.state = "interrupted";
-				delete job.pauseRequested;
-				this.storage.save(job);
-			}
 			if (job.draft) this.storage.recoverPublication(job);
 			this.jobs.set(job.id, job);
 			this.order = Math.max(this.order, job.order);
+			this.submittedOrder = Math.max(this.submittedOrder, job.submittedOrder ?? 0);
+			if (job.state === "running") {
+				job.state = "interrupted";
+				delete job.pauseRequested;
+				if (job.submittedOrder !== undefined) this.storage.save(job);
+				else legacy.push(job);
+			} else if (job.submittedOrder === undefined && !TERMINAL_STATES.has(job.state)) {
+				legacy.push(job);
+			}
+		}
+		legacy.sort(
+			(left, right) =>
+				left.createdAt - right.createdAt || left.order - right.order || left.id.localeCompare(right.id),
+		);
+		for (const job of legacy) {
+			job.submittedOrder = ++this.submittedOrder;
+			this.storage.save(job);
 		}
 		lease.onCompromised(() => this.stop());
 	}
@@ -251,7 +265,13 @@ class JobsWorker {
 					timeZone,
 				};
 			}
-			const job: Job = { ...proposal, work, createdAt: now.getTime(), order: ++this.order };
+			const job: Job = {
+				...proposal,
+				work,
+				createdAt: now.getTime(),
+				order: ++this.order,
+				submittedOrder: ++this.submittedOrder,
+			};
 			this.save(job);
 			this.jobs.set(job.id, job);
 			proposals.delete(job.id);
@@ -336,16 +356,27 @@ class JobsWorker {
 
 	dispatch(): void {
 		if (this.stopped || this.active) return;
+		const ready = [...this.jobs.values()].filter((job) => job.state === "queued");
+		const submitted = (job: Job) => job.submittedOrder ?? job.order;
 		let next: Job | undefined;
-		for (const job of this.jobs.values()) {
-			if (job.state !== "queued") continue;
-			if (
-				!next ||
-				PRIORITY[job.priority] < PRIORITY[next.priority] ||
-				(job.priority === next.priority && job.order < next.order)
-			) {
-				next = job;
+		for (const job of ready) {
+			if (job.priority === "priority" && (!next || job.order < next.order)) next = job;
+		}
+		if (!next) {
+			let question: Job | undefined;
+			for (const job of ready) {
+				if (job.priority === "after-reviews" && (!question || submitted(job) < submitted(question))) {
+					question = job;
+				}
 			}
+			// A queued question lets earlier reviews finish while holding reviews submitted after it.
+			const limit = question ? submitted(question) : Number.POSITIVE_INFINITY;
+			for (const job of ready) {
+				if (job.priority === "review" && submitted(job) < limit && (!next || job.order < next.order)) {
+					next = job;
+				}
+			}
+			next ??= question;
 		}
 		if (!next) {
 			this.onIdle();

@@ -1,6 +1,7 @@
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { stripVTControlCharacters } from "node:util";
 import { type Api, createAssistantMessageEventStream, type Model } from "@earendil-works/pi-ai";
 import type * as PiTui from "@earendil-works/pi-tui";
 import type { Terminal } from "@earendil-works/pi-tui";
@@ -10,6 +11,7 @@ import type * as HttpDispatcherModule from "../src/core/http-dispatcher.ts";
 import { ModelRuntime } from "../src/core/model-runtime.ts";
 import type { SettingsManager } from "../src/core/settings-manager.ts";
 import { InteractiveMode } from "../src/modes/interactive/interactive-mode.ts";
+import { initTheme, theme } from "../src/modes/interactive/theme/theme.ts";
 import { startOpenFrost } from "../src/openfrost/preview.ts";
 import type * as OpenFrostStorageModule from "../src/openfrost/storage.ts";
 
@@ -19,7 +21,7 @@ const { FakeTerminal, configureHttpDispatcherSpy, openProjectStorageSpy, recover
 			start(): void {}
 			stop(): void {}
 			async drainInput(): Promise<void> {}
-			write(): void {}
+			write(_data: string): void {}
 			get columns(): number {
 				return 80;
 			}
@@ -114,6 +116,8 @@ describe("OpenFrost preview startup", () => {
 
 	afterEach(() => {
 		vi.restoreAllMocks();
+		vi.unstubAllEnvs();
+		initTheme("dark");
 		process.chdir(originalCwd);
 		for (const dir of chmodRestoreDirs.reverse()) {
 			try {
@@ -139,6 +143,29 @@ describe("OpenFrost preview startup", () => {
 		else delete (process.stdout as { isTTY?: boolean }).isTTY;
 
 		rmSync(tempRoot, { recursive: true, force: true });
+	});
+
+	it.each([
+		["15;0", "openfrost-dark"],
+		["0;15", "openfrost-light"],
+	])("renders the OpenFrost header with the palette for COLORFGBG=%s", async (colorFgBg, expectedTheme) => {
+		vi.stubEnv("COLORFGBG", colorFgBg);
+		const write = vi.spyOn(FakeTerminal.prototype, "write");
+		vi.spyOn(InteractiveMode.prototype, "run").mockImplementation(async function (this: InteractiveMode) {
+			try {
+				await this.init();
+				expect(theme.name).toBe(expectedTheme);
+				const output = write.mock.calls.map(([data]) => stripVTControlCharacters(data)).join("");
+				expect(output).toContain("△ OpenFrost ▁▂▄▅▄▂▁  / project");
+				expect(output).not.toMatch(/\/(?:model|resume)\b/);
+				expect(output).toContain("❯");
+				expect(output).toContain("Ask Frost");
+			} finally {
+				this.stop();
+			}
+		});
+
+		await startOpenFrost([]);
 	});
 
 	it("resolves HTTP idle timeout 30_000 once via SettingsManager so startup dispatcher, TUI, and SDK agree", async () => {

@@ -381,12 +381,22 @@ let BUILTIN_THEMES: Record<string, ThemeJson> | undefined;
 function getBuiltinThemes(): Record<string, ThemeJson> {
 	if (!BUILTIN_THEMES) {
 		const themesDir = getThemesDir();
-		const darkPath = path.join(themesDir, "dark.json");
-		const lightPath = path.join(themesDir, "light.json");
-		BUILTIN_THEMES = {
-			dark: JSON.parse(stripBom(fs.readFileSync(darkPath, "utf-8"))) as ThemeJson,
-			light: JSON.parse(stripBom(fs.readFileSync(lightPath, "utf-8"))) as ThemeJson,
-		};
+		BUILTIN_THEMES = Object.fromEntries(
+			[
+				"dark",
+				"light",
+				"openfrost-dark",
+				"openfrost-light",
+				"openfrost-fir",
+				"openfrost-hearth",
+				"openfrost-focus-light",
+				"openfrost-focus-dark",
+				"openfrost-liquid",
+			].map((name) => [
+				name,
+				JSON.parse(stripBom(fs.readFileSync(path.join(themesDir, `${name}.json`), "utf-8"))) as ThemeJson,
+			]),
+		);
 	}
 	return BUILTIN_THEMES;
 }
@@ -742,9 +752,8 @@ function startThemeWatcher(): void {
 	// Only watch if it's a custom theme (not built-in)
 	if (
 		!currentThemeName ||
-		currentThemeName === "dark" ||
-		currentThemeName === "light" ||
-		currentThemeName === SYSTEM_THEME_NAME
+		currentThemeName === SYSTEM_THEME_NAME ||
+		Object.hasOwn(getBuiltinThemes(), currentThemeName)
 	) {
 		return;
 	}

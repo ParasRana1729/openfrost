@@ -33,12 +33,23 @@ tests reference exact snapshot IDs.
    pass `--model provider/model`. Preview-specific provider configuration lives
    in `models.json` under the preview home.
 2. Ask a question or send a follow-up from the composer. Press Escape to cancel
-   an active turn.
+   an active turn. To have Frost change a file, run `/permissions`, select
+   **Workspace write**, and send the request.
 3. Exit with `/quit`. Use `openfrost-preview --continue` for the latest session
    or `/resume` for the project’s session picker. The exit message gives an
    exact `--session` command to run from the same project. `/archive` removes
    the session from the picker and preserves its JSONL in a sibling archive
    directory.
+
+For [AMD Radeon Token Factory](https://developer.amd.com.cn/radeon/tokenfactory),
+set `RADEON_API_KEY` in your shell before starting OpenFrost. Open `/model`
+and search for `amd-token-factory` to select a streaming chat model. You can also launch with
+`--model amd-token-factory/<model-id>`. OpenFrost caches the AMD catalog for
+five minutes and can reopen saved sessions using the cached list.
+
+Choose **Liquid Glass (experimental)** in `/theme` for a dark glass presentation.
+Its workspace header catches the light once when it appears. Set
+`OPENFROST_REDUCED_MOTION=1` before launch to keep the highlight still.
 
 Each launch uses the real path of its working directory to identify the project.
 The default data home is `~/.openfrost-preview`. Use `OPENFROST_PREVIEW_HOME` to
@@ -46,11 +57,20 @@ select another local directory. Earlier sessions retain their saved excerpts.
 These sessions ask for consent before sharing history with a new provider or
 endpoint. Declining keeps the draft in the composer. The preview reads provider
 credentials and disables shell commands in their configuration. OpenFrost uses
-its bundled model runtime, packaged catalog, and terminal UI. The preview loads its
-bundled commands and runs with tools disabled. Quit to release the project lock
-before opening another preview for the same project. Recovery preserves damaged
-headers in the project’s quarantine directory and keeps a backup of repaired
+its bundled model runtime, packaged catalog, and terminal UI. Quit to release the
+project lock before opening another preview for the same project. Recovery preserves
+damaged headers in the project’s quarantine directory and keeps a backup of repaired
 tails.
+
+### File permissions
+
+`/permissions` opens the file permission picker. Each session starts in
+**Chat only**. **Read only** enables reading project text
+files. **Workspace write** also enables creating, overwriting, and editing
+project files. File tools reject paths outside the project, links, and the
+preview data directory. File tool results go to the active model and are saved
+in the session. Changing providers or endpoints asks before sharing that history.
+Shell commands are disabled in the preview.
 
 ### Review reports with `/jobs` on Linux
 
@@ -60,8 +80,9 @@ project and choose a configured model.
 
 1. Open `/jobs` and choose **Review reports**. Enter the rubric path, then
    each report path in selection order. Submit a blank path to finish the
-   list, enter the review instruction, and confirm **Submit job** after
-   checking the files, model, and endpoint. Copy the saved job ID.
+   list, then enter the review instruction. Use Page Up and Page Down to
+   review a long disclosure and choose **Submit job** after checking the
+   files, model, and endpoint. Copy the saved job ID.
 2. While report 1 is running, return to **Project jobs** and choose **Ask
    with priority**. Enter the schedule path and ask “What's due tomorrow?”
    Confirm the inputs. After report 1, the question gets the project's next
@@ -82,8 +103,8 @@ UTF-8 text. A question accepts one schedule within the same limit. Approving
 a job lets the worker use the selected snapshots. Each review request gets
 one report and the rubric. A changed endpoint requires fresh approval, and
 job requests have no tools. Job files live under `jobs/` in the preview home.
-Choose **Ask in queue** to run a question after ready reviews, as in the
-baseline trial below.
+Choose **Ask in queue** to let earlier ready reviews finish first. Reviews
+added later wait behind the question.
 
 ### Recover a legacy Windows project lock
 
@@ -277,11 +298,20 @@ cancellation, process termination, torn-tail recovery, and project isolation. It
 also reopens a healthy session beside a damaged header and verifies consent when
 a session containing an earlier attachment changes providers.
 
+Run the permission regression with the same installed bundle and node-pty paths.
+It checks file changes, denied paths, provider-switch consent, and recovery after
+an interruption between a saved tool result and the model response.
+
+```powershell
+node scripts/openfrost-preview-permissions.mjs <installed-openfrost-bundle-js> <node-pty-module-dir>
+```
+
 On Linux, run the packaged `/jobs` scenario and its worker recovery checks.
 The scenario compares priority and queued answers, closes and reopens the
-terminal, and exercises worker interruption, cancellation, and approval.
-The integrity check kills the worker around publication and injects a storage
-failure at a review checkpoint. `--json` saves request order and timings.
+terminal, and exercises worker interruption, cancellation, and approval. It
+also checks scrolling and approval controls on an 80×24 terminal.
+The integrity check kills the worker around report checkpoints and publication
+and injects a storage failure. `--json` saves request order and timings.
 
 ```bash
 node scripts/openfrost-preview-jobs.mjs <installed-openfrost-bundle-js> <node-pty-module-dir> --json /tmp/openfrost-jobs-results.json

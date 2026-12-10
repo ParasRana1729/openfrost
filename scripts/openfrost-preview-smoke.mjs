@@ -109,7 +109,7 @@ export function projectSessions(homeDir, dir) {
 		.map((name) => join(dirPath, name));
 }
 
-function readEntries(file) {
+export function readEntries(file) {
 	if (!file || !existsSync(file)) return [];
 	return readFileSync(file, "utf8")
 		.trim()
@@ -150,6 +150,14 @@ export async function send(state, text) {
 
 const clear = (state) => state.pty.write("\x03");
 export const watch = (state, marker, timeout) => until(() => state.raw.includes(marker), marker, state, timeout);
+
+function waitForSavedReply(state, offset, requestNumber, label) {
+	// A repaint can show the previous turn's saved status while the new prompt is still in the editor.
+	return until(() => {
+		const stream = state.raw.indexOf(`STREAM_${requestNumber} `, offset);
+		return stream >= 0 && state.raw.includes("Last turn: saved", stream);
+	}, label, state);
+}
 
 export async function quit(state) {
 	await send(state, "/quit");
@@ -233,8 +241,10 @@ export async function startProvider(handleRequest) {
 	let serverError;
 	const server = createServer(async (req, res) => {
 		const socket = req.socket;
-		openSockets.add(socket);
-		socket.once("close", () => openSockets.delete(socket));
+		if (!openSockets.has(socket)) {
+			openSockets.add(socket);
+			socket.once("close", () => openSockets.delete(socket));
+		}
 		try {
 			const chunks = [];
 			for await (const chunk of req) chunks.push(chunk);
@@ -429,6 +439,12 @@ async function runCoreScenario(spawnPty, entry, scenario) {
 		await watch(first, "OpenFrost ready");
 		if (scenario.endsWith("-no-learning")) await watch(first, "Learning disabled");
 		console.log(`Ready status rendered ${Math.round(performance.now() - first.launched)} ms after launch`);
+		await send(first, "/theme");
+		await watch(first, "Hearth");
+		assertContainsAll(first.raw, ["Choose a theme", "Trail (current)", "Fir"], "Theme picker choices");
+		first.pty.write("\x1b[B\r");
+		await watch(first, "●");
+		assert.equal(readFileSync(join(home, "theme"), "utf8").trim(), "openfrost-fir");
 		await send(first, "! preview-shell-probe");
 		await watch(first, "This command is unavailable");
 		clear(first);
@@ -487,12 +503,22 @@ async function runCoreScenario(spawnPty, entry, scenario) {
 
 		const crash = launch("crash", project);
 		await watch(crash, "OpenFrost ready");
+		await watch(crash, "●");
+		await send(crash, "/theme");
+		await watch(crash, "Fir (current)");
+		crash.pty.write("\x1b[B\x1b[B\r");
+		await watch(crash, "⌂");
+		assert.equal(readFileSync(join(home, "theme"), "utf8").trim(), "openfrost-hearth");
 		await send(crash, "/resume");
 		await watch(crash, "Explain the build failure");
 		crash.pty.write("\r");
 		await watch(crash, "Resumed session");
 		await watch(crash, "ANSWER_COMPLETE");
 		await watch(crash, "Last turn: canceled");
+		await send(crash, "/theme");
+		await watch(crash, "Hearth (current)");
+		crash.pty.write("\r");
+		await until(() => readFileSync(join(home, "theme"), "utf8").trim() === "openfrost-light/openfrost-dark", "Trail restored", crash);
 		assert.equal(requests.length, 2, "Resume must not replay a canceled turn");
 		await send(crash, "Interrupt this turn");
 		await watch(crash, "STREAM_3");
@@ -980,7 +1006,7 @@ async function runRecallScenario(spawnPty, entry, priorEntry) {
 
 			const repeatOffset = state.raw.length;
 			await send(state, l1Prompt);
-			await until(() => state.raw.slice(repeatOffset).includes("Last turn: saved"), `${label} repeat prompt saved`, state);
+			await waitForSavedReply(state, repeatOffset, before + 2, `${label} repeat prompt saved`);
 			assert.equal(requests.length, before + 2);
 			assert(!state.raw.slice(repeatOffset).includes("Share recalled outcome?"));
 			assert.equal(requestText(requests.at(-1)).filter((part) => part.includes(fixture.outcomeText)).length, 1);
@@ -1094,7 +1120,7 @@ async function runRecallScenario(spawnPty, entry, priorEntry) {
 		await watch(forgotten, "Last turn: saved");
 		const forgottenOffset = forgotten.raw.length;
 		await send(forgotten, "Continue the previous analysis");
-		await until(() => forgotten.raw.slice(forgottenOffset).includes("Last turn: saved"), "Forgotten recall follow-up saved", forgotten);
+		await waitForSavedReply(forgotten, forgottenOffset, reqCount + 1, "Forgotten recall follow-up saved");
 		assert.equal(requests.length, reqCount + 1);
 		assertExcludesAll(forgotten.raw.slice(forgottenOffset), ["Share session history?"], "Forgotten recall needs no consent");
 		assertExcludesAll(requestText(requests.at(-1)).join("\n"), [betaFixture.outcomeText, betaData.source.sha256], "Forgotten recall payload");
@@ -3325,7 +3351,7 @@ async function runVerifyOutcomeScenario(spawnPty, entry, priorEntry) {
 		await watch(forgetReplay, "Last turn: saved");
 		const fReplayOffset = forgetReplay.raw.length;
 		await send(forgetReplay, "Continue after forget");
-		await until(() => forgetReplay.raw.slice(fReplayOffset).includes("Last turn: saved"), "Forgotten replay turn saved", forgetReplay);
+		await waitForSavedReply(forgetReplay, fReplayOffset, reqCount + 1, "Forgotten replay turn saved");
 		assert.equal(requests.length, reqCount + 1);
 		assertExcludesAll(requestText(requests.at(-1)).join("\n"), [alphaSummary, alphaSha], "Forgotten learned history omitted");
 		await quit(forgetReplay);

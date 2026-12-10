@@ -51,6 +51,8 @@ export interface ReadToolDetails {
  * Override these to delegate file reading to remote systems (for example SSH).
  */
 export interface ReadOperations {
+	/** Resolve the input path. By default, try local filename variants. */
+	resolvePath?: (path: string, cwd: string) => string | Promise<string>;
 	/** Read file contents as a Buffer */
 	readFile: (absolutePath: string) => Promise<Buffer>;
 	/** Check if file is readable (throw if not) */
@@ -264,7 +266,7 @@ export function createReadToolDefinition(
 
 					(async () => {
 						try {
-							const absolutePath = await resolveReadPathAsync(path, ctx?.cwd || cwd);
+							const absolutePath = await (ops.resolvePath ?? resolveReadPathAsync)(path, ctx?.cwd || cwd);
 							if (aborted) return;
 							// Check if file exists and is readable.
 							await ops.access(absolutePath);

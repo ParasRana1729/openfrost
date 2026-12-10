@@ -1,5 +1,8 @@
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
 import { resetCapabilitiesCache, setCapabilities } from "@earendil-works/pi-tui";
 import { afterEach, describe, expect, it } from "vitest";
+import { getThemesDir } from "../src/config.ts";
 import {
 	detectColorFgBgTheme,
 	detectTerminalTheme,
@@ -7,9 +10,25 @@ import {
 	parseAutoThemeSetting,
 	resolveThemeSetting,
 } from "../src/modes/interactive/theme/theme.ts";
+import { validateThemeJson } from "../src/modes/interactive/theme/theme-schema.ts";
 
 afterEach(() => {
 	resetCapabilitiesCache();
+});
+
+it.each([
+	["dark", "dark"],
+	["light", "light"],
+	["fir", "dark"],
+	["hearth", "dark"],
+	["focus-light", "light"],
+	["focus-dark", "dark"],
+	["liquid", "dark"],
+])("ships a valid OpenFrost %s palette", (variant, appearance) => {
+	const name = `openfrost-${variant}`;
+	const json: unknown = JSON.parse(readFileSync(join(getThemesDir(), `${name}.json`), "utf8"));
+	expect(validateThemeJson(name, json)).toMatchObject({ name, appearance });
+	expect(getThemeByName(name)?.name).toBe(name);
 });
 
 describe("detectColorFgBgTheme", () => {

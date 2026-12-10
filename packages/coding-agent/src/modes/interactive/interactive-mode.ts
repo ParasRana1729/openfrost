@@ -21,6 +21,7 @@ import type {
 	AutocompleteItem,
 	AutocompleteProvider,
 	EditorComponent,
+	EditorTheme,
 	Keybinding,
 	KeyId,
 	MarkdownTheme,
@@ -159,7 +160,7 @@ import { playArmin3d, playPiLogo3d } from "./components/easter-egg-3d.lazy.ts";
 import { ExtensionEditorComponent } from "./components/extension-editor.ts";
 import { ExtensionInputComponent } from "./components/extension-input.ts";
 import { ExtensionSelectorComponent } from "./components/extension-selector.ts";
-import { FooterComponent, formatTokens } from "./components/footer.ts";
+import { FooterComponent, type FooterLayout, formatTokens } from "./components/footer.ts";
 import { formatKeyText, keyDisplayText, keyHint, keyText, rawKeyHint } from "./components/keybinding-hints.ts";
 import { LoginDialogComponent } from "./components/login-dialog.ts";
 import { createMarkdownTransform } from "./components/markdown-transform.ts";
@@ -486,6 +487,21 @@ export interface InteractiveModeOptions {
 	tuiMode?: TuiMode;
 	/** Initial interactive theme setting for this invocation. */
 	initialThemeSetting?: string;
+	/** Themes exposed by the packaged host's /theme command. */
+	themePicker?: {
+		choices: readonly { label: string; setting: string }[];
+		save: (setting: string) => void;
+	};
+	/** Visual treatment for a packaged host. Shared input, transcript and session behavior stays native. */
+	presentation?: {
+		header: (cwd: string, requestRender?: () => void) => Component & { dispose?(): void };
+		canvasLine: (line: string, width: number) => string;
+		userMessage: (body: Component) => Component;
+		assistantMessage: (body: Component) => Component;
+		editor: Pick<EditorTheme, "contentLine" | "placeholder">;
+		codeBlock: MarkdownTheme["frameCodeBlock"];
+		footer: FooterLayout;
+	};
 	/** Terminal implementation. Defaults to the current process terminal. */
 	terminal?: Terminal;
 	/** Limit the host's command surface for a packaged interactive application. */
@@ -701,7 +717,7 @@ export class InteractiveMode {
 	private headerContainer: Container;
 
 	// Built-in header (logo + keybinding hints + changelog)
-	private builtInHeader: Component | undefined = undefined;
+	private builtInHeader: (Component & { dispose?(): void }) | undefined = undefined;
 
 	// Custom header from extension (undefined = use built-in header)
 	private customHeader: (Component & { dispose?(): void }) | undefined = undefined;
@@ -754,6 +770,7 @@ export class InteractiveMode {
 			showHardwareCursor: this.settingsManager.getShowHardwareCursor(),
 			logDirectory: getAgentDir(),
 			terminal: options.terminal,
+			canvasLine: options.presentation?.canvasLine,
 			onRightClickPaste: this.onRightClickPaste,
 			fullscreenCopyOnSelect: this.settingsManager.getFullscreenCopyOnSelect(),
 			fullscreenWheelScrollLines: this.settingsManager.getFullscreenWheelScrollLines(),
@@ -775,7 +792,8 @@ export class InteractiveMode {
 		setKeybindings(this.keybindings);
 		const editorPaddingX = this.settingsManager.getEditorPaddingX();
 		const autocompleteMaxVisible = this.settingsManager.getAutocompleteMaxVisible();
-		this.defaultEditor = new CustomEditor(this.ui, getEditorTheme(), this.keybindings, {
+		const editorTheme = { ...getEditorTheme(), ...options.presentation?.editor };
+		this.defaultEditor = new CustomEditor(this.ui, editorTheme, this.keybindings, {
 			paddingX: editorPaddingX,
 			autocompleteMaxVisible,
 			embedWorkingStatus: true,
@@ -784,7 +802,7 @@ export class InteractiveMode {
 		this.editorContainer = new Container();
 		this.editorContainer.addChild(this.editor as Component);
 		this.footerDataProvider = new FooterDataProvider(this.sessionManager.getCwd());
-		this.footer = new FooterComponent(this.session, this.footerDataProvider);
+		this.footer = new FooterComponent(this.session, this.footerDataProvider, options.presentation?.footer);
 		this.footer.setAutoCompactEnabled(this.session.autoCompactionEnabled);
 		this.footerContainer = new Container();
 		this.footerContainer.addChild(this.footer);
@@ -862,6 +880,9 @@ export class InteractiveMode {
 			description: command.description,
 			...(command.argumentHint && { argumentHint: command.argumentHint }),
 		}));
+		if (this.options.themePicker && (!allowed || allowed.has("theme"))) {
+			slashCommands.push({ name: "theme", description: "Choose a theme" });
+		}
 
 		const modelCommand = slashCommands.find((command) => command.name === "model");
 		if (modelCommand) {
@@ -1064,6 +1085,7 @@ export class InteractiveMode {
 			showHardwareCursor,
 			logDirectory: getAgentDir(),
 			terminal,
+			canvasLine: this.options.presentation?.canvasLine,
 			onRightClickPaste: this.onRightClickPaste,
 			fullscreenCopyOnSelect: this.settingsManager.getFullscreenCopyOnSelect(),
 			fullscreenWheelScrollLines: this.settingsManager.getFullscreenWheelScrollLines(),
@@ -1155,7 +1177,13 @@ export class InteractiveMode {
 		await this.themeController.waitForTerminalColors();
 
 		// Add header with keybindings from config (unless silenced)
-		if (this.shouldShowStartupHeader()) {
+		if (this.options.presentation) {
+			this.builtInHeader = this.options.presentation.header(this.sessionManager.getCwd(), () => {
+				this.ui.requestRender();
+			});
+			this.headerContainer.addChild(this.builtInHeader);
+			this.headerContainer.addChild(new Spacer(1));
+		} else if (this.shouldShowStartupHeader()) {
 			const showDetails = this.shouldShowStartupDetails();
 			// Built on demand so the header follows theme changes. The logo's first line carries the version,
 			// its second line the first line of key hints. Terminals that cannot render the logo get a
@@ -1569,6 +1597,7 @@ export class InteractiveMode {
 		return {
 			...getMarkdownTheme(),
 			codeBlockIndent: this.settingsManager.getCodeBlockIndent(),
+			frameCodeBlock: this.options.presentation?.codeBlock,
 		};
 	}
 
@@ -3439,6 +3468,26 @@ export class InteractiveMode {
 			}
 
 			// Handle commands
+			const themePicker = this.options.themePicker;
+			if (command === "theme" && themePicker) {
+				this.editor.setText("");
+				const current = this.themeController.getThemeSelection();
+				const labels = themePicker.choices.map(({ label, setting }) =>
+					setting === current ? `${label} (current)` : label,
+				);
+				const selected = await this.showExtensionSelector("Choose a theme", labels);
+				const choice = selected === undefined ? undefined : themePicker.choices[labels.indexOf(selected)];
+				if (choice && choice.setting !== current) {
+					try {
+						themePicker.save(choice.setting);
+						this.themeController.setThemeSetting(choice.setting);
+						this.ui.requestRender();
+					} catch (error) {
+						this.showError(`Could not save theme: ${error instanceof Error ? error.message : String(error)}`);
+					}
+				}
+				return;
+			}
 			if (text === "/settings") {
 				this.showSettingsSelector();
 				this.editor.setText("");
@@ -3755,6 +3804,9 @@ export class InteractiveMode {
 						this.hiddenThinkingLabel,
 						this.outputPad,
 						this.getMarkdownTransformers(),
+						undefined,
+						undefined,
+						this.options.presentation?.assistantMessage,
 					);
 					this.streamingMessage = event.message;
 					this.chatContainer.addChild(this.streamingComponent);
@@ -4224,6 +4276,7 @@ export class InteractiveMode {
 								this.getMarkdownTransformers(),
 								options?.messageId,
 								options?.timestamp,
+								this.options.presentation?.userMessage,
 							);
 							this.chatContainer.addChild(userComponent);
 						}
@@ -4235,6 +4288,7 @@ export class InteractiveMode {
 							this.getMarkdownTransformers(),
 							options?.messageId,
 							options?.timestamp,
+							this.options.presentation?.userMessage,
 						);
 						this.chatContainer.addChild(userComponent);
 					}
@@ -4254,6 +4308,7 @@ export class InteractiveMode {
 					this.getMarkdownTransformers(),
 					options?.messageId,
 					options?.timestamp,
+					this.options.presentation?.assistantMessage,
 				);
 				this.chatContainer.addChild(assistantComponent);
 				break;
@@ -5681,6 +5736,7 @@ export class InteractiveMode {
 				initialSearchInput,
 				(model) => selectModel(model, true),
 				defaultProvider && defaultModel ? { provider: defaultProvider, id: defaultModel } : undefined,
+				this.options.allowedSlashCommands?.has("login") ?? true,
 			);
 			return { component: selector, focus: selector, dispose: () => selector.dispose() };
 		});
@@ -7414,6 +7470,7 @@ export class InteractiveMode {
 		this.clearStatusIndicator();
 		this.themeController.disableAutoSync();
 		this.clearExtensionTerminalInputListeners();
+		this.builtInHeader?.dispose?.();
 		this.footer.dispose();
 		this.footerDataProvider.dispose();
 		if (this.unsubscribe) {

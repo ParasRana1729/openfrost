@@ -1,8 +1,8 @@
 import { constants } from "node:fs";
-import { join, relative, resolve } from "node:path";
+import { relative, resolve } from "node:path";
 import type { Api, Model } from "@earendil-works/pi-ai";
-import { ModelRuntime } from "../core/model-runtime.ts";
 import type { Job, JobInput, JobModel, JobRecipient } from "./jobs-types.ts";
+import { createPreviewModelRuntime } from "./preview-models.ts";
 import type { projectFileAccess } from "./project-files.ts";
 import { recipientFor } from "./turn-lifecycle.ts";
 
@@ -57,12 +57,7 @@ export function sameJobRecipient(left: JobRecipient, right: JobRecipient): boole
 }
 
 export async function resolveJobModel(agentDir: string, ref: JobModel, signal: AbortSignal) {
-	const runtime = await ModelRuntime.create({
-		authPath: join(agentDir, "auth.json"),
-		modelsPath: join(agentDir, "models.json"),
-		allowModelNetwork: false,
-		signal,
-	}).catch(() => {
+	const runtime = await createPreviewModelRuntime(agentDir, signal).catch(() => {
 		throw new Error("Could not load the preview model configuration. Check models.json and auth.json.");
 	});
 	const model = runtime.getPhysicalModel(ref.provider, ref.id);
