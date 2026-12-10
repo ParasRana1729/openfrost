@@ -220,7 +220,10 @@ export function openProjectStorage(
 	cwd: string,
 	options?: OpenProjectStorageOptions,
 ): ProjectStorageLease {
-	const directory = join(home, "projects", projectId(cwd));
+	return openStorageLease(join(home, "projects", projectId(cwd)), options);
+}
+
+export function openStorageLease(directory: string, options?: OpenProjectStorageOptions): ProjectStorageLease {
 	const firstCreated = mkdirSync(directory, { recursive: true, mode: 0o700 });
 	if (firstCreated) {
 		fsyncDirectories(collectCreatedDirectoriesToFsync(firstCreated, directory));

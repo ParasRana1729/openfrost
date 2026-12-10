@@ -52,6 +52,39 @@ before opening another preview for the same project. Recovery preserves damaged
 headers in the project’s quarantine directory and keeps a backup of repaired
 tails.
 
+### Review reports with `/jobs` on Linux
+
+Use a project with a Markdown rubric, three Markdown reports, and a course
+schedule containing a dated deadline. Start `openfrost-preview` in that
+project and choose a configured model.
+
+1. Open `/jobs` and choose **Review reports**. Enter the rubric path, then
+   each report path in selection order. Submit a blank path to finish the
+   list, enter the review instruction, and confirm **Submit job** after
+   checking the files, model, and endpoint. Copy the saved job ID.
+2. While report 1 is running, return to **Project jobs** and choose **Ask
+   with priority**. Enter the schedule path and ask “What's due tomorrow?”
+   Confirm the inputs. After report 1, the question gets the project's next
+   job request. Use **Refresh**, then **Read answer** to open the saved answer.
+3. Close the terminal during report 2. Start the command again in the same
+   project with the same preview home and open `/jobs`. Select the original
+   ID and refresh to see the checkpoints. If the worker itself stopped during
+   a request, choose **Retry step** to retry explicitly. **Pause** waits for
+   the current step to finish, and **Cancel job** stops an active request.
+4. Choose **Inspect draft** when feedback is ready. Scroll with the arrow or
+   page keys and check the destination. Press Enter to open the save choices,
+   then choose **Approve and save**. Escape leaves the draft private. If
+   `feedback.md` already exists, choose **Change filename**, inspect the draft
+   at its new destination, and approve again.
+
+A review accepts up to eight reports and one rubric, each up to 32 KiB of
+UTF-8 text. A question accepts one schedule within the same limit. Approving
+a job lets the worker use the selected snapshots. Each review request gets
+one report and the rubric. A changed endpoint requires fresh approval, and
+job requests have no tools. Job files live under `jobs/` in the preview home.
+Choose **Ask in queue** to run a question after ready reviews, as in the
+baseline trial below.
+
 ### Recover a legacy Windows project lock
 
 If startup says “This project is open in another preview”, first `/quit` the
@@ -243,6 +276,17 @@ plain prompts, streamed output, the `/resume` picker, concurrent access,
 cancellation, process termination, torn-tail recovery, and project isolation. It
 also reopens a healthy session beside a damaged header and verifies consent when
 a session containing an earlier attachment changes providers.
+
+On Linux, run the packaged `/jobs` scenario and its worker recovery checks.
+The scenario compares priority and queued answers, closes and reopens the
+terminal, and exercises worker interruption, cancellation, and approval.
+The integrity check kills the worker around publication and injects a storage
+failure at a review checkpoint. `--json` saves request order and timings.
+
+```bash
+node scripts/openfrost-preview-jobs.mjs <installed-openfrost-bundle-js> <node-pty-module-dir> --json /tmp/openfrost-jobs-results.json
+node scripts/openfrost-preview-jobs-integrity.mjs <installed-openfrost-bundle-js>
+```
 
 `recall` seeds two projects with a shared symptom and conflicting fixes. The
 smoke verifies that each fresh session offers the correct outcome, opens the

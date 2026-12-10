@@ -59,3 +59,10 @@ whenever acceptance evidence changes.
 | L3 · Reuse approved version | Verified on Linux | Matching requests offered the approved version and model destination before dispatch. Declined drafts stayed inactive, and the preview granted zero tools. |
 | L4 · Edit, disable, revert, forget | Verified on Linux | Owner actions persisted across relaunch. Changed prerequisites required confirmation. A disabled version stayed out of reuse, and forgetting kept the transcript while removing the chosen procedure or outcome from retrieval. |
 | Paired learning trials | Verified on Linux | The scripted comparison saved all eight final answers. Three active skills removed one repeated explanation each. Both live enabled arms were correct first time, and both live disabled arms were correct after one explanation. Public compatibility remains tracked separately. [Paired trial record](docs/openfrost-preview-verification.md#paired-learning-trials) |
+
+## Linux project jobs
+
+The packaged jobs candidate passed the priority comparison, terminal detach
+and reopen, worker interruption, storage failure, and create-only publication
+checks. The tmux demo and a live synthetic report review also saved approved
+feedback. [Demo](docs/openfrost-core-preview.md#review-reports-with-jobs-on-linux) · [Rehearsal results](docs/openfrost-preview-verification.md#linux-project-jobs-rehearsal)
