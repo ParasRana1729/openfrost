@@ -3,6 +3,9 @@
 OpenFrost is an independent personal terminal agent for work across your
 projects.
 
+Open [the interactive showcase](docs/index.html) in a browser from a local
+checkout to try a background report review with sample files.
+
 ## Documentation
 
 - [Product specification](PRD.md) defines core sessions, project learning, and the criteria for release.
