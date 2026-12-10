@@ -1,0 +1,119 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="theme-color" content="#0a1218">
+  <meta name="description" content="Try OpenFrost's background report review. Choose the files, ask a priority question, and approve the feedback in a guided terminal demo.">
+  <title>OpenFrost | Personal terminal agent</title>
+  <link rel="icon" href="showcase/mark.svg">
+  <link rel="stylesheet" href="showcase/site.css">
+  <script src="showcase/demo.js" defer></script>
+</head>
+<body>
+  <a class="skip" href="#main">Skip to content</a>
+  <header class="mast">
+    <div class="shell mast-inner">
+    <a class="home-mark" href="#main" aria-label="OpenFrost home"><img src="showcase/mark.svg" width="28" height="28" alt=""><span>Personal terminal agent</span></a>
+    <nav aria-label="Main navigation"><a href="#demo">Demo</a><a href="#memory">Project memory</a><a href="#install">Install</a><a href="https://github.com/ParasRana1729/openfrost">GitHub <span aria-hidden="true">↗</span></a></nav>
+    </div>
+  </header>
+  <main id="main">
+    <section class="hero" aria-labelledby="hero-title">
+      <div class="hero-spread shell">
+      <div class="hero-content">
+        <span class="mobile-descriptor">Personal terminal agent</span>
+        <h1 id="hero-title">OpenFrost</h1>
+        <p>Close the terminal.<br>Your review keeps running.</p>
+        <a class="hero-action" href="#demo">Try the report review <span aria-hidden="true">↓</span></a>
+      </div>
+      <div class="terrain" aria-hidden="true">
+        <div class="plot">
+          <img src="showcase/massif.webp" alt="" width="1350" height="770" fetchpriority="high">
+        </div>
+      </div>
+      </div>
+    </section>
+    <section id="demo" class="demo shell" aria-labelledby="demo-title">
+      <div class="demo-guide">
+        <h2 id="demo-title">A question in the queue.</h2>
+        <p id="demo-scenario">Join a running review of three lab reports. Queue a student’s deadline question, then close and reopen the terminal.</p>
+        <nav class="steps" aria-label="Explore the review steps" id="steps" hidden>
+          <button data-step="0"><span>01</span> Inputs</button>
+          <button data-step="1"><span>02</span> Job queue</button>
+          <button data-step="2"><span>03</span> Feedback</button>
+        </nav>
+        <a class="guide-link" href="#evidence-title">Read the test notes <span aria-hidden="true">↓</span></a>
+      </div>
+      <div class="console">
+        <div class="bar"><span class="terminal-path"><b aria-hidden="true">❯</b> cs310-lab / review-01</span><span class="local">Browser demo</span></div>
+        <div class="workbench">
+          <div class="screen">
+            <div id="demo-content">
+              <h3 tabindex="-1">Choose your reports</h3>
+              <p>Each report is paired with <code>rubric.md</code> for its review.</p>
+              <fieldset id="reports" disabled><legend>Reports to review</legend>
+                <label><input type="checkbox" value="0" checked>Cache eviction latency</label>
+                <label><input type="checkbox" value="1" checked>Lock contention</label>
+                <label><input type="checkbox" value="2" checked>Page fault recovery</label>
+              </fieldset>
+              <p class="selection-note" role="status"></p>
+              <div class="query"><code>Review instruction</code><p>Give each author feedback on clarity, evidence, and next steps.</p></div>
+              <p class="hint">This browser demo uses sample answers and feedback.</p>
+            </div>
+            <div class="demo-controls" id="demo-controls" hidden><button class="button small" id="advance">Submit job <span aria-hidden="true">→</span></button><button class="secondary" id="alternative" hidden></button></div>
+            <a id="demo-install" class="text-link" href="#install" hidden>Linux release and setup <span aria-hidden="true">↓</span></a>
+            <noscript><p>In the terminal, submit the review, ask a priority question, and inspect the draft before saving it. Enable JavaScript to try those choices here.</p></noscript>
+          </div>
+        </div>
+      </div>
+      <p class="caption">The Linux <code>/jobs</code> workflow, simulated with sample files in your browser.</p>
+    </section>
+    <section class="shell evidence" aria-labelledby="evidence-title">
+      <div><h2 id="evidence-title">While the terminal was closed</h2>
+        <p>We closed the terminal halfway through the Linux test and reopened the same job. Here’s what the worker had on disk.</p>
+        <details class="rehearsal"><summary>How it was tested</summary><p>A Linux terminal test submitted three reports and a priority question. The terminal closed during report 2. Reopening the original job showed report 3 running and sent zero extra requests.</p>
+          <a href="openfrost-preview-verification.md" download>Download the verification record (.md)</a>
+        </details>
+      </div>
+      <figure class="checkpoint">
+        <figcaption>Checkpoint on reopen</figcaption>
+        <ol><li>Cache eviction latency <strong>Saved</strong></li><li>Lock contention <strong>Saved</strong></li><li>Page fault recovery <strong>Running</strong></li></ol>
+      </figure>
+    </section>
+    <section class="shell memory" id="memory" aria-labelledby="memory-title">
+      <div><h2 id="memory-title">Project memory</h2><p class="intro">When a bug returns, your project’s history can point you back to the fix and the evidence you saved.</p></div>
+      <div class="commands">
+        <details open><summary><code>/resume</code><span>Reopen a session</span></summary><p>Return to a saved answer and see where an interrupted follow-up stopped. You choose when to retry.</p></details>
+        <details><summary><code>/verify-outcome</code><span>Record a verified fix</span></summary><p>Describe what worked and paste an excerpt of the evidence you checked. When the problem returns in this project, inspect the source and choose whether to share the fix with your model.</p></details>
+        <details><summary><code>/skills</code><span>Reuse a procedure</span></summary><p>Review a draft based on a verified outcome. Approve a version to make it available the next time a task matches.</p></details>
+      </div>
+    </section>
+    <section id="install" class="shell install" aria-labelledby="install-title">
+      <div><h2 id="install-title">Run it on Linux</h2><p>OpenFrost 0.1.0 includes saved sessions, verified fixes, and project skills. Running <code>/jobs</code> on Linux requires a development checkout. You can <a href="#demo">try the report review in your browser</a>.</p></div>
+      <div class="install-links">
+        <p><a href="https://github.com/ParasRana1729/openfrost/releases/tag/openfrost-v0.1.0">Download OpenFrost 0.1.0 for Linux x86_64</a></p>
+        <details><summary>Install the public release</summary>
+          <p>Use Node 26.13.1 in an interactive terminal or tmux. Download <code>openfrost-preview-0.1.0.tgz</code> and <code>SHA256SUMS</code> from the release into the same directory. Quit any running preview, then verify and install the package from that directory.</p>
+          <pre><code>sha256sum --ignore-missing --check SHA256SUMS &amp;&amp;
+  npm install -g --ignore-scripts ./openfrost-preview-0.1.0.tgz</code></pre>
+          <p>Run <code>openfrost-preview</code> in your project. Choose a configured model with <code>/model</code> or reopen a session with <code>/resume</code>.</p>
+        </details>
+        <details><summary>Build the development jobs preview</summary>
+          <p>To run <code>/jobs</code> locally, you need an existing development checkout containing commit <code>2448f6923</code>. The jobs build has no public download.</p>
+          <p>From that checkout, follow <strong>Build and verify</strong> in <code>docs/openfrost-release.md</code> to produce the local tarball.</p>
+          <p>Quit any running preview, then install the locally built tarball into your npm prefix.</p>
+          <pre><code>npm install -g --ignore-scripts ./.artifacts/openfrost-preview-0.1.0.tgz</code></pre>
+        </details>
+        <details><summary>Run a review in the development build</summary>
+          <ol><li>Place your rubric, reports and a dated schedule in your project. Launch <code>openfrost-preview</code> there and choose a configured model with <code>/model</code>.</li>
+            <li>Open <code>/jobs</code> and choose <strong>Review reports</strong>. Enter the rubric path, then each report path. Submit a blank path to finish the list.</li>
+            <li>Enter a review instruction, such as “Give each author feedback against the rubric.” Check the files, model, and endpoint, then choose <strong>Submit job</strong>.</li>
+            <li>Choose <strong>Ask with priority</strong>, enter the schedule path and question, and confirm the inputs. Reopen the original job to inspect and approve the feedback.</li></ol>
+        </details>
+      </div>
+    </section>
+  </main>
+  <footer class="shell"><a class="brand" href="#main"><img src="showcase/mark.svg" width="24" height="24" alt="">OpenFrost</a><a href="https://github.com/ParasRana1729/openfrost">Source on GitHub ↗</a></footer>
+</body>
+</html>
