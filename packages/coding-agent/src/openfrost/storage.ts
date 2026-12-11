@@ -220,7 +220,10 @@ export function openProjectStorage(
 	cwd: string,
 	options?: OpenProjectStorageOptions,
 ): ProjectStorageLease {
-	const directory = join(home, "projects", projectId(cwd));
+	return openStorageLease(join(home, "projects", projectId(cwd)), options);
+}
+
+export function openStorageLease(directory: string, options?: OpenProjectStorageOptions): ProjectStorageLease {
 	const firstCreated = mkdirSync(directory, { recursive: true, mode: 0o700 });
 	if (firstCreated) {
 		fsyncDirectories(collectCreatedDirectoriesToFsync(firstCreated, directory));
@@ -473,8 +476,12 @@ export function openProjectStorage(
 			},
 		});
 	} catch (error) {
-		if ((error as NodeJS.ErrnoException).code === "ELOCKED") {
-			throw new Error("This project is open in another preview. Close it or retry after ten seconds if it crashed.");
+		if (error instanceof Error && "code" in error && error.code === "ELOCKED") {
+			const message = "This project is open in another preview. Close it or retry after ten seconds if it crashed.";
+			// proper-lockfile identifies contention with the locked file. The filesystem adapter also
+			// rejects invalid lock entries with ELOCKED, without reporting contention for those entries.
+			if ("file" in error && error.file === canonicalDirectory) throw createLockError(message, "ELOCKED");
+			throw new Error(message, { cause: error });
 		}
 		throw error;
 	}

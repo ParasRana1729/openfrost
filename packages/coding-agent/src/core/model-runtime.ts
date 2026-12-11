@@ -121,6 +121,8 @@ export interface CreateModelRuntimeOptions {
 	/** Timeout for the create-time network model refresh. */
 	modelRefreshTimeoutMs?: number;
 	catalogBaseUrl?: string;
+	/** Host-provided catalogs that can refresh directly when the shared catalog is disabled. */
+	directCatalogProviders?: readonly Provider[];
 	/** Optional caller cancellation for initial cache restoration and availability checks. */
 	signal?: AbortSignal;
 	/** Skip initial catalog and availability refresh. Static models remain available. */
@@ -185,6 +187,7 @@ export class ModelRuntime implements Models {
 	private readonly compositionErrors = new Map<string, string>();
 	private readonly modelsPath: string | undefined;
 	private readonly modelNetworkEnabled: boolean;
+	private readonly directCatalogProviderIds: ReadonlySet<string>;
 	private config: ModelConfig;
 	private snapshot: ModelRuntimeSnapshot = {
 		all: [],
@@ -206,11 +209,13 @@ export class ModelRuntime implements Models {
 		modelsStore: ModelsStore,
 		providers: readonly Provider[],
 		modelNetworkEnabled: boolean,
+		directCatalogProviderIds: ReadonlySet<string>,
 	) {
 		this.credentials = credentials;
 		this.config = config;
 		this.modelsPath = modelsPath;
 		this.modelNetworkEnabled = modelNetworkEnabled;
+		this.directCatalogProviderIds = directCatalogProviderIds;
 		this.defaultBuiltins = new Map(providers.map((provider) => [provider.id, provider]));
 		for (const [providerId, provider] of this.defaultBuiltins) this.builtins.set(providerId, provider);
 		this.models = createModels({ credentials, modelsStore });
@@ -246,8 +251,9 @@ export class ModelRuntime implements Models {
 			config,
 			modelsPath,
 			modelsStore,
-			providers,
+			[...providers, ...(options.directCatalogProviders ?? [])],
 			process.env.PI_OFFLINE === undefined,
+			new Set(options.directCatalogProviders?.map((provider) => provider.id)),
 		);
 		runtime.configureRadiusProviders();
 		runtime.rebuildProviders();
@@ -927,17 +933,26 @@ export class ModelRuntime implements Models {
 		} else {
 			this.rebuildProviders();
 		}
-		const refreshOptions = {
-			...options,
-			allowNetwork: options.allowNetwork ?? this.modelNetworkEnabled,
-		};
+		const selected = options.providers ?? this.models.getProviders().map((provider) => provider.id);
+		const direct =
+			options.allowNetwork === undefined && !this.modelNetworkEnabled
+				? selected.filter((id) => this.directCatalogProviderIds.has(id))
+				: [];
+		const allowNetwork = options.allowNetwork ?? this.modelNetworkEnabled;
 		// Published pi-ai builds before ModelsStore returned void and accepted a provider ID.
 		// The fallback keeps source-mode CLI tests working without rebuilding workspace dependencies.
-		const result = ((await this.models.refresh(refreshOptions)) as ModelsRefreshResult | undefined) ?? {
-			aborted: refreshOptions.signal?.aborted ?? false,
-			errors: new Map(),
-		};
-		const errors = new Map(result.errors);
+		const refreshes: ModelsRefreshOptions[] = direct.length
+			? [
+					{
+						...options,
+						allowNetwork: false,
+						providers: selected.filter((id) => !this.directCatalogProviderIds.has(id)),
+					},
+					{ ...options, allowNetwork: true, providers: direct },
+				]
+			: [{ ...options, allowNetwork }];
+		const results = await Promise.all(refreshes.map((request) => this.models.refresh(request)));
+		const errors = new Map(results.flatMap((result) => (result ? [...result.errors] : [])));
 		this.updateModelSnapshot();
 		if (options.providers) {
 			await Promise.all(
@@ -958,7 +973,7 @@ export class ModelRuntime implements Models {
 				// Availability errors are recorded by the latest pass; refreshed models remain usable.
 			}
 		}
-		return { aborted: result.aborted || (options.signal?.aborted ?? false), errors };
+		return { aborted: results.some((result) => result?.aborted) || (options.signal?.aborted ?? false), errors };
 	}
 
 	registerNativeProvider(provider: Provider): void {

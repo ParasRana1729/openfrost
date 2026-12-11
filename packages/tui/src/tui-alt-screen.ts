@@ -167,6 +167,8 @@ interface SearchHighlightRange {
 }
 
 export interface TuiAltScreenOptions {
+	/** Paint a composited row, including unused cells, without changing the terminal palette. */
+	canvasLine?: (line: string, width: number) => string;
 	/**
 	 * Logical lines moved for each mouse-wheel event (default: 1). `"auto"` accelerates fast wheel
 	 * spins on terminals that send one event per notch. Alt+wheel moves five times as far.
@@ -253,6 +255,7 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 	};
 	private readonly wheelScroll: WheelScrollAccelerator;
 	private readonly mouseEnabled: boolean;
+	private readonly canvasLine?: (line: string, width: number) => string;
 	private readonly searchMatchStyle: (text: string) => string;
 	private readonly searchCurrentMatchStyle: (text: string) => string;
 	private readonly searchNavigationButtonStyle: (text: string, hovered: boolean) => string;
@@ -280,6 +283,7 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 		this.flashes = new AltScreenFlashContainer(() => this.requestRender());
 		this.wheelScroll = new WheelScrollAccelerator(options.wheelScrollLines ?? 1);
 		this.mouseEnabled = options.mouse ?? true;
+		this.canvasLine = options.canvasLine;
 		this.searchMatchStyle = options.searchMatchStyle ?? ((text) => `\x1b[4m${text}\x1b[24m`);
 		this.searchCurrentMatchStyle = options.searchCurrentMatchStyle ?? ((text) => `\x1b[1;7m${text}\x1b[22;27m`);
 		this.searchNavigationButtonStyle = options.searchNavigationButtonStyle ?? ((text) => text);
@@ -1724,6 +1728,11 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 		screen = this.compositeFlashes(screen, width, height);
 
 		const cursorPos = this.extractCursorPosition(screen, height);
+		const canvasLine = this.canvasLine;
+		if (canvasLine) {
+			while (screen.length < height) screen.push("");
+			screen = screen.map((line) => (isImageLine(line) ? line : canvasLine(line, width)));
+		}
 		screen = this.applyLineResets(screen).map((line) => {
 			if (isImageLine(line) || visibleWidth(line) <= width) return line;
 			return sliceByColumn(line, 0, width, true);

@@ -30,6 +30,7 @@ interface MarkdownSlot {
  */
 export class AssistantMessageComponent extends Container {
 	private contentContainer: Container;
+	private readonly hasBodyLayout: boolean;
 	private hideThinkingBlock: boolean;
 	private markdownTheme: MarkdownTheme;
 	private hiddenThinkingLabel: string;
@@ -53,6 +54,7 @@ export class AssistantMessageComponent extends Container {
 		markdownTransformers: readonly MarkdownTransformer[] = [],
 		messageId?: string,
 		timestamp?: string,
+		wrapBody?: (body: Component) => Component,
 	) {
 		super();
 
@@ -66,7 +68,8 @@ export class AssistantMessageComponent extends Container {
 
 		// Container for text/thinking content
 		this.contentContainer = new Container();
-		this.addChild(this.contentContainer);
+		this.hasBodyLayout = wrapBody !== undefined;
+		this.addChild(wrapBody?.(this.contentContainer) ?? this.contentContainer);
 
 		if (message) {
 			this.updateContent(message);
@@ -139,7 +142,7 @@ export class AssistantMessageComponent extends Container {
 		// Spacers are added lazily, right before the next visible content block. This puts a blank
 		// line before the first visible block and after each visible thinking run that is followed
 		// by more visible content, while hidden thinking runs without a label contribute nothing.
-		let needsSpacer = true;
+		let needsSpacer = !this.hasBodyLayout;
 		const addVisibleChild = (child: Component) => {
 			if (needsSpacer) {
 				this.contentContainer.addChild(new Spacer(1));

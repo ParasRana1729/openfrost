@@ -238,6 +238,10 @@ interface LayoutLine {
 export interface EditorTheme {
 	borderColor: (str: string) => string;
 	selectList: SelectListTheme;
+	/** Style a padded input row while preserving its cell width and cursor marker. */
+	contentLine?: (line: string, paddingX: number, first: boolean) => string;
+	/** Non-editable hint after the cursor when the buffer is empty. */
+	placeholder?: (availableWidth: number) => string;
 }
 
 export interface EditorOptions {
@@ -609,12 +613,18 @@ export class Editor implements Component, Focusable {
 				}
 			}
 
+			if (this.theme.placeholder && this.isEditorEmpty() && contentWidth > lineVisibleWidth) {
+				const hint = this.theme.placeholder(contentWidth - lineVisibleWidth);
+				displayText += hint;
+				lineVisibleWidth += visibleWidth(hint);
+			}
 			// Calculate padding based on actual visible width
 			const padding = " ".repeat(Math.max(0, contentWidth - lineVisibleWidth));
 			const lineRightPadding = cursorInPadding ? rightPadding.slice(1) : rightPadding;
 
 			// Render the line (no side borders, just horizontal lines above and below)
-			result.push(`${leftPadding}${displayText}${padding}${lineRightPadding}`);
+			const line = `${leftPadding}${displayText}${padding}${lineRightPadding}`;
+			result.push(this.theme.contentLine?.(line, paddingX, result.length === 1 && this.scrollOffset === 0) ?? line);
 		}
 
 		// Render bottom border (with scroll indicator if more content below)

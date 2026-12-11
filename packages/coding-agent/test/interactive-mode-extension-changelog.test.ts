@@ -7,7 +7,7 @@ import { ExtensionRunner } from "../src/core/extensions/runner.ts";
 import type { Extension, MarkdownMessageType, MarkdownTransformer } from "../src/core/extensions/types.ts";
 import { InMemorySettingsStorage, SettingsManager } from "../src/core/settings-manager.ts";
 import { getSourcePackageKey, type SourceInfo } from "../src/core/source-info.ts";
-import { InteractiveMode } from "../src/modes/interactive/interactive-mode.ts";
+import { InteractiveMode, type InteractiveModeOptions } from "../src/modes/interactive/interactive-mode.ts";
 import { initTheme } from "../src/modes/interactive/theme/theme.ts";
 import { stripAnsi } from "../src/utils/ansi.ts";
 
@@ -23,6 +23,7 @@ type ExtensionChangelogContext = {
 };
 
 type StartupNoticesContext = {
+	options: InteractiveModeOptions;
 	startupNoticesShown: boolean;
 	changelogMarkdown: string | undefined;
 	extensionChangelogUpdates: ExtensionChangelogUpdate[];
@@ -191,6 +192,7 @@ describe("InteractiveMode startup notices", () => {
 		// getMarkdownTransformers only reads the extensions' transformer registrations.
 		const runner = { extensions } as unknown as ExtensionRunner;
 		const context: StartupNoticesContext = {
+			options: {},
 			startupNoticesShown: false,
 			changelogMarkdown: "## [2.0.0]\n\n- :warning: Pi change",
 			extensionChangelogUpdates: [

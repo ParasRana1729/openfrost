@@ -127,6 +127,8 @@ jobs:
           $ptyDir = Join-Path $env:RUNNER_TEMP 'openfrost-preview-pty/node_modules/node-pty'
           node scripts/openfrost-preview-smoke.mjs $bundle $ptyDir --scenario all
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          node scripts/openfrost-preview-permissions.mjs $bundle $ptyDir
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           node scripts/openfrost-preview-stale-lock.mjs $bundle $ptyDir
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -167,7 +169,7 @@ jobs:
         shell: pwsh
         run: |
           $prior = (Resolve-Path '.artifacts/rollback/openfrost-preview-0.1.0-preview.2.tgz').Path
-          $candidate = (Resolve-Path '.artifacts/candidate/openfrost-preview-0.1.0.tgz').Path
+          $candidate = (Resolve-Path '.artifacts/candidate/openfrost-preview-0.2.0.tgz').Path
           foreach ($archive in @(@{ Path = $prior; Hash = $env:PRIOR_SHA256 }, @{ Path = $candidate; Hash = $env:CANDIDATE_SHA256 })) {
             $hash = (Get-FileHash -LiteralPath $archive.Path -Algorithm SHA256).Hash.ToLowerInvariant()
             Write-Host "Artifact: $($archive.Path) sha256=$hash"

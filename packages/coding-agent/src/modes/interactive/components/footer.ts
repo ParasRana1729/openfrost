@@ -44,6 +44,11 @@ export function formatCwdForFooter(cwd: string, home: string | undefined): strin
 	return relativeToHome === "" ? "~" : `~${sep}${relativeToHome}`;
 }
 
+export type FooterLayout = (
+	width: number,
+	fields: { directory: string; stats: string; model: string; statuses: ReadonlyMap<string, string> },
+) => string[];
+
 interface SessionStats {
 	session: AgentSession;
 	sessionId: string;
@@ -63,11 +68,13 @@ export class FooterComponent implements Component {
 	private autoCompactEnabled = true;
 	private session: AgentSession;
 	private footerData: ReadonlyFooterDataProvider;
+	private readonly layout?: FooterLayout;
 	private sessionStats?: SessionStats;
 
-	constructor(session: AgentSession, footerData: ReadonlyFooterDataProvider) {
+	constructor(session: AgentSession, footerData: ReadonlyFooterDataProvider, layout?: FooterLayout) {
 		this.session = session;
 		this.footerData = footerData;
+		this.layout = layout;
 	}
 
 	setSession(session: AgentSession): void {
@@ -254,6 +261,11 @@ export class FooterComponent implements Component {
 			}
 		}
 
+		const extensionStatuses = this.footerData.getExtensionStatuses();
+		if (this.layout) {
+			return this.layout(width, { directory: pwd, stats: statsLeft, model: rightSide, statuses: extensionStatuses });
+		}
+
 		const rightSideWidth = visibleWidth(rightSide);
 		const totalNeeded = statsLeftWidth + minPadding + rightSideWidth;
 
@@ -287,7 +299,6 @@ export class FooterComponent implements Component {
 		const lines = [pwdLine, dimStatsLeft + dimRemainder];
 
 		// Add extension statuses on a single line, sorted by key alphabetically
-		const extensionStatuses = this.footerData.getExtensionStatuses();
 		if (extensionStatuses.size > 0) {
 			const sortedStatuses = Array.from(extensionStatuses.entries())
 				.sort(([a], [b]) => a.localeCompare(b))

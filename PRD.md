@@ -44,7 +44,7 @@ After trying a saved answer, the developer runs `/verify-outcome`, describes wha
 
 - **Project and session.** Identify the project by its canonical working directory. Keep one authoritative versioned JSONL transcript per session in an isolated OpenFrost data home. Use stable references for projects, sessions, turns, outcomes, and source snapshots. Derive the session picker from local records. A project lock prevents competing writers.
 - **Turn lifecycle.** Execution runs in the foreground and stops when the process closes. Only a durable commit earns the saved status. Preserve original bytes during repair. The app owns cancellation, timeouts, status, and skill activation.
-- **Context.** An ordinary turn sends the bundled system prompt and conversation. The preview disables tools and ambient project resource discovery. Ask before sending history containing earlier attachments or recalled context to a different provider or endpoint. Render untrusted text safely. Keep credentials out of transcripts, diagnostics, outcomes, and learning records.
+- **Context.** An ordinary turn sends the bundled system prompt and conversation. Each opened session starts with file tools disabled. The user can enable project file reading or writing with `/permissions`. The preview disables shell commands and ambient project resource discovery. Ask before sending history containing file tool results, earlier attachments, or recalled context to a different provider or endpoint. Render untrusted text safely. Keep credentials out of transcripts, diagnostics, outcomes, and learning records.
 - **Recall.** Search active project history locally and read-only, up to 256 recent sessions and 16 MiB of reads. Offer at most one user-confirmed outcome tied to a saved turn, assistant answer, and matching source fingerprint. Opening the excerpt is local. Approval sends the displayed outcome summary and provenance.
 - **Recording.** Save one explicitly confirmed outcome per eligible turn. The latest user turn must have a durable saved answer. Store the user's result and pasted evidence with a fingerprint in the session transcript. Recording and drafting run locally. The evidence excerpt stays in local storage, and later sharing follows the recall and skill consent flow.
 - **Skill lifecycle.** Draft outside the execution loop. Processing the same outcome twice produces one draft. A declined draft stays inactive. A proposed update leaves the approved version in force until review. Changed prerequisites require verification before reuse. Disabled versions leave retrieval. Forgetting an outcome excludes it from future learning. Any search index must be rebuildable from the authoritative records.
@@ -65,9 +65,13 @@ Accept behavior through the **installed `openfrost-preview` terminal**. Extend t
 | L2–L4 · Skill lifecycle | Replay the same outcome twice and inspect the single draft. Reject a draft, approve a version, reuse it in a fresh session, change a prerequisite, and exercise edit, disable, revert, and forget. Check the version shown, permissions, and retained transcript. Compare recurring tasks with learning enabled and disabled for correctness, time to a verified result, repeated explanations, and unnecessary tool steps. Require a visible improvement and zero wrong-project recall, silent activation, or reuse of disabled versions. Repeat core regressions in both modes. |
 | Public compatibility | The first public release supports verified Linux x86_64 PTY and tmux combinations. Verify clean install, a real turn, resume, upgrade, downgrade, and terminal cleanup from release artifacts. Test a second OS family before advertising cross-platform support. A previous build must reopen safely or offer versioned recovery that preserves newer work. |
 
+## Linux Project Jobs
+
+On Linux, `/jobs` runs background report reviews and priority questions with explicitly selected text files and local approval of the resulting feedback. [Project jobs guide](docs/openfrost-core-preview.md#review-reports-with-jobs-on-linux)
+
 ## Out of Scope
 
-The core accepts text through the composer. The earlier file-attachment workflow is outside the current scope. Cross-project skill promotion, broader tool access, voice, scheduled or background work, additional providers, and other interfaces remain later candidates.
+The earlier file-attachment workflow, cross-project skill promotion, broader tool access, voice, scheduled jobs, additional providers, and other interfaces remain outside the current scope.
 
 ## Further Notes
 
