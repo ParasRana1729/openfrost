@@ -1,7 +1,8 @@
 import { createHash } from "node:crypto";
-import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { createAssistantMessageEventStream } from "@earendil-works/pi-ai";
 import { getModel } from "@earendil-works/pi-ai/compat";
 import { describe, expect, test, vi } from "vitest";
 import { createEventBus } from "../src/core/event-bus.ts";
@@ -14,6 +15,12 @@ import {
 import { type CustomMessage, convertToLlm } from "../src/core/messages.ts";
 import { SessionManager } from "../src/core/session-manager.ts";
 import { registerExperience } from "../src/openfrost/experience.ts";
+import {
+	getPendingOutcomeProposal,
+	OUTCOME_PROPOSAL_STORE_FILENAME,
+	readOutcomeProposalStore,
+	stageOutcomeProposal,
+} from "../src/openfrost/outcome-proposal.ts";
 import * as recallModule from "../src/openfrost/recall.ts";
 import * as skillsModule from "../src/openfrost/skills.ts";
 import {
@@ -22,6 +29,7 @@ import {
 	disableSkillVersion,
 	forgetOutcome,
 	forgetSkill,
+	formatEditableProcedure,
 	getActiveSkillVersion,
 	proposeSkillUpdate,
 	readProjectSkillStore,
@@ -45,6 +53,7 @@ import {
 import {
 	MAX_OUTCOME_CODE_UNITS,
 	MAX_SOURCE_BYTES,
+	MODEL_REVIEW_SOURCE_LABEL,
 	SOURCE_MARKER,
 	TURN_END_TYPE,
 	TURN_START_TYPE,
@@ -66,7 +75,13 @@ describe("registerExperience adapter", () => {
 			createEventBus(),
 			createExtensionRuntime(),
 		);
-		expect([...extension.commands.keys()]).toEqual(["archive", "recall-source", "skills", "verify-outcome"]);
+		expect([...extension.commands.keys()]).toEqual([
+			"archive",
+			"recall-source",
+			"skills",
+			"verify-outcome",
+			"review-outcome",
+		]);
 		const model = getModel("anthropic", "claude-sonnet-4-5");
 		const ui = { confirm: vi.fn(), setStatus: vi.fn() };
 		const context = {
@@ -1273,17 +1288,976 @@ describe("TurnLifecycle invariants", () => {
 });
 
 describe("/verify-outcome command", () => {
-	function setupSavedTurn(session: SessionManager, prompt = "Fix build flake", answer = "Set --runInBand.") {
+	function setupSavedTurn(
+		session: SessionManager,
+		prompt = "Fix build flake",
+		answer = "Set --runInBand.",
+		model = getModel("anthropic", "claude-sonnet-4-5"),
+	) {
 		const turnId = session.appendMessage(userMsg(prompt));
 		session.appendCustomEntry(TURN_START_TYPE, {
 			turnId,
-			provider: "openai-completions",
-			model: "fixture-model",
+			provider: model.provider,
+			model: model.id,
+			recipient: recipientFor(model),
 		});
 		const answerId = session.appendMessage(assistantMsg(answer));
 		const turnEndId = session.appendCustomEntry(TURN_END_TYPE, { turnId, status: "saved", answerId });
 		return { turnId, answerId, turnEndId };
 	}
+
+	function makeReviewStream(rawText: string) {
+		const stream = createAssistantMessageEventStream();
+		queueMicrotask(() => {
+			stream.push({
+				type: "done",
+				reason: "stop",
+				message: assistantMsg(rawText),
+			});
+		});
+		return stream;
+	}
+
+	test("dispatches interactive fix reports without input blocking, stages proposals via non-blocking background review, and aborts on new input or switch/shutdown", async () => {
+		const tempRoot = realpathSync(mkdtempSync(join(tmpdir(), "openfrost-exp-bg-review-")));
+		try {
+			const cwd = join(tempRoot, "project");
+			const sessionDir = join(tempRoot, "home", "projects", projectId(cwd));
+			mkdirSync(cwd, { recursive: true });
+			mkdirSync(sessionDir, { recursive: true });
+
+			const session = SessionManager.create(cwd, sessionDir);
+			const model = getModel("anthropic", "claude-sonnet-4-5");
+			let dispatch: ReturnType<typeof registerExperience> | undefined;
+			const extension = await loadExtensionFromFactory(
+				(pi) => {
+					dispatch = registerExperience(pi, session, () => {});
+				},
+				cwd,
+				createEventBus(),
+				createExtensionRuntime(),
+			);
+
+			const streamSimple = vi.fn();
+			const ui = {
+				select: vi.fn(),
+				confirm: vi.fn(),
+				editor: vi.fn(),
+				getEditorText: () => "",
+				setEditorText: vi.fn(),
+				notify: vi.fn(),
+				setStatus: vi.fn(),
+			};
+			const ctx = {
+				cwd,
+				ui,
+				model,
+				isIdle: () => true,
+				modelRegistry: { hasConfiguredAuth: () => true, streamSimple },
+			};
+			const input = extension.handlers.get("input")![0];
+			const turnEndHandler = extension.handlers.get("turn_end")![0];
+			const settledHandler = extension.handlers.get("agent_settled")![0];
+
+			// Turn 1: ordinary prompt, does not trigger background review and creates no outcome-proposals.json.
+			expect(await input({ source: "interactive", text: "Explain the pool timeout" }, ctx)).toBeUndefined();
+			session.appendMessage(userMsg("Explain the pool timeout"));
+			dispatch!(model);
+			const ans1 = session.appendMessage(assistantMsg("Drain idle handles after each run."));
+			turnEndHandler(
+				{ type: "turn_end", message: assistantMsg("Drain idle handles after each run."), messageEntryId: ans1 },
+				ctx,
+			);
+			await settledHandler({ type: "agent_settled", aborted: false }, ctx);
+			expect(streamSimple).not.toHaveBeenCalled();
+			expect(existsSync(join(sessionDir, OUTCOME_PROPOSAL_STORE_FILENAME))).toBe(false);
+
+			// Turn 2: natural fix report is NEVER swallowed or intercepted in input; it dispatches normally.
+			const reportText =
+				"The timeout cleared after draining the worker pool.\nCI smoke suite: 24 passed, 0 timeouts.";
+			expect(await input({ source: "interactive", text: reportText }, ctx)).toBeUndefined();
+			expect(ui.select).not.toHaveBeenCalled();
+
+			const turn2Id = session.appendMessage(userMsg(reportText));
+			dispatch!(model);
+			const ans2Id = session.appendMessage(
+				assistantMsg("Confirmed: draining the worker pool resolved the timeout."),
+			);
+			turnEndHandler(
+				{
+					type: "turn_end",
+					message: assistantMsg("Confirmed: draining the worker pool resolved the timeout."),
+					messageEntryId: ans2Id,
+				},
+				ctx,
+			);
+
+			let resolveDeferredStream!: (text: string) => void;
+			streamSimple.mockImplementationOnce(() => {
+				const stream = createAssistantMessageEventStream();
+				new Promise<string>((resolve) => {
+					resolveDeferredStream = resolve;
+				}).then((payload) => {
+					stream.push({ type: "done", reason: "stop", message: assistantMsg(payload) });
+				});
+				return stream;
+			});
+
+			// agent_settled launches background review without blocking while streamSimple is still pending.
+			const beforeEntriesCount = session.getEntries().length;
+			await settledHandler({ type: "agent_settled", aborted: false }, ctx);
+			expect(streamSimple).toHaveBeenCalledTimes(1);
+			expect(readOutcomeProposalStore(sessionDir, cwd).proposals).toEqual([]);
+
+			resolveDeferredStream(
+				JSON.stringify({
+					shouldPropose: true,
+					outcome: "Draining idle worker handles resolved the pool timeout.",
+					evidence: "CI smoke suite: 24 passed, 0 timeouts.",
+					skill: {
+						title: "Drain worker pool handles",
+						trigger: "When worker pool timeout occurs",
+						prerequisites: ["In project workspace"],
+						steps: ["Drain idle handles in afterEach", "Run CI smoke suite"],
+						verification: "CI smoke suite reports 24 passed, 0 timeouts",
+					},
+				}),
+			);
+
+			await vi.waitFor(() => {
+				expect(readOutcomeProposalStore(sessionDir, cwd).proposals).toHaveLength(1);
+			});
+			const stagedStore = readOutcomeProposalStore(sessionDir, cwd);
+			expect(stagedStore.proposals[0]).toMatchObject({
+				sessionId: session.getSessionId(),
+				turnId: turn2Id,
+				status: "pending",
+				triggerReason: "resolution-cue",
+				outcomeText: "Draining idle worker handles resolved the pool timeout.",
+				evidenceText: "CI smoke suite: 24 passed, 0 timeouts.",
+				skill: {
+					procedure: {
+						title: "Drain worker pool handles",
+					},
+				},
+			});
+			expect(stagedStore.reviewedTurnKeys).toContain(`${session.getSessionId()}:${turn2Id}`);
+			expect(ui.setStatus).toHaveBeenCalledWith("openfrost-outcome", "1 outcome draft (/verify-outcome)");
+			expect(ui.notify).toHaveBeenCalledWith(
+				"Proposed verified outcome staged locally. Run /verify-outcome or /skills to review.",
+				"info",
+			);
+			// Staging must never auto-save outcomes or skills.
+			expect(
+				session
+					.getEntries()
+					.slice(beforeEntriesCount)
+					.some((e) => e.type === "custom" && e.customType === VERIFIED_OUTCOME_V2_TYPE),
+			).toBe(false);
+			expect(readProjectSkillStore(sessionDir, cwd).skills).toEqual([]);
+
+			// Turn 3: new turn starts -> clears stale outcome status after settlement; when model returns none, marks reviewed only.
+			expect(
+				await input({ source: "interactive", text: "Wait, check another fix worked: 10 passed." }, ctx),
+			).toBeUndefined();
+			const turn3Id = session.appendMessage(userMsg("Wait, check another fix worked: 10 passed."));
+			dispatch!(model);
+			const ans3Id = session.appendMessage(assistantMsg("Checked."));
+			turnEndHandler({ type: "turn_end", message: assistantMsg("Checked."), messageEntryId: ans3Id }, ctx);
+			streamSimple.mockImplementationOnce(() => makeReviewStream(JSON.stringify({ shouldPropose: false })));
+			await settledHandler({ type: "agent_settled", aborted: false }, ctx);
+			expect(ui.setStatus).toHaveBeenCalledWith("openfrost-outcome", undefined);
+			await vi.waitFor(() => {
+				expect(readOutcomeProposalStore(sessionDir, cwd).reviewedTurnKeys).toContain(
+					`${session.getSessionId()}:${turn3Id}`,
+				);
+			});
+			expect(readOutcomeProposalStore(sessionDir, cwd).proposals).toHaveLength(1);
+
+			// Turn 4: in-flight background review is aborted on input, session_before_switch, and session_shutdown.
+			for (const abortVia of ["input", "switch", "shutdown"] as const) {
+				const turnPrompt = `That resolved ${abortVia} flake, 5 passed.`;
+				expect(await input({ source: "interactive", text: turnPrompt }, ctx)).toBeUndefined();
+				const abortTurnId = session.appendMessage(userMsg(turnPrompt));
+				dispatch!(model);
+				const abortAnsId = session.appendMessage(assistantMsg("Confirmed resolved."));
+				turnEndHandler(
+					{ type: "turn_end", message: assistantMsg("Confirmed resolved."), messageEntryId: abortAnsId },
+					ctx,
+				);
+
+				let capturedSignal: AbortSignal | undefined;
+				let finishAbortedStream!: (payload: string) => void;
+				streamSimple.mockImplementationOnce((_m, _c, opts: { signal?: AbortSignal }) => {
+					capturedSignal = opts.signal;
+					const stream = createAssistantMessageEventStream();
+					new Promise<string>((resolve) => {
+						finishAbortedStream = resolve;
+					}).then((payload) => {
+						stream.push({ type: "done", reason: "stop", message: assistantMsg(payload) });
+					});
+					return stream;
+				});
+
+				await settledHandler({ type: "agent_settled", aborted: false }, ctx);
+				expect(capturedSignal?.aborted).toBe(false);
+				ui.notify.mockClear();
+
+				if (abortVia === "input") {
+					await input({ source: "interactive", text: "Cancel review via input" }, ctx);
+				} else if (abortVia === "switch") {
+					await extension.handlers.get("session_before_switch")![0](
+						{ type: "session_before_switch", reason: "new" },
+						ctx,
+					);
+				} else {
+					await extension.handlers.get("session_shutdown")![0]({ type: "session_shutdown", reason: "quit" }, ctx);
+				}
+				expect(capturedSignal?.aborted).toBe(true);
+
+				finishAbortedStream(
+					JSON.stringify({
+						shouldPropose: true,
+						outcome: "Should never stage after abort.",
+						evidence: "5 passed",
+					}),
+				);
+				await new Promise((resolve) => setTimeout(resolve, 20));
+				const storeAfterAbort = readOutcomeProposalStore(sessionDir, cwd);
+				expect(storeAfterAbort.proposals.some((p) => p.turnId === abortTurnId)).toBe(false);
+				expect(storeAfterAbort.reviewedTurnKeys).not.toContain(`${session.getSessionId()}:${abortTurnId}`);
+				expect(ui.notify).not.toHaveBeenCalled();
+
+				if (abortVia === "input") {
+					// Settle the turn started by abortVia === "input" so next iteration starts idle.
+					session.appendMessage(userMsg("Cancel review via input"));
+					dispatch!(model);
+					const settleAns = session.appendMessage(assistantMsg("Done."));
+					turnEndHandler({ type: "turn_end", message: assistantMsg("Done."), messageEntryId: settleAns }, ctx);
+					await settledHandler({ type: "agent_settled", aborted: false }, ctx);
+				}
+			}
+		} finally {
+			rmSync(tempRoot, { recursive: true, force: true });
+		}
+	});
+
+	test("reviews staged proposals via /verify-outcome (approve, edit outcome/evidence/skill update, dismiss, and manual fallback)", async () => {
+		const tempRoot = realpathSync(mkdtempSync(join(tmpdir(), "openfrost-exp-staged-verify-")));
+		try {
+			const cwd = join(tempRoot, "project");
+			const sessionDir = join(tempRoot, "home", "projects", projectId(cwd));
+			mkdirSync(cwd, { recursive: true });
+			mkdirSync(sessionDir, { recursive: true });
+
+			const session = SessionManager.create(cwd, sessionDir);
+			const t1 = setupSavedTurn(session, "Fix ERR_POOL_EXHAUSTED", "Drain idle handles.");
+			const extension = await loadExtensionFromFactory(
+				(pi) => {
+					registerExperience(pi, session, () => {});
+				},
+				cwd,
+				createEventBus(),
+				createExtensionRuntime(),
+			);
+
+			const ui = {
+				select: vi.fn(),
+				editor: vi.fn(),
+				confirm: vi.fn(),
+				notify: vi.fn(),
+				setStatus: vi.fn(),
+			};
+			const ctx = { cwd, ui, isIdle: () => true };
+			const verifyCmd = extension.commands.get("verify-outcome")!;
+
+			stageOutcomeProposal(
+				sessionDir,
+				cwd,
+				{
+					sessionId: session.getSessionId(),
+					turnId: t1.turnId,
+					answerId: t1.answerId,
+					turnEndId: t1.turnEndId,
+					outcomeText: "Drained idle worker handles.",
+					evidenceText: "smoke test: 24 passed",
+					skill: {
+						procedure: {
+							title: "Drain pool handles",
+							trigger: "When ERR_POOL_EXHAUSTED happens",
+							prerequisites: ["In project workspace"],
+							steps: ["Call pool.drain() in afterEach", "Run smoke test"],
+							verification: "smoke test reports 24 passed",
+						},
+					},
+					triggerReason: "tool-outcome",
+				},
+				() => {},
+			);
+
+			// 1. Cancel keeps proposal staged and writes nothing.
+			ui.select.mockResolvedValueOnce("Cancel");
+			await verifyCmd.handler("", ctx as never);
+			expect(ui.select).toHaveBeenCalledWith(
+				expect.stringContaining("Drained idle worker handles."),
+				["Cancel", "Save verified outcome locally", "Edit before saving", "Dismiss proposal", "Enter manually"],
+				{ blockedKind: "permission" },
+			);
+			expect(
+				getPendingOutcomeProposal(readOutcomeProposalStore(sessionDir, cwd), session.getSessionId(), t1.turnId),
+			).toBeDefined();
+
+			// 2. Approve saves v2 outcome with MODEL_REVIEW_SOURCE_LABEL and syncs the authored skill draft.
+			ui.select.mockResolvedValueOnce("Save verified outcome locally");
+			await verifyCmd.handler("", ctx as never);
+			expect(session.getEntries().at(-1)).toMatchObject({
+				customType: VERIFIED_OUTCOME_V2_TYPE,
+				data: {
+					turnId: t1.turnId,
+					text: "Drained idle worker handles.",
+					source: { label: MODEL_REVIEW_SOURCE_LABEL, text: "smoke test: 24 passed" },
+				},
+			});
+			const storeAfterSave = readProjectSkillStore(sessionDir, cwd);
+			expect(storeAfterSave.skills).toHaveLength(1);
+			const skillId = storeAfterSave.skills[0]!.skillId;
+			expect(storeAfterSave.skills[0]!.pendingProposal?.procedure.title).toBe("Drain pool handles");
+			expect(readOutcomeProposalStore(sessionDir, cwd).proposals).toHaveLength(0);
+			expect(ui.setStatus).toHaveBeenCalledWith("openfrost-outcome", undefined);
+
+			// Approve v1 so we can test a targeted skill update via Edit before saving.
+			approveSkillProposal(sessionDir, cwd, skillId, () => {});
+
+			// 3. Edit before saving updates outcome, evidence, and targeted skill procedure while preserving v1 active.
+			const t2 = setupSavedTurn(session, "Refine pool drain timeout", "Set drainTimeoutMs=500.");
+			const proposedUpdateProc = {
+				title: "Drain pool handles safely",
+				trigger: "When ERR_POOL_EXHAUSTED happens",
+				prerequisites: ["In project workspace"],
+				steps: ["Call pool.drain({ timeoutMs: 500 })", "Run smoke test"],
+				verification: "smoke test reports 24 passed with timeout",
+			};
+			stageOutcomeProposal(
+				sessionDir,
+				cwd,
+				{
+					sessionId: session.getSessionId(),
+					turnId: t2.turnId,
+					answerId: t2.answerId,
+					turnEndId: t2.turnEndId,
+					outcomeText: "Draft outcome before edit.",
+					evidenceText: "Draft evidence before edit.",
+					skill: { targetSkillId: skillId, procedure: proposedUpdateProc },
+					triggerReason: "resolution-cue",
+				},
+				() => {},
+			);
+
+			ui.select
+				.mockImplementationOnce(async (title: string) => {
+					expect(title).toContain(`Skill update (targets Drain pool handles [${skillId}])`);
+					return "Edit before saving";
+				})
+				.mockResolvedValueOnce("Save verified outcome locally");
+			ui.editor
+				.mockResolvedValueOnce("Edited outcome with timeout=500.")
+				.mockResolvedValueOnce("Edited evidence: 24 passed in 1.2s.")
+				.mockResolvedValueOnce("Title: Missing steps\nTrigger: When pool exhausts\nVerification: Check passes")
+				.mockResolvedValueOnce(
+					formatEditableProcedure({
+						...proposedUpdateProc,
+						verification: "Edited verification: 24 passed in 1.2s.",
+					}),
+				);
+			await verifyCmd.handler("", ctx as never);
+
+			expect(ui.editor).toHaveBeenCalledWith(expect.any(String), "Draft outcome before edit.");
+			expect(ui.editor).toHaveBeenCalledWith(expect.any(String), "Draft evidence before edit.");
+			expect(ui.editor).toHaveBeenCalledWith(expect.any(String), formatEditableProcedure(proposedUpdateProc));
+			expect(ui.notify).toHaveBeenCalledWith(expect.stringContaining("Steps:"), "warning");
+			expect(session.getEntries().at(-1)).toMatchObject({
+				customType: VERIFIED_OUTCOME_V2_TYPE,
+				data: {
+					turnId: t2.turnId,
+					text: "Edited outcome with timeout=500.",
+					source: { label: MODEL_REVIEW_SOURCE_LABEL, text: "Edited evidence: 24 passed in 1.2s." },
+				},
+			});
+			const storeAfterEdit = readProjectSkillStore(sessionDir, cwd);
+			const updatedSkill = storeAfterEdit.skills.find((s) => s.skillId === skillId)!;
+			expect(updatedSkill.activeVersion).toBe(1);
+			expect(updatedSkill.pendingProposal?.baseVersion).toBe(1);
+			expect(updatedSkill.pendingProposal?.procedure.verification).toBe("Edited verification: 24 passed in 1.2s.");
+
+			// 4. Dismiss proposal marks dismissed and next /verify-outcome falls back to manual editors.
+			const t3 = setupSavedTurn(session, "Fix cache warmup", "Warm on startup.");
+			stageOutcomeProposal(
+				sessionDir,
+				cwd,
+				{
+					sessionId: session.getSessionId(),
+					turnId: t3.turnId,
+					answerId: t3.answerId,
+					turnEndId: t3.turnEndId,
+					outcomeText: "Warmup proposal to dismiss.",
+					evidenceText: "cache hit 100%",
+					triggerReason: "resolution-cue",
+				},
+				() => {},
+			);
+			ui.select.mockResolvedValueOnce("Dismiss proposal");
+			await verifyCmd.handler("", ctx as never);
+			const afterDismiss = readOutcomeProposalStore(sessionDir, cwd);
+			expect(afterDismiss.proposals.some((p) => p.turnId === t3.turnId && p.status === "dismissed")).toBe(true);
+			expect(afterDismiss.reviewedTurnKeys).toContain(`${session.getSessionId()}:${t3.turnId}`);
+			expect(ui.setStatus).toHaveBeenLastCalledWith("openfrost-outcome", undefined);
+
+			// Next /verify-outcome on t3 opens manual editors directly (prefill "").
+			ui.editor.mockClear();
+			ui.editor.mockResolvedValueOnce(undefined);
+			await verifyCmd.handler("", ctx as never);
+			expect(ui.editor).toHaveBeenCalledWith(expect.stringContaining("What worked"), "");
+
+			// 5. Enter manually clears superseded pending proposal and records VERIFICATION_SOURCE_LABEL.
+			const t4 = setupSavedTurn(session, "Fix metrics flush", "Flush on SIGTERM.");
+			stageOutcomeProposal(
+				sessionDir,
+				cwd,
+				{
+					sessionId: session.getSessionId(),
+					turnId: t4.turnId,
+					answerId: t4.answerId,
+					turnEndId: t4.turnEndId,
+					outcomeText: "Auto-proposed flush.",
+					evidenceText: "Auto evidence.",
+					triggerReason: "resolution-cue",
+				},
+				() => {},
+			);
+			ui.editor.mockClear();
+			ui.select.mockResolvedValueOnce("Enter manually").mockResolvedValueOnce("Save verified outcome locally");
+			ui.editor.mockResolvedValueOnce("Manual outcome for flush.").mockResolvedValueOnce("Manual evidence line.");
+			await verifyCmd.handler("", ctx as never);
+			expect(ui.editor).toHaveBeenNthCalledWith(1, expect.stringContaining("What worked"), "");
+			expect(ui.editor).toHaveBeenNthCalledWith(2, expect.stringContaining(VERIFICATION_SOURCE_LABEL), "");
+			expect(session.getEntries().at(-1)).toMatchObject({
+				customType: VERIFIED_OUTCOME_V2_TYPE,
+				data: {
+					turnId: t4.turnId,
+					text: "Manual outcome for flush.",
+					source: { label: VERIFICATION_SOURCE_LABEL, text: "Manual evidence line." },
+				},
+			});
+			expect(readOutcomeProposalStore(sessionDir, cwd).proposals.some((p) => p.turnId === t4.turnId)).toBe(false);
+		} finally {
+			rmSync(tempRoot, { recursive: true, force: true });
+		}
+	});
+
+	test("supports on-demand /review-outcome with consent guard on endpoint mismatch, none feedback, and --no-learning", async () => {
+		const tempRoot = realpathSync(mkdtempSync(join(tmpdir(), "openfrost-exp-review-cmd-")));
+		try {
+			const cwd = join(tempRoot, "project");
+			const sessionDir = join(tempRoot, "home", "projects", projectId(cwd));
+			mkdirSync(cwd, { recursive: true });
+			mkdirSync(sessionDir, { recursive: true });
+
+			const modelA = getModel("anthropic", "claude-sonnet-4-5");
+			const modelB = { ...modelA, baseUrl: "https://other-endpoint.invalid/v1" };
+
+			// 1. --no-learning refuses /review-outcome.
+			const noLearnSession = SessionManager.create(cwd, sessionDir);
+			setupSavedTurn(noLearnSession, "Fix issue", "Done", modelA);
+			const noLearnExt = await loadExtensionFromFactory(
+				(pi) => {
+					registerExperience(pi, noLearnSession, () => {}, { learningEnabled: false });
+				},
+				cwd,
+				createEventBus(),
+				createExtensionRuntime(),
+			);
+			const noLearnStream = vi.fn();
+			const noLearnUi = { select: vi.fn(), confirm: vi.fn(), editor: vi.fn(), notify: vi.fn(), setStatus: vi.fn() };
+			await noLearnExt.commands.get("review-outcome")!.handler("", {
+				cwd,
+				ui: noLearnUi,
+				model: modelA,
+				modelRegistry: { hasConfiguredAuth: () => true, streamSimple: noLearnStream },
+				isIdle: () => true,
+			} as never);
+			expect(noLearnStream).not.toHaveBeenCalled();
+			expect(noLearnUi.notify).toHaveBeenCalledWith(expect.stringContaining("--no-learning"), "warning");
+
+			// 2. Guards (args, missing auth/model), cross-provider consent guard, none result, and manual staging + review.
+			const session = SessionManager.create(cwd, sessionDir);
+			const turn = setupSavedTurn(session, "Fix socket close", "Close socket in cleanup.", modelA);
+			let dispatch: ReturnType<typeof registerExperience> | undefined;
+			const extension = await loadExtensionFromFactory(
+				(pi) => {
+					dispatch = registerExperience(pi, session, () => {});
+				},
+				cwd,
+				createEventBus(),
+				createExtensionRuntime(),
+			);
+			const streamSimple = vi.fn();
+			const ui = {
+				select: vi.fn(),
+				confirm: vi.fn(),
+				editor: vi.fn(),
+				notify: vi.fn(),
+				setStatus: vi.fn(),
+				getEditorText: () => "",
+				setEditorText: vi.fn(),
+			};
+			const ctx = {
+				cwd,
+				ui,
+				model: modelA,
+				modelRegistry: { hasConfiguredAuth: () => true, streamSimple },
+				isIdle: () => true,
+			};
+			const reviewCmd = extension.commands.get("review-outcome")!;
+
+			await reviewCmd.handler("unexpected-arg", ctx as never);
+			expect(ui.notify).toHaveBeenLastCalledWith("Use /review-outcome without arguments.", "warning");
+			expect(streamSimple).not.toHaveBeenCalled();
+
+			await reviewCmd.handler("", { ...ctx, model: undefined } as never);
+			expect(ui.notify).toHaveBeenLastCalledWith(
+				"Configure a provider credential, then choose a model with /model.",
+				"error",
+			);
+
+			// Switched endpoint asks consent before sharing history.
+			ui.confirm.mockResolvedValueOnce(false);
+			await reviewCmd.handler("", { ...ctx, model: modelB } as never);
+			expect(ui.confirm).toHaveBeenCalledWith(
+				"Share session history?",
+				expect.stringContaining(`${modelB.provider}/${modelB.id}`),
+			);
+			expect(streamSimple).not.toHaveBeenCalled();
+
+			// Confirming endpoint change allows review; none result notifies clearly.
+			ui.confirm.mockResolvedValueOnce(true);
+			streamSimple.mockImplementationOnce(() => makeReviewStream(JSON.stringify({ shouldPropose: false })));
+			await reviewCmd.handler("", { ...ctx, model: modelB } as never);
+			expect(streamSimple).toHaveBeenCalledTimes(1);
+			expect(ui.notify).toHaveBeenLastCalledWith(
+				"No verified outcome found to propose for the latest turn.",
+				"info",
+			);
+
+			// Same endpoint does NOT re-prompt consent, stages proposal with triggerReason: "manual", and opens reviewStagedProposal.
+			ui.confirm.mockClear();
+			streamSimple.mockImplementationOnce(() =>
+				makeReviewStream(
+					JSON.stringify({
+						shouldPropose: true,
+						outcome: "Closing sockets in cleanup eliminated EADDRINUSE.",
+						evidence: "vitest integration: 18 passed, 0 failed.",
+					}),
+				),
+			);
+			ui.select.mockResolvedValueOnce("Save verified outcome locally");
+			await reviewCmd.handler("", ctx as never);
+			expect(ui.confirm).not.toHaveBeenCalled();
+			expect(session.getEntries().at(-1)).toMatchObject({
+				customType: VERIFIED_OUTCOME_V2_TYPE,
+				data: {
+					turnId: turn.turnId,
+					text: "Closing sockets in cleanup eliminated EADDRINUSE.",
+					source: {
+						label: MODEL_REVIEW_SOURCE_LABEL,
+						text: "vitest integration: 18 passed, 0 failed.",
+					},
+				},
+			});
+
+			// 3. Running /review-outcome or /verify-outcome aborts an in-flight automatic background review.
+			const input = extension.handlers.get("input")![0];
+			const turnEndHandler = extension.handlers.get("turn_end")![0];
+			const settledHandler = extension.handlers.get("agent_settled")![0];
+			const bgPrompt = "Fixed listener leak, 12 passed.";
+			expect(await input({ source: "interactive", text: bgPrompt }, ctx)).toBeUndefined();
+			const bgTurnId = session.appendMessage(userMsg(bgPrompt));
+			dispatch!(modelA);
+			const bgAnsId = session.appendMessage(assistantMsg("Listener leak resolved."));
+			turnEndHandler(
+				{ type: "turn_end", message: assistantMsg("Listener leak resolved."), messageEntryId: bgAnsId },
+				ctx,
+			);
+
+			let bgSignal: AbortSignal | undefined;
+			let resolveBgStream!: (payload: string) => void;
+			streamSimple.mockImplementationOnce((_m, _c, opts: { signal?: AbortSignal }) => {
+				bgSignal = opts.signal;
+				const stream = createAssistantMessageEventStream();
+				new Promise<string>((resolve) => {
+					resolveBgStream = resolve;
+				}).then((payload) => {
+					stream.push({ type: "done", reason: "stop", message: assistantMsg(payload) });
+				});
+				return stream;
+			});
+			await settledHandler({ type: "agent_settled", aborted: false }, ctx);
+			expect(bgSignal?.aborted).toBe(false);
+
+			streamSimple.mockImplementationOnce(() => makeReviewStream(JSON.stringify({ shouldPropose: false })));
+			await reviewCmd.handler("", ctx as never);
+			expect(bgSignal?.aborted).toBe(true);
+			resolveBgStream(
+				JSON.stringify({
+					shouldPropose: true,
+					outcome: "Stale bg proposal after /review-outcome",
+					evidence: "12 passed",
+				}),
+			);
+			await new Promise((resolve) => setTimeout(resolve, 20));
+			expect(readOutcomeProposalStore(sessionDir, cwd).proposals.some((p) => p.turnId === bgTurnId)).toBe(false);
+
+			// /verify-outcome also aborts an in-flight automatic background review.
+			const bgPrompt2 = "Resolved deadlock after lock order fix, 6 passed.";
+			expect(await input({ source: "interactive", text: bgPrompt2 }, ctx)).toBeUndefined();
+			const bgTurn2Id = session.appendMessage(userMsg(bgPrompt2));
+			dispatch!(modelA);
+			const bgAns2Id = session.appendMessage(assistantMsg("Lock order fix confirmed."));
+			turnEndHandler(
+				{ type: "turn_end", message: assistantMsg("Lock order fix confirmed."), messageEntryId: bgAns2Id },
+				ctx,
+			);
+			let bgSignal2: AbortSignal | undefined;
+			let resolveBgStream2!: (payload: string) => void;
+			streamSimple.mockImplementationOnce((_m, _c, opts: { signal?: AbortSignal }) => {
+				bgSignal2 = opts.signal;
+				const stream = createAssistantMessageEventStream();
+				new Promise<string>((resolve) => {
+					resolveBgStream2 = resolve;
+				}).then((payload) => {
+					stream.push({ type: "done", reason: "stop", message: assistantMsg(payload) });
+				});
+				return stream;
+			});
+			await settledHandler({ type: "agent_settled", aborted: false }, ctx);
+			expect(bgSignal2?.aborted).toBe(false);
+
+			ui.editor.mockResolvedValueOnce(undefined);
+			await extension.commands.get("verify-outcome")!.handler("", ctx as never);
+			expect(bgSignal2?.aborted).toBe(true);
+			resolveBgStream2(
+				JSON.stringify({
+					shouldPropose: true,
+					outcome: "Stale bg proposal after /verify-outcome",
+					evidence: "6 passed",
+				}),
+			);
+			await new Promise((resolve) => setTimeout(resolve, 20));
+			expect(readOutcomeProposalStore(sessionDir, cwd).proposals.some((p) => p.turnId === bgTurn2Id)).toBe(false);
+		} finally {
+			rmSync(tempRoot, { recursive: true, force: true });
+		}
+	});
+
+	test("holds the verifying lock while /review-outcome Share session history? consent is pending and releases on decline or abort", async () => {
+		const tempRoot = realpathSync(mkdtempSync(join(tmpdir(), "openfrost-exp-review-lock-")));
+		try {
+			const cwd = join(tempRoot, "project");
+			const sessionDir = join(tempRoot, "home", "projects", projectId(cwd));
+			mkdirSync(cwd, { recursive: true });
+			mkdirSync(sessionDir, { recursive: true });
+
+			const modelA = getModel("anthropic", "claude-sonnet-4-5");
+			const modelB = { ...modelA, baseUrl: "https://other-endpoint.invalid/v1" };
+			const session = SessionManager.create(cwd, sessionDir);
+			setupSavedTurn(session, "Fix retry storm", "Add jittered backoff.", modelA);
+
+			const extension = await loadExtensionFromFactory(
+				(pi) => {
+					registerExperience(pi, session, () => {});
+				},
+				cwd,
+				createEventBus(),
+				createExtensionRuntime(),
+			);
+
+			const streamSimple = vi.fn();
+			const ui = {
+				select: vi.fn(),
+				confirm: vi.fn(),
+				editor: vi.fn(),
+				notify: vi.fn(),
+				setStatus: vi.fn(),
+				getEditorText: () => "",
+				setEditorText: vi.fn(),
+			};
+			const ctx = {
+				cwd,
+				ui,
+				model: modelB,
+				modelRegistry: { hasConfiguredAuth: () => true, streamSimple },
+				isIdle: () => true,
+			};
+
+			const reviewCmd = extension.commands.get("review-outcome")!;
+			const verifyCmd = extension.commands.get("verify-outcome")!;
+			const inputHandler = extension.handlers.get("input")![0];
+
+			// 1. Pending consent dialog blocks /verify-outcome, second /review-outcome, and input; declining releases lock.
+			const confirmOpened = Promise.withResolvers<void>();
+			let resolveConfirm!: (value: boolean) => void;
+			ui.confirm.mockImplementationOnce(
+				() =>
+					new Promise<boolean>((resolve) => {
+						resolveConfirm = resolve;
+						confirmOpened.resolve();
+					}),
+			);
+
+			const pendingReview = reviewCmd.handler("", ctx as never);
+			await confirmOpened.promise;
+
+			await verifyCmd.handler("", ctx as never);
+			expect(ui.editor).not.toHaveBeenCalled();
+			expect(ui.notify).toHaveBeenLastCalledWith(
+				"Finish or cancel the active outcome verification first.",
+				"warning",
+			);
+
+			await reviewCmd.handler("", ctx as never);
+			expect(ui.confirm).toHaveBeenCalledTimes(1);
+			expect(ui.notify).toHaveBeenLastCalledWith(
+				"Finish or cancel the active outcome verification first.",
+				"warning",
+			);
+
+			expect(await inputHandler({ text: "Blocked during consent" }, ctx)).toEqual({ action: "handled" });
+			expect(ui.setEditorText).toHaveBeenCalledWith("Blocked during consent");
+			expect(ui.notify).toHaveBeenLastCalledWith("Wait for the current turn to settle.", "warning");
+
+			resolveConfirm(false);
+			await pendingReview;
+			expect(streamSimple).not.toHaveBeenCalled();
+
+			// Lock is released: /verify-outcome and input can now proceed.
+			ui.editor.mockResolvedValueOnce(undefined);
+			await verifyCmd.handler("", ctx as never);
+			expect(ui.editor).toHaveBeenCalledTimes(1);
+			expect(await inputHandler({ text: "Proceed after decline" }, ctx)).toBeUndefined();
+
+			// 2. Session switch aborting during pending consent prevents reviewSessionOutcome even if confirm resolves true.
+			const switchOpened = Promise.withResolvers<void>();
+			let resolveSwitchConfirm!: (value: boolean) => void;
+			ui.confirm.mockImplementationOnce(
+				() =>
+					new Promise<boolean>((resolve) => {
+						resolveSwitchConfirm = resolve;
+						switchOpened.resolve();
+					}),
+			);
+			const switchReview = reviewCmd.handler("", ctx as never);
+			await switchOpened.promise;
+			await extension.handlers.get("session_before_switch")![0](
+				{ type: "session_before_switch", reason: "new" },
+				ctx,
+			);
+			resolveSwitchConfirm(true);
+			await switchReview;
+			expect(streamSimple).not.toHaveBeenCalled();
+			expect(await inputHandler({ text: "Proceed after switch cancel" }, ctx)).toBeUndefined();
+		} finally {
+			rmSync(tempRoot, { recursive: true, force: true });
+		}
+	});
+
+	test("surfaces eligible pending outcome proposals in /skills and recovers saved-awaiting-skill-sync after sync failure", async () => {
+		const tempRoot = realpathSync(mkdtempSync(join(tmpdir(), "openfrost-exp-skills-proposal-")));
+		try {
+			const cwd = join(tempRoot, "project");
+			const sessionDir = join(tempRoot, "home", "projects", projectId(cwd));
+			mkdirSync(cwd, { recursive: true });
+			mkdirSync(sessionDir, { recursive: true });
+
+			// 1. Stale proposal on older turn is NOT surfaced in /skills; eligible latest-turn proposal IS surfaced at top.
+			const session = SessionManager.create(cwd, sessionDir);
+			const tOld = setupSavedTurn(session, "Old turn", "Old answer.");
+			stageOutcomeProposal(
+				sessionDir,
+				cwd,
+				{
+					sessionId: session.getSessionId(),
+					turnId: tOld.turnId,
+					answerId: tOld.answerId,
+					turnEndId: tOld.turnEndId,
+					outcomeText: "Stale old outcome",
+					evidenceText: "old check",
+					triggerReason: "resolution-cue",
+				},
+				() => {},
+			);
+			const tCurrent = setupSavedTurn(session, "Fix retry storm", "Add jittered backoff.");
+			const authoredProcedure = {
+				title: "Add jittered retry backoff",
+				trigger: "When retry storm saturates upstream API",
+				prerequisites: ["In project workspace"],
+				steps: ["Add exponential backoff with full jitter", "Verify request rate stabilizes"],
+				verification: "Load test shows 0 HTTP 429 errors",
+			};
+			stageOutcomeProposal(
+				sessionDir,
+				cwd,
+				{
+					sessionId: session.getSessionId(),
+					turnId: tCurrent.turnId,
+					answerId: tCurrent.answerId,
+					turnEndId: tCurrent.turnEndId,
+					outcomeText: "Jittered backoff stopped the 429 retry storm.",
+					evidenceText: "load test: 0 HTTP 429 errors",
+					skill: { procedure: authoredProcedure },
+					triggerReason: "tool-outcome",
+				},
+				() => {},
+			);
+
+			const ext = await loadExtensionFromFactory(
+				(pi) => {
+					registerExperience(pi, session, () => {});
+				},
+				cwd,
+				createEventBus(),
+				createExtensionRuntime(),
+			);
+			const ui = {
+				select: vi.fn(),
+				editor: vi.fn(),
+				confirm: vi.fn(),
+				notify: vi.fn(),
+				setStatus: vi.fn(),
+			};
+			const ctx = { cwd, ui, isIdle: () => true };
+
+			// Simulate syncProjectSkills failure when approving via /skills -> keeps saved-awaiting-skill-sync!
+			const syncSpy = vi.spyOn(skillsModule, "syncProjectSkills");
+			syncSpy.mockResolvedValueOnce({
+				store: readProjectSkillStore(sessionDir, cwd),
+				addedDrafts: 0,
+				addedUpdates: 0,
+				changed: false,
+			}); // initial /skills sync before menu
+			syncSpy.mockRejectedValueOnce(new Error("EACCES")); // sync inside saveVerifiedOutcome
+
+			ui.select
+				.mockImplementationOnce(async (_title: string, options: string[]) => {
+					expect(options[0]).toMatch(/^\[Proposed outcome\] Jittered backoff/);
+					expect(options.some((opt) => opt.includes("Stale old outcome"))).toBe(false);
+					return options[0];
+				})
+				.mockResolvedValueOnce("Save verified outcome locally")
+				.mockResolvedValueOnce("Close");
+
+			await ext.commands.get("skills")!.handler("", ctx as never);
+			syncSpy.mockRestore();
+
+			expect(ui.notify).toHaveBeenCalledWith(
+				"Verified outcome saved locally. Skill drafting failed and can be retried through /skills or relaunch.",
+				"warning",
+			);
+			expect(
+				session.getEntries().some((e) => e.type === "custom" && e.customType === VERIFIED_OUTCOME_V2_TYPE),
+			).toBe(true);
+			const awaitingStore = readOutcomeProposalStore(sessionDir, cwd);
+			expect(awaitingStore.proposals.find((p) => p.turnId === tCurrent.turnId)?.status).toBe(
+				"saved-awaiting-skill-sync",
+			);
+
+			// Recovery via /skills passes getPendingAuthoredDraftsMap into syncProjectSkills and clears saved-awaiting-skill-sync.
+			ui.select.mockReset();
+			ui.select.mockImplementationOnce(async (_title: string, options: string[]) => {
+				expect(options[0]).toContain("[Pending v1] Add jittered retry backoff");
+				return "Close";
+			});
+			await ext.commands.get("skills")!.handler("", ctx as never);
+
+			const recoveredSkills = readProjectSkillStore(sessionDir, cwd);
+			expect(recoveredSkills.skills).toHaveLength(1);
+			expect(recoveredSkills.skills[0]!.pendingProposal?.procedure).toEqual(authoredProcedure);
+			expect(
+				readOutcomeProposalStore(sessionDir, cwd).proposals.some((p) => p.status === "saved-awaiting-skill-sync"),
+			).toBe(false);
+
+			// 2. Also verify saved-awaiting-skill-sync recovery on session_start relaunch.
+			const s2 = SessionManager.create(cwd, sessionDir);
+			const tRelaunch = setupSavedTurn(s2, "Fix relaunch sync", "Persist authored draft.");
+			const relaunchProcedure = {
+				title: "Recover authored draft on relaunch",
+				trigger: "When skill sync failed after outcome save",
+				prerequisites: ["In project workspace"],
+				steps: ["Persist saved-awaiting-skill-sync", "Sync on session_start"],
+				verification: "Draft appears with authored steps",
+			};
+			stageOutcomeProposal(
+				sessionDir,
+				cwd,
+				{
+					sessionId: s2.getSessionId(),
+					turnId: tRelaunch.turnId,
+					answerId: tRelaunch.answerId,
+					turnEndId: tRelaunch.turnEndId,
+					outcomeText: "Relaunch recovery verified.",
+					evidenceText: "relaunch check passed",
+					skill: { procedure: relaunchProcedure },
+					triggerReason: "manual",
+				},
+				() => {},
+			);
+
+			const ext2 = await loadExtensionFromFactory(
+				(pi) => {
+					registerExperience(pi, s2, () => {});
+				},
+				cwd,
+				createEventBus(),
+				createExtensionRuntime(),
+			);
+			const syncSpy2 = vi.spyOn(skillsModule, "syncProjectSkills").mockRejectedValueOnce(new Error("ENOSPC"));
+			const ui2 = {
+				select: vi.fn().mockResolvedValueOnce("Save verified outcome locally"),
+				editor: vi.fn(),
+				notify: vi.fn(),
+				setStatus: vi.fn(),
+			};
+			await ext2.commands.get("verify-outcome")!.handler("", { cwd, ui: ui2, isIdle: () => true } as never);
+			syncSpy2.mockRestore();
+			expect(
+				readOutcomeProposalStore(sessionDir, cwd).proposals.some(
+					(p) => p.turnId === tRelaunch.turnId && p.status === "saved-awaiting-skill-sync",
+				),
+			).toBe(true);
+
+			const relaunchSession = SessionManager.create(cwd, sessionDir);
+			const relaunchExt = await loadExtensionFromFactory(
+				(pi) => {
+					registerExperience(pi, relaunchSession, () => {});
+				},
+				cwd,
+				createEventBus(),
+				createExtensionRuntime(),
+			);
+			const relaunchUi = { select: vi.fn(), notify: vi.fn(), setStatus: vi.fn() };
+			await relaunchExt.handlers.get("session_start")![0](
+				{ type: "session_start", reason: "startup" },
+				{ cwd, ui: relaunchUi, isIdle: () => true },
+			);
+			const finalSkills = readProjectSkillStore(sessionDir, cwd);
+			expect(
+				finalSkills.skills.some((s) => s.pendingProposal?.procedure.title === "Recover authored draft on relaunch"),
+			).toBe(true);
+			expect(
+				readOutcomeProposalStore(sessionDir, cwd).proposals.some((p) => p.status === "saved-awaiting-skill-sync"),
+			).toBe(false);
+		} finally {
+			rmSync(tempRoot, { recursive: true, force: true });
+		}
+	});
 
 	test("records v2 outcome in a resumed session with no configured model, creates one draft, and refuses duplicate verification", async () => {
 		const tempRoot = realpathSync(mkdtempSync(join(tmpdir(), "openfrost-exp-verify-v2-")));

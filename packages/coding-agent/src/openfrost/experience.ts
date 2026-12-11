@@ -1,10 +1,27 @@
+import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, realpathSync, renameSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import type { Api, Model } from "@earendil-works/pi-ai";
 import { Text } from "@earendil-works/pi-tui";
-import type { ExtensionAPI, ExtensionUIContext } from "../core/extensions/index.ts";
+import type { ExtensionAPI, ExtensionContext, ExtensionUIContext } from "../core/extensions/index.ts";
+import type { ModelRegistry } from "../core/model-registry.ts";
 import type { SessionManager } from "../core/session-manager.ts";
 import { pathsEqual } from "../utils/paths.ts";
+import {
+	clearSyncedOutcomeProposal,
+	decidePostTurnReviewTrigger,
+	dismissOutcomeProposal,
+	getPendingAuthoredDraftsMap,
+	getPendingOutcomeProposal,
+	listPendingOutcomeProposals,
+	markProposalSavedAwaitingSkillSync,
+	markTurnReviewed,
+	type ProjectOutcomeProposalStore,
+	readOutcomeProposalStore,
+	type StagedOutcomeProposal,
+	stageOutcomeProposal,
+} from "./outcome-proposal.ts";
+import { canRunAutomaticPostTurnReview, type ReviewModelRegistry, reviewSessionOutcome } from "./outcome-review.ts";
 import { findVerifiedOutcome, type RecalledOutcome, readVerifiedOutcome } from "./recall.ts";
 import {
 	approveSkillProposal,
@@ -26,10 +43,13 @@ import {
 	parseEditableProcedure,
 	proposeSkillUpdate,
 	readProjectSkillStore,
+	redactEvidenceText,
 	revertSkillVersion,
 	SKILL_STORE_FILENAME,
+	type SkillProcedure,
 	type SkillRecord,
 	sanitizeSkillText,
+	summarizeSkillsForReview,
 	syncProjectSkills,
 } from "./skills.ts";
 import {
@@ -46,9 +66,11 @@ import {
 import {
 	inspectLatestTurnForVerification,
 	MAX_OUTCOME_CODE_UNITS,
+	MODEL_REVIEW_SOURCE_LABEL,
 	readProjectVerifiedOutcomes,
 	recordVerifiedOutcomeV2,
 	VERIFICATION_SOURCE_LABEL,
+	type VerifiableTurnCandidate,
 	validateEvidenceText,
 	validateOutcomeText,
 } from "./verified-outcomes.ts";
@@ -386,6 +408,149 @@ export interface RegisterExperienceOptions {
 	learningEnabled?: boolean;
 }
 
+type ExperienceModelRegistry = Pick<ModelRegistry, "hasConfiguredAuth"> & Partial<Pick<ModelRegistry, "streamSimple">>;
+
+function asReviewModelRegistry(registry: ExperienceModelRegistry | undefined): ReviewModelRegistry | undefined {
+	// Minimal extension test harnesses may omit streamSimple on mock modelRegistry.
+	if (!registry || typeof registry.streamSimple !== "function") return undefined;
+	const streamSimple = registry.streamSimple.bind(registry);
+	return {
+		hasConfiguredAuth: (model) => registry.hasConfiguredAuth(model),
+		streamSimple,
+	};
+}
+
+function formatModelTarget(model: Model<Api>): string {
+	const url = URL.parse(model.baseUrl);
+	const endpoint = url ? ` (${url.origin}${url.pathname})` : "";
+	return `${model.provider}/${model.id}${endpoint}`;
+}
+
+function notifyVerifyGateBlocked(ui: ExtensionUIContext, reason: "storage-failed" | "busy" | "verifying"): void {
+	if (reason === "storage-failed") {
+		ui.notify(STORAGE_FAILED_MESSAGE, "error");
+	} else if (reason === "verifying") {
+		ui.notify("Finish or cancel the active outcome verification first.", "warning");
+	} else {
+		ui.notify("Wait for the current turn to settle.", "warning");
+	}
+}
+
+function formatProposalOptionLabel(proposal: StagedOutcomeProposal): string {
+	const summary = sanitizeSkillText(proposal.outcomeText);
+	const clipped = summary.length > 72 ? `${summary.slice(0, 71).trimEnd()}…` : summary;
+	const skillSuffix = proposal.skill ? ` + ${sanitizeSkillText(proposal.skill.procedure.title)}` : "";
+	return `[Proposed outcome] ${clipped}${skillSuffix} (turn ${proposal.turnId})`;
+}
+
+function formatProposalReviewPrompt(
+	candidate: VerifiableTurnCandidate,
+	proposal: StagedOutcomeProposal,
+	skillStore: ProjectSkillStore | undefined,
+): string {
+	const cleanOutcome = redactEvidenceText(proposal.outcomeText);
+	const rawEvidence = redactEvidenceText(proposal.evidenceText);
+	const evidencePreview =
+		rawEvidence.length > 1600
+			? `${rawEvidence.slice(0, 1599).trimEnd()}… (choose Edit before saving to view full text)`
+			: rawEvidence;
+	const evidenceBytes = Buffer.byteLength(proposal.evidenceText, "utf8");
+	const evidenceSha256 = createHash("sha256").update(proposal.evidenceText, "utf8").digest("hex");
+	const skillLines: string[] = [];
+	if (proposal.skill) {
+		const targetId = proposal.skill.targetSkillId;
+		const existing = targetId
+			? skillStore?.skills.find((item) => item.skillId === targetId && !item.forgotten)
+			: undefined;
+		const header = existing
+			? `Skill update (targets ${sanitizeSkillText(skillTitle(existing))} [${existing.skillId}]): ${sanitizeSkillText(proposal.skill.procedure.title)}`
+			: `Skill draft: ${sanitizeSkillText(proposal.skill.procedure.title)}`;
+		skillLines.push(
+			header,
+			`Skill trigger: ${sanitizeSkillText(proposal.skill.procedure.trigger)}`,
+			`Skill steps (${proposal.skill.procedure.steps.length}): ${proposal.skill.procedure.steps.map((step, index) => `${index + 1}. ${sanitizeSkillText(step)}`).join(" ")}`,
+		);
+	}
+	return [
+		"Save staged verified outcome locally?",
+		`Turn: session ${candidate.sessionId}, turn ${candidate.turnId} (answer ${candidate.answerId})`,
+		`Saved answer: ${formatAnswerPreview(candidate.answerText)}`,
+		`Outcome: ${cleanOutcome}`,
+		`Evidence (${MODEL_REVIEW_SOURCE_LABEL}, ${evidenceBytes} bytes · SHA-256 ${evidenceSha256}):`,
+		evidencePreview,
+		...skillLines,
+		"The evidence excerpt stays in the local transcript. Any skill draft stays inactive until approved in /skills.",
+	].join("\n");
+}
+
+async function promptOutcomeText(
+	ctx: ExtensionContext,
+	candidate: VerifiableTurnCandidate,
+	initialDraft: string,
+): Promise<string | undefined> {
+	const outcomeTitle = [
+		`Verify outcome for turn ${candidate.turnId} (saved answer ${candidate.answerId})`,
+		`Saved answer: ${formatAnswerPreview(candidate.answerText)}`,
+		`What worked and how did you check it? (max ${MAX_OUTCOME_CODE_UNITS} chars)`,
+		"Omit credentials and redact sensitive material before entering text.",
+	].join("\n");
+
+	let outcomeDraft = initialDraft;
+	while (true) {
+		const entered = await ctx.ui.editor(outcomeTitle, outcomeDraft);
+		if (entered === undefined) return undefined;
+		const validated = validateOutcomeText(entered);
+		if (validated.ok) return validated.text;
+		ctx.ui.notify(validated.message, "warning");
+		outcomeDraft = entered;
+	}
+}
+
+async function promptEvidenceText(
+	ctx: ExtensionContext,
+	candidate: VerifiableTurnCandidate,
+	sourceLabel: string,
+	initialDraft: string,
+): Promise<{ text: string; bytes: number; sha256: string } | undefined> {
+	const evidenceTitle = [
+		`Supporting evidence for turn ${candidate.turnId} (${sourceLabel})`,
+		"Paste a short excerpt (test result or before/after observation, max 16 KiB UTF-8).",
+		"Omit credentials and redact sensitive material before entering text. Evidence stays in the local transcript.",
+	].join("\n");
+
+	let evidenceDraft = initialDraft;
+	while (true) {
+		const entered = await ctx.ui.editor(evidenceTitle, evidenceDraft);
+		if (entered === undefined) return undefined;
+		const validated = validateEvidenceText(entered);
+		if (validated.ok) {
+			return { text: validated.text, bytes: validated.bytes, sha256: validated.sha256 };
+		}
+		ctx.ui.notify(validated.message, "warning");
+		evidenceDraft = entered;
+	}
+}
+
+async function promptSkillProcedure(
+	ctx: ExtensionContext,
+	initialProcedure: SkillProcedure,
+): Promise<SkillProcedure | undefined> {
+	const title = [
+		`Edit proposed skill procedure: ${sanitizeSkillText(initialProcedure.title)}`,
+		"Keep Title:, Trigger:, Prerequisites:, Steps:, and Verification: sections. Skill stays inactive until approved in /skills.",
+	].join("\n");
+
+	let draft = formatEditableProcedure(initialProcedure);
+	while (true) {
+		const entered = await ctx.ui.editor(title, draft);
+		if (entered === undefined) return undefined;
+		const parsed = parseEditableProcedure(entered);
+		if (parsed.ok) return parsed.procedure;
+		ctx.ui.notify(parsed.error, "warning");
+		draft = entered;
+	}
+}
+
 function canReplayLearnedEvidence(
 	store: ProjectSkillStore,
 	type: typeof RECALLED_OUTCOME_TYPE | typeof APPLIED_SKILL_TYPE,
@@ -422,24 +587,441 @@ export function registerExperience(
 	const learningEnabled = options?.learningEnabled ?? true;
 	const lifecycle = new TurnLifecycle(session, assertLease);
 	let turnUi: ExtensionUIContext | undefined;
+	let backgroundReview: { controller: AbortController; promise: Promise<void> } | undefined;
+	let manualReviewController: AbortController | undefined;
+
+	function abortBackgroundReview(): void {
+		if (!backgroundReview) return;
+		backgroundReview.controller.abort();
+		backgroundReview = undefined;
+	}
+
+	function abortManualReview(): void {
+		if (!manualReviewController) return;
+		manualReviewController.abort();
+		manualReviewController = undefined;
+	}
+
+	function getEligiblePendingProposals(
+		proposalStore: ProjectOutcomeProposalStore,
+		skillStore: ProjectSkillStore | undefined,
+		cwd: string,
+	): StagedOutcomeProposal[] {
+		const eligibility = inspectLatestTurnForVerification(session, cwd, {
+			isForgotten: (sid, tid) => skillStore !== undefined && isOutcomeForgotten(skillStore, sid, tid),
+		});
+		if (eligibility.kind !== "eligible") return [];
+		const { candidate } = eligibility;
+		return listPendingOutcomeProposals(proposalStore, candidate.sessionId).filter(
+			(proposal) =>
+				proposal.turnId === candidate.turnId &&
+				proposal.answerId === candidate.answerId &&
+				proposal.turnEndId === candidate.turnEndId,
+		);
+	}
+
+	function updateOutcomeStatus(
+		ui: ExtensionUIContext,
+		sessionDir: string,
+		cwd: string,
+		skillStore?: ProjectSkillStore,
+	): void {
+		if (!learningEnabled || !sessionDir) {
+			ui.setStatus("openfrost-outcome", undefined);
+			return;
+		}
+		const proposalStore = readOutcomeProposalStore(sessionDir, cwd);
+		const pendingCount = getEligiblePendingProposals(proposalStore, skillStore, cwd).length;
+		if (pendingCount > 0) {
+			ui.setStatus(
+				"openfrost-outcome",
+				`${pendingCount} outcome ${pendingCount === 1 ? "draft" : "drafts"} (/verify-outcome)`,
+			);
+			return;
+		}
+		ui.setStatus("openfrost-outcome", undefined);
+	}
+
+	async function syncSkillsWithPendingProposals(sessionDir: string, cwd: string): Promise<ProjectSkillStore> {
+		const proposalStore = readOutcomeProposalStore(sessionDir, cwd);
+		const authoredDrafts = getPendingAuthoredDraftsMap(proposalStore);
+		const { store } = await syncProjectSkills(sessionDir, cwd, assertLease, authoredDrafts);
+		for (const proposal of proposalStore.proposals) {
+			if (proposal.status === "saved-awaiting-skill-sync") {
+				clearSyncedOutcomeProposal(sessionDir, cwd, proposal.proposalId, assertLease);
+			}
+		}
+		return store;
+	}
+
+	async function saveVerifiedOutcome(
+		ctx: ExtensionContext,
+		candidate: VerifiableTurnCandidate,
+		outcomeText: string,
+		evidenceText: string,
+		saveOptions?: {
+			evidenceOrigin?: "user-report" | "model-review";
+			proposal?: StagedOutcomeProposal;
+			proposalEdited?: boolean;
+		},
+	): Promise<boolean> {
+		const sessionDir = session.getSessionDir();
+		let latestStore: ProjectSkillStore | undefined;
+		try {
+			if (sessionDir) latestStore = readProjectSkillStore(sessionDir, ctx.cwd);
+		} catch (error) {
+			ctx.ui.notify(error instanceof Error ? error.message : STORAGE_FAILED_MESSAGE, "error");
+			return false;
+		}
+
+		const result = recordVerifiedOutcomeV2({
+			session,
+			cwd: ctx.cwd,
+			expected: candidate,
+			outcomeText,
+			evidenceText,
+			evidenceOrigin: saveOptions?.evidenceOrigin,
+			assertLease,
+			isStorageFailed: () => lifecycle.isStorageFailed(),
+			isForgotten: (sid, tid) => latestStore !== undefined && isOutcomeForgotten(latestStore, sid, tid),
+			appendCustomEntry: (customType, data) => lifecycle.appendVerifiedOutcome(customType, data),
+		});
+		switch (result.kind) {
+			case "rejected":
+				ctx.ui.notify(
+					result.message,
+					result.reason === "lease-lost" || result.reason === "storage-failed" ? "error" : "warning",
+				);
+				return false;
+			case "save-failed":
+				ctx.ui.setStatus("openfrost", "Save failed · reopen after checking storage");
+				ctx.ui.notify(STORAGE_FAILED_MESSAGE, "error");
+				return false;
+			case "saved": {
+				if (sessionDir) {
+					const proposal = saveOptions?.proposal;
+					try {
+						if (proposal?.skill) {
+							let proposalId = proposal.proposalId;
+							if (saveOptions?.proposalEdited) {
+								const restaged = stageOutcomeProposal(
+									sessionDir,
+									ctx.cwd,
+									{
+										sessionId: candidate.sessionId,
+										turnId: candidate.turnId,
+										answerId: candidate.answerId,
+										turnEndId: candidate.turnEndId,
+										outcomeText,
+										evidenceText,
+										skill: proposal.skill,
+										triggerReason: "manual",
+									},
+									assertLease,
+								);
+								proposalId =
+									getPendingOutcomeProposal(restaged, candidate.sessionId, candidate.turnId)?.proposalId ??
+									proposalId;
+							}
+							markProposalSavedAwaitingSkillSync(sessionDir, ctx.cwd, proposalId, assertLease);
+						} else {
+							const currentProposals = readOutcomeProposalStore(sessionDir, ctx.cwd);
+							const existingPending = getPendingOutcomeProposal(
+								currentProposals,
+								candidate.sessionId,
+								candidate.turnId,
+							);
+							const idToClear = proposal?.proposalId ?? existingPending?.proposalId;
+							if (idToClear) {
+								clearSyncedOutcomeProposal(sessionDir, ctx.cwd, idToClear, assertLease);
+							}
+						}
+					} catch {
+						updateOutcomeStatusSafe(ctx.ui, sessionDir, ctx.cwd, latestStore);
+						ctx.ui.notify(
+							"Verified outcome saved locally. Skill drafting failed and can be retried through /skills or relaunch.",
+							"warning",
+						);
+						return true;
+					}
+					try {
+						const store = await syncSkillsWithPendingProposals(sessionDir, ctx.cwd);
+						updateSkillStatus(ctx.ui, store);
+						updateOutcomeStatusSafe(ctx.ui, sessionDir, ctx.cwd, store);
+					} catch {
+						updateOutcomeStatusSafe(ctx.ui, sessionDir, ctx.cwd, latestStore);
+						ctx.ui.notify(
+							"Verified outcome saved locally. Skill drafting failed and can be retried through /skills or relaunch.",
+							"warning",
+						);
+						return true;
+					}
+				}
+				ctx.ui.notify(
+					`Verified outcome saved locally for turn ${candidate.turnId} (record ${result.verificationRecordId}).`,
+					"info",
+				);
+				return true;
+			}
+		}
+	}
+
+	function updateOutcomeStatusSafe(
+		ui: ExtensionUIContext,
+		sessionDir: string,
+		cwd: string,
+		skillStore?: ProjectSkillStore,
+	): void {
+		try {
+			updateOutcomeStatus(ui, sessionDir, cwd, skillStore);
+		} catch {
+			// Leave prior outcome status untouched if proposal storage cannot be read.
+		}
+	}
+
+	async function runManualVerifyFlow(ctx: ExtensionContext, candidate: VerifiableTurnCandidate): Promise<void> {
+		const outcomeText = await promptOutcomeText(ctx, candidate, "");
+		if (outcomeText === undefined) return;
+		const evidence = await promptEvidenceText(ctx, candidate, VERIFICATION_SOURCE_LABEL, "");
+		if (!evidence) return;
+
+		const reviewPrompt = [
+			"Save verified outcome locally?",
+			`Turn: session ${candidate.sessionId}, turn ${candidate.turnId} (answer ${candidate.answerId})`,
+			`Outcome: ${terminalEvidence(outcomeText)}`,
+			`Evidence: ${VERIFICATION_SOURCE_LABEL} (${evidence.bytes} bytes · SHA-256 ${evidence.sha256})`,
+			"The evidence excerpt stays in the local transcript. Only the outcome summary and source references can be offered later for consent.",
+		].join("\n");
+		const choice = await ctx.ui.select(reviewPrompt, ["Cancel", "Save verified outcome locally"], {
+			blockedKind: "permission",
+		});
+		if (choice !== "Save verified outcome locally") return;
+
+		await saveVerifiedOutcome(ctx, candidate, outcomeText, evidence.text);
+	}
+
+	async function reviewStagedProposal(
+		ctx: ExtensionContext,
+		sessionDir: string,
+		candidate: VerifiableTurnCandidate,
+		proposal: StagedOutcomeProposal,
+		skillStore: ProjectSkillStore | undefined,
+	): Promise<"done" | "enter-manually"> {
+		const choice = await ctx.ui.select(
+			formatProposalReviewPrompt(candidate, proposal, skillStore),
+			["Cancel", "Save verified outcome locally", "Edit before saving", "Dismiss proposal", "Enter manually"],
+			{ blockedKind: "permission" },
+		);
+		if (!choice || choice === "Cancel") return "done";
+		if (choice === "Enter manually") return "enter-manually";
+		if (choice === "Dismiss proposal") {
+			try {
+				dismissOutcomeProposal(sessionDir, ctx.cwd, proposal.proposalId, assertLease);
+				updateOutcomeStatus(ctx.ui, sessionDir, ctx.cwd, skillStore);
+				ctx.ui.notify(`Dismissed staged outcome proposal for turn ${candidate.turnId}.`, "info");
+			} catch (error) {
+				ctx.ui.notify(error instanceof Error ? error.message : STORAGE_FAILED_MESSAGE, "error");
+			}
+			return "done";
+		}
+		if (choice === "Save verified outcome locally") {
+			await saveVerifiedOutcome(ctx, candidate, proposal.outcomeText, proposal.evidenceText, {
+				evidenceOrigin: "model-review",
+				proposal,
+			});
+			return "done";
+		}
+
+		// Edit before saving.
+		const outcomeText = await promptOutcomeText(ctx, candidate, proposal.outcomeText);
+		if (outcomeText === undefined) return "done";
+		const evidence = await promptEvidenceText(ctx, candidate, MODEL_REVIEW_SOURCE_LABEL, proposal.evidenceText);
+		if (!evidence) return "done";
+
+		let editedSkill = proposal.skill;
+		if (proposal.skill) {
+			const editedProcedure = await promptSkillProcedure(ctx, proposal.skill.procedure);
+			if (!editedProcedure) return "done";
+			editedSkill = {
+				...(proposal.skill.targetSkillId ? { targetSkillId: proposal.skill.targetSkillId } : {}),
+				procedure: editedProcedure,
+			};
+		}
+
+		const skillConfirmLine = editedSkill
+			? `Skill ${editedSkill.targetSkillId ? "update" : "draft"}: ${sanitizeSkillText(editedSkill.procedure.title)}`
+			: undefined;
+		const reviewPrompt = [
+			"Save verified outcome locally?",
+			`Turn: session ${candidate.sessionId}, turn ${candidate.turnId} (answer ${candidate.answerId})`,
+			`Outcome: ${redactEvidenceText(outcomeText)}`,
+			`Evidence: ${MODEL_REVIEW_SOURCE_LABEL} (${evidence.bytes} bytes · SHA-256 ${evidence.sha256})`,
+			...(skillConfirmLine ? [skillConfirmLine] : []),
+			"The evidence excerpt stays in the local transcript. Only the outcome summary and source references can be offered later for consent.",
+		].join("\n");
+		const confirmChoice = await ctx.ui.select(reviewPrompt, ["Cancel", "Save verified outcome locally"], {
+			blockedKind: "permission",
+		});
+		if (confirmChoice !== "Save verified outcome locally") return "done";
+
+		const editedProposal: StagedOutcomeProposal = {
+			...proposal,
+			outcomeText,
+			evidenceText: evidence.text,
+			...(editedSkill ? { skill: editedSkill } : {}),
+		};
+		await saveVerifiedOutcome(ctx, candidate, outcomeText, evidence.text, {
+			evidenceOrigin: "model-review",
+			proposal: editedProposal,
+			proposalEdited: true,
+		});
+		return "done";
+	}
+
+	function startBackgroundOutcomeReview(
+		ctx: ExtensionContext,
+		sessionDir: string,
+		turnId: string,
+		model: Model<Api>,
+		skillStore: ProjectSkillStore | undefined,
+	): void {
+		const modelRegistry = asReviewModelRegistry(ctx.modelRegistry);
+		if (!modelRegistry || !skillStore) return;
+		const sessionId = session.getSessionId();
+		const branch = session.getBranch();
+		let proposalStore: ProjectOutcomeProposalStore;
+		try {
+			proposalStore = readOutcomeProposalStore(sessionDir, ctx.cwd);
+		} catch {
+			return;
+		}
+		const trigger = decidePostTurnReviewTrigger({
+			branch,
+			store: proposalStore,
+			sessionId,
+			turnId,
+		});
+		if (!trigger.shouldReview) return;
+		const allowed = canRunAutomaticPostTurnReview(
+			branch,
+			model,
+			(type, details) => skillStore !== undefined && canReplayLearnedEvidence(skillStore, type, details),
+		);
+		if (!allowed) return;
+
+		const eligibility = inspectLatestTurnForVerification(session, ctx.cwd, {
+			isForgotten: (sid, tid) => skillStore !== undefined && isOutcomeForgotten(skillStore, sid, tid),
+		});
+		if (
+			eligibility.kind !== "eligible" ||
+			eligibility.candidate.sessionId !== sessionId ||
+			eligibility.candidate.turnId !== turnId
+		) {
+			return;
+		}
+
+		const candidate = eligibility.candidate;
+		const existingSkills = summarizeSkillsForReview(skillStore);
+		const cwd = ctx.cwd;
+		const ui = ctx.ui;
+		const triggerReason = trigger.reason;
+
+		abortBackgroundReview();
+		const controller = new AbortController();
+		const promise = (async () => {
+			try {
+				const result = await reviewSessionOutcome({
+					branch,
+					model,
+					modelRegistry,
+					existingSkills,
+					signal: controller.signal,
+				});
+				if (controller.signal.aborted) return;
+				if (session.getSessionId() !== sessionId) return;
+				if (lifecycle.isStorageFailed()) return;
+				assertLease();
+				const latestSkillStore = readProjectSkillStore(sessionDir, cwd);
+				const recheck = inspectLatestTurnForVerification(session, cwd, {
+					isForgotten: (sid, tid) => isOutcomeForgotten(latestSkillStore, sid, tid),
+				});
+				if (
+					recheck.kind !== "eligible" ||
+					recheck.candidate.sessionId !== sessionId ||
+					recheck.candidate.turnId !== turnId ||
+					recheck.candidate.answerId !== candidate.answerId ||
+					recheck.candidate.turnEndId !== candidate.turnEndId
+				) {
+					return;
+				}
+				if (result.kind === "none") {
+					markTurnReviewed(sessionDir, cwd, sessionId, turnId, assertLease);
+					return;
+				}
+				stageOutcomeProposal(
+					sessionDir,
+					cwd,
+					{
+						sessionId,
+						turnId,
+						answerId: recheck.candidate.answerId,
+						turnEndId: recheck.candidate.turnEndId,
+						outcomeText: result.outcomeText,
+						evidenceText: result.evidenceText,
+						...(result.skill ? { skill: result.skill } : {}),
+						triggerReason,
+					},
+					assertLease,
+				);
+				markTurnReviewed(sessionDir, cwd, sessionId, turnId, assertLease);
+				updateOutcomeStatus(ui, sessionDir, cwd, latestSkillStore);
+				ui.notify("Proposed verified outcome staged locally. Run /verify-outcome or /skills to review.", "info");
+			} catch {
+				// Background review is best-effort and must never surface unhandled failures.
+			} finally {
+				if (backgroundReview?.controller === controller) {
+					backgroundReview = undefined;
+				}
+			}
+		})();
+		backgroundReview = { controller, promise };
+	}
 
 	pi.on("session_start", async (_event, ctx) => {
 		ctx.ui.setStatus("openfrost", sessionStatus(session));
 		if (!learningEnabled) {
 			ctx.ui.setStatus("openfrost-skills", "Learning disabled");
+			ctx.ui.setStatus("openfrost-outcome", undefined);
 			return;
 		}
 		const sessionDir = session.getSessionDir();
-		if (!sessionDir) return;
+		if (!sessionDir) {
+			ctx.ui.setStatus("openfrost-outcome", undefined);
+			return;
+		}
+		let skillStore: ProjectSkillStore | undefined;
 		try {
-			const { store } = await syncProjectSkills(sessionDir, ctx.cwd, assertLease);
-			updateSkillStatus(ctx.ui, store);
+			skillStore = await syncSkillsWithPendingProposals(sessionDir, ctx.cwd);
+			updateSkillStatus(ctx.ui, skillStore);
 		} catch (error) {
 			const message = error instanceof Error ? error.message : "Failed to inspect project skill drafts.";
+			ctx.ui.notify(message, "warning");
+			try {
+				skillStore = readProjectSkillStore(sessionDir, ctx.cwd);
+			} catch {
+				// Ignore secondary store read failure.
+			}
+		}
+		try {
+			updateOutcomeStatus(ctx.ui, sessionDir, ctx.cwd, skillStore);
+		} catch (error) {
+			const message = error instanceof Error ? error.message : "Failed to inspect staged outcome proposals.";
 			ctx.ui.notify(message, "warning");
 		}
 	});
 	pi.on("session_before_switch", (event, ctx) => {
+		abortBackgroundReview();
+		abortManualReview();
 		try {
 			assertLease();
 		} catch {
@@ -453,6 +1035,10 @@ export function registerExperience(
 		}
 		ctx.ui.notify("Choose an existing session in this project.", "warning");
 		return { cancel: true };
+	});
+	pi.on("session_shutdown", () => {
+		abortBackgroundReview();
+		abortManualReview();
 	});
 
 	pi.registerCommand("archive", {
@@ -522,8 +1108,9 @@ export function registerExperience(
 			let store: ProjectSkillStore;
 			try {
 				assertLease();
-				store = (await syncProjectSkills(sessionDir, ctx.cwd, assertLease)).store;
+				store = await syncSkillsWithPendingProposals(sessionDir, ctx.cwd);
 				updateSkillStatus(ctx.ui, store);
+				updateOutcomeStatusSafe(ctx.ui, sessionDir, ctx.cwd, store);
 			} catch (error) {
 				ctx.ui.notify(error instanceof Error ? error.message : LEASE_LOST_MESSAGE, "error");
 				return;
@@ -545,6 +1132,17 @@ export function registerExperience(
 			}
 
 			while (true) {
+				let eligibleProposals: StagedOutcomeProposal[];
+				try {
+					eligibleProposals = getEligiblePendingProposals(
+						readOutcomeProposalStore(sessionDir, ctx.cwd),
+						store,
+						ctx.cwd,
+					);
+				} catch (error) {
+					ctx.ui.notify(error instanceof Error ? error.message : STORAGE_FAILED_MESSAGE, "error");
+					return;
+				}
 				const visible = store.skills
 					.filter((skill) => !skill.forgotten)
 					.sort((left, right) => {
@@ -555,7 +1153,7 @@ export function registerExperience(
 				const rememberedOutcomes = (await readProjectVerifiedOutcomes(sessionDir, ctx.cwd)).filter(
 					(outcome) => !isOutcomeForgotten(store, outcome.sessionId, outcome.turnId, outcome.verificationRecordId),
 				);
-				if (visible.length === 0 && rememberedOutcomes.length === 0) {
+				if (eligibleProposals.length === 0 && visible.length === 0 && rememberedOutcomes.length === 0) {
 					const hasForgotten =
 						store.skills.some((skill) => skill.forgotten) || store.forgottenOutcomeKeys.length > 0;
 					ctx.ui.notify(
@@ -566,13 +1164,58 @@ export function registerExperience(
 					);
 					return;
 				}
+				const proposalItems = eligibleProposals.map((proposal) => ({
+					proposal,
+					label: formatProposalOptionLabel(proposal),
+				}));
 				const items = visible.map((skill) => ({ skill, label: skillListLabel(skill) }));
 				const choice = await ctx.ui.select("Project skills (drafts and reviewed)", [
+					...proposalItems.map((item) => item.label),
 					...items.map((item) => item.label),
 					...(rememberedOutcomes.length > 0 ? ["Forget remembered outcome"] : []),
 					"Close",
 				]);
 				if (!choice || choice === "Close") return;
+				const selectedProposal = proposalItems.find((item) => item.label === choice);
+				if (selectedProposal) {
+					const gate = lifecycle.checkVerifyGate(ctx.isIdle());
+					if (gate.kind === "blocked") {
+						notifyVerifyGateBlocked(ctx.ui, gate.reason);
+						return;
+					}
+					const eligibility = inspectLatestTurnForVerification(session, ctx.cwd, {
+						isForgotten: (sid, tid) => isOutcomeForgotten(store, sid, tid),
+					});
+					if (eligibility.kind !== "eligible") {
+						ctx.ui.notify(eligibility.message, "warning");
+						continue;
+					}
+					abortBackgroundReview();
+					lifecycle.setVerifying(true);
+					try {
+						const action = await reviewStagedProposal(
+							ctx,
+							sessionDir,
+							eligibility.candidate,
+							selectedProposal.proposal,
+							store,
+						);
+						if (action === "enter-manually") {
+							await runManualVerifyFlow(ctx, eligibility.candidate);
+						}
+					} finally {
+						lifecycle.setVerifying(false);
+					}
+					try {
+						store = readProjectSkillStore(sessionDir, ctx.cwd);
+						updateSkillStatus(ctx.ui, store);
+						updateOutcomeStatusSafe(ctx.ui, sessionDir, ctx.cwd, store);
+					} catch (error) {
+						ctx.ui.notify(error instanceof Error ? error.message : STORAGE_FAILED_MESSAGE, "error");
+						return;
+					}
+					continue;
+				}
 				if (choice === "Forget remembered outcome") {
 					try {
 						store = await forgetRememberedOutcomeFlow(ctx, sessionDir, store, assertLease);
@@ -605,25 +1248,24 @@ export function registerExperience(
 			}
 			const gate = lifecycle.checkVerifyGate(ctx.isIdle());
 			if (gate.kind === "blocked") {
-				if (gate.reason === "storage-failed") {
-					ctx.ui.notify(STORAGE_FAILED_MESSAGE, "error");
-				} else if (gate.reason === "verifying") {
-					ctx.ui.notify("Finish or cancel the active outcome verification first.", "warning");
-				} else {
-					ctx.ui.notify("Wait for the current turn to settle.", "warning");
-				}
+				notifyVerifyGateBlocked(ctx.ui, gate.reason);
 				return;
 			}
 			if (args.trim().length > 0) {
 				ctx.ui.notify("Use /verify-outcome without arguments.", "warning");
 				return;
 			}
+			abortBackgroundReview();
 
 			const sessionDir = session.getSessionDir();
 			let initialStore: ProjectSkillStore | undefined;
+			let pendingProposalStore: ProjectOutcomeProposalStore | undefined;
 			try {
 				assertLease();
-				if (sessionDir) initialStore = readProjectSkillStore(sessionDir, ctx.cwd);
+				if (sessionDir) {
+					initialStore = readProjectSkillStore(sessionDir, ctx.cwd);
+					pendingProposalStore = readOutcomeProposalStore(sessionDir, ctx.cwd);
+				}
 			} catch (error) {
 				ctx.ui.notify(error instanceof Error ? error.message : LEASE_LOST_MESSAGE, "error");
 				return;
@@ -637,117 +1279,168 @@ export function registerExperience(
 				return;
 			}
 			const { candidate } = initialEligibility;
+			const pendingProposal = pendingProposalStore
+				? getPendingOutcomeProposal(pendingProposalStore, candidate.sessionId, candidate.turnId)
+				: undefined;
 
 			lifecycle.setVerifying(true);
 			try {
-				const outcomeTitle = [
-					`Verify outcome for turn ${candidate.turnId} (saved answer ${candidate.answerId})`,
-					`Saved answer: ${formatAnswerPreview(candidate.answerText)}`,
-					`What worked and how did you check it? (max ${MAX_OUTCOME_CODE_UNITS} chars)`,
-					"Omit credentials and redact sensitive material before entering text.",
-				].join("\n");
-
-				let outcomeDraft = "";
-				let outcomeText: string | undefined;
-				while (true) {
-					const entered = await ctx.ui.editor(outcomeTitle, outcomeDraft);
-					if (entered === undefined) return;
-					const validated = validateOutcomeText(entered);
-					if (validated.ok) {
-						outcomeText = validated.text;
-						break;
-					}
-					ctx.ui.notify(validated.message, "warning");
-					outcomeDraft = entered;
+				if (pendingProposal && sessionDir) {
+					const action = await reviewStagedProposal(ctx, sessionDir, candidate, pendingProposal, initialStore);
+					if (action === "done") return;
 				}
+				await runManualVerifyFlow(ctx, candidate);
+			} finally {
+				lifecycle.setVerifying(false);
+			}
+		},
+	});
+	pi.registerCommand("review-outcome", {
+		description: "Review the latest saved turn with the active model to propose a verified outcome and skill draft",
+		handler: async (args, ctx) => {
+			if (!learningEnabled) {
+				ctx.ui.notify(
+					"Learning is disabled (--no-learning). Restart without --no-learning to review outcomes.",
+					"warning",
+				);
+				return;
+			}
+			const gate = lifecycle.checkVerifyGate(ctx.isIdle());
+			if (gate.kind === "blocked") {
+				notifyVerifyGateBlocked(ctx.ui, gate.reason);
+				return;
+			}
+			if (args.trim().length > 0) {
+				ctx.ui.notify("Use /review-outcome without arguments.", "warning");
+				return;
+			}
+			abortBackgroundReview();
 
-				const evidenceTitle = [
-					`Supporting evidence for turn ${candidate.turnId} (${VERIFICATION_SOURCE_LABEL})`,
-					"Paste a short excerpt (test result or before/after observation, max 16 KiB UTF-8).",
-					"Omit credentials and redact sensitive material before entering text. Evidence stays in the local transcript.",
-				].join("\n");
+			const sessionDir = session.getSessionDir();
+			if (!sessionDir) {
+				ctx.ui.notify("No project storage directory for this session.", "warning");
+				return;
+			}
+			const model = ctx.model;
+			const modelRegistry = asReviewModelRegistry(ctx.modelRegistry);
+			if (!model || !modelRegistry || !modelRegistry.hasConfiguredAuth(model)) {
+				ctx.ui.notify("Configure a provider credential, then choose a model with /model.", "error");
+				return;
+			}
 
-				let evidenceDraft = "";
-				let evidenceText: string | undefined;
-				let evidenceBytes = 0;
-				let evidenceSha256 = "";
-				while (true) {
-					const entered = await ctx.ui.editor(evidenceTitle, evidenceDraft);
-					if (entered === undefined) return;
-					const validated = validateEvidenceText(entered);
-					if (validated.ok) {
-						evidenceText = validated.text;
-						evidenceBytes = validated.bytes;
-						evidenceSha256 = validated.sha256;
-						break;
-					}
-					ctx.ui.notify(validated.message, "warning");
-					evidenceDraft = entered;
+			let skillStore: ProjectSkillStore;
+			try {
+				assertLease();
+				skillStore = readProjectSkillStore(sessionDir, ctx.cwd);
+			} catch (error) {
+				ctx.ui.notify(error instanceof Error ? error.message : LEASE_LOST_MESSAGE, "error");
+				return;
+			}
+
+			const initialEligibility = inspectLatestTurnForVerification(session, ctx.cwd, {
+				isForgotten: (sid, tid) => isOutcomeForgotten(skillStore, sid, tid),
+			});
+			if (initialEligibility.kind === "ineligible") {
+				ctx.ui.notify(initialEligibility.message, "warning");
+				return;
+			}
+			const { candidate } = initialEligibility;
+
+			const branch = session.getBranch();
+			const allowedAutomatically = canRunAutomaticPostTurnReview(branch, model, (type, details) =>
+				canReplayLearnedEvidence(skillStore, type, details),
+			);
+
+			abortManualReview();
+			const controller = new AbortController();
+			manualReviewController = controller;
+			lifecycle.setVerifying(true);
+			try {
+				if (!allowedAutomatically) {
+					const target = formatModelTarget(model);
+					const confirmed = await ctx.ui.confirm(
+						"Share session history?",
+						`Reviewing the latest turn will send recent session history to ${target}. Continue?`,
+					);
+					if (!confirmed || controller.signal.aborted) return;
 				}
-
-				const reviewPrompt = [
-					"Save verified outcome locally?",
-					`Turn: session ${candidate.sessionId}, turn ${candidate.turnId} (answer ${candidate.answerId})`,
-					`Outcome: ${terminalEvidence(outcomeText)}`,
-					`Evidence: ${VERIFICATION_SOURCE_LABEL} (${evidenceBytes} bytes · SHA-256 ${evidenceSha256})`,
-					"The evidence excerpt stays in the local transcript. Only the outcome summary and source references can be offered later for consent.",
-				].join("\n");
-				const choice = await ctx.ui.select(reviewPrompt, ["Cancel", "Save verified outcome locally"], {
-					blockedKind: "permission",
+				const result = await reviewSessionOutcome({
+					branch,
+					model,
+					modelRegistry,
+					existingSkills: summarizeSkillsForReview(skillStore),
+					signal: controller.signal,
 				});
-				if (choice !== "Save verified outcome locally") return;
-
-				let latestStore: ProjectSkillStore | undefined;
+				if (controller.signal.aborted) return;
 				try {
-					if (sessionDir) latestStore = readProjectSkillStore(sessionDir, ctx.cwd);
+					assertLease();
 				} catch (error) {
-					ctx.ui.notify(error instanceof Error ? error.message : STORAGE_FAILED_MESSAGE, "error");
+					ctx.ui.notify(error instanceof Error ? error.message : LEASE_LOST_MESSAGE, "error");
 					return;
 				}
-
-				const result = recordVerifiedOutcomeV2({
-					session,
-					cwd: ctx.cwd,
-					expected: candidate,
-					outcomeText,
-					evidenceText,
-					assertLease,
-					isStorageFailed: () => lifecycle.isStorageFailed(),
-					isForgotten: (sid, tid) => latestStore !== undefined && isOutcomeForgotten(latestStore, sid, tid),
-					appendCustomEntry: (customType, data) => lifecycle.appendVerifiedOutcome(customType, data),
-				});
-				switch (result.kind) {
-					case "rejected":
-						ctx.ui.notify(
-							result.message,
-							result.reason === "lease-lost" || result.reason === "storage-failed" ? "error" : "warning",
-						);
-						return;
-					case "save-failed":
-						ctx.ui.setStatus("openfrost", "Save failed · reopen after checking storage");
-						ctx.ui.notify(STORAGE_FAILED_MESSAGE, "error");
-						return;
-					case "saved": {
-						if (sessionDir) {
-							try {
-								const { store } = await syncProjectSkills(sessionDir, ctx.cwd, assertLease);
-								updateSkillStatus(ctx.ui, store);
-							} catch {
-								ctx.ui.notify(
-									"Verified outcome saved locally. Skill drafting failed and can be retried through /skills or relaunch.",
-									"warning",
-								);
-								return;
-							}
-						}
-						ctx.ui.notify(
-							`Verified outcome saved locally for turn ${candidate.turnId} (record ${result.verificationRecordId}).`,
-							"info",
-						);
-						return;
-					}
+				if (lifecycle.isStorageFailed()) {
+					ctx.ui.notify(STORAGE_FAILED_MESSAGE, "error");
+					return;
 				}
+				const latestSkillStore = readProjectSkillStore(sessionDir, ctx.cwd);
+				const recheck = inspectLatestTurnForVerification(session, ctx.cwd, {
+					isForgotten: (sid, tid) => isOutcomeForgotten(latestSkillStore, sid, tid),
+				});
+				if (
+					recheck.kind !== "eligible" ||
+					recheck.candidate.sessionId !== candidate.sessionId ||
+					recheck.candidate.turnId !== candidate.turnId ||
+					recheck.candidate.answerId !== candidate.answerId ||
+					recheck.candidate.turnEndId !== candidate.turnEndId
+				) {
+					ctx.ui.notify(
+						recheck.kind === "ineligible"
+							? recheck.message
+							: "Session state changed before review completed. Run /review-outcome again.",
+						"warning",
+					);
+					return;
+				}
+				if (result.kind === "none") {
+					markTurnReviewed(sessionDir, ctx.cwd, candidate.sessionId, candidate.turnId, assertLease);
+					ctx.ui.notify("No verified outcome found to propose for the latest turn.", "info");
+					return;
+				}
+				const stagedStore = stageOutcomeProposal(
+					sessionDir,
+					ctx.cwd,
+					{
+						sessionId: candidate.sessionId,
+						turnId: candidate.turnId,
+						answerId: recheck.candidate.answerId,
+						turnEndId: recheck.candidate.turnEndId,
+						outcomeText: result.outcomeText,
+						evidenceText: result.evidenceText,
+						...(result.skill ? { skill: result.skill } : {}),
+						triggerReason: "manual",
+					},
+					assertLease,
+				);
+				markTurnReviewed(sessionDir, ctx.cwd, candidate.sessionId, candidate.turnId, assertLease);
+				updateOutcomeStatus(ctx.ui, sessionDir, ctx.cwd, latestSkillStore);
+				const stagedProposal = getPendingOutcomeProposal(stagedStore, candidate.sessionId, candidate.turnId);
+				if (!stagedProposal) return;
+				const action = await reviewStagedProposal(
+					ctx,
+					sessionDir,
+					recheck.candidate,
+					stagedProposal,
+					latestSkillStore,
+				);
+				if (action === "enter-manually") {
+					await runManualVerifyFlow(ctx, recheck.candidate);
+				}
+			} catch (error) {
+				ctx.ui.notify(error instanceof Error ? error.message : STORAGE_FAILED_MESSAGE, "error");
 			} finally {
+				if (manualReviewController === controller) {
+					manualReviewController = undefined;
+				}
 				lifecycle.setVerifying(false);
 			}
 		},
@@ -762,6 +1455,7 @@ export function registerExperience(
 	});
 
 	pi.on("input", async (event, ctx) => {
+		abortBackgroundReview();
 		const gate = lifecycle.checkInputGate(ctx.isIdle(), Boolean(event.streamingBehavior));
 		if (gate.kind === "blocked") {
 			ctx.ui.setEditorText(event.text);
@@ -771,13 +1465,6 @@ export function registerExperience(
 			);
 			return { action: "handled" };
 		}
-		if (!ctx.model || !ctx.modelRegistry.hasConfiguredAuth(ctx.model)) {
-			ctx.ui.setEditorText(event.text);
-			ctx.ui.notify("Configure a provider credential, then choose a model with /model.", "error");
-			return { action: "handled" };
-		}
-
-		const model = ctx.model;
 		const sessionDir = session.getSessionDir();
 		let store: ProjectSkillStore | undefined;
 		try {
@@ -787,6 +1474,13 @@ export function registerExperience(
 			ctx.ui.notify(error instanceof Error ? error.message : STORAGE_FAILED_MESSAGE, "error");
 			return { action: "handled" };
 		}
+		if (!ctx.model || !ctx.modelRegistry.hasConfiguredAuth(ctx.model)) {
+			ctx.ui.setEditorText(event.text);
+			ctx.ui.notify("Configure a provider credential, then choose a model with /model.", "error");
+			return { action: "handled" };
+		}
+
+		const model = ctx.model;
 		const preparation = lifecycle.beginPreparation(
 			model,
 			(type, details) => store !== undefined && canReplayLearnedEvidence(store, type, details),
@@ -795,9 +1489,7 @@ export function registerExperience(
 		let skill: string | undefined;
 		let activeSkillStatus: string | undefined;
 		try {
-			const url = URL.parse(model.baseUrl);
-			const endpoint = url ? ` (${url.origin}${url.pathname})` : "";
-			const target = `${model.provider}/${model.id}${endpoint}`;
+			const target = formatModelTarget(model);
 			if (
 				preparation.newlyApproved.length > 0 &&
 				!(await ctx.ui.confirm(
@@ -936,20 +1628,37 @@ export function registerExperience(
 				case "save-failed":
 					ctx.ui.setStatus("openfrost", "Save failed · reopen after checking storage");
 					return;
-				case "settled":
+				case "settled": {
 					if (settlement.restoreDraft && !ctx.ui.getEditorText()) {
 						ctx.ui.setEditorText(settlement.restoreDraft);
 					}
 					if (settlement.turnId) {
 						ctx.ui.setStatus("openfrost", `Last turn: ${settlement.status}`);
 					}
-					if (learningEnabled && session.getSessionDir()) {
-						try {
-							updateSkillStatus(ctx.ui, readProjectSkillStore(session.getSessionDir(), ctx.cwd));
-						} catch {
-							// Leave prior skill status untouched if storage cannot be read after settlement.
-						}
+					const sessionDir = session.getSessionDir();
+					if (!learningEnabled) {
+						ctx.ui.setStatus("openfrost-outcome", undefined);
+						return;
 					}
+					if (!sessionDir) return;
+					let skillStore: ProjectSkillStore | undefined;
+					try {
+						skillStore = readProjectSkillStore(sessionDir, ctx.cwd);
+						updateSkillStatus(ctx.ui, skillStore);
+					} catch {
+						// Leave prior skill status untouched if storage cannot be read after settlement.
+					}
+					updateOutcomeStatusSafe(ctx.ui, sessionDir, ctx.cwd, skillStore);
+					if (
+						!event.aborted &&
+						settlement.status === "saved" &&
+						settlement.turnId &&
+						ctx.model &&
+						ctx.modelRegistry.hasConfiguredAuth(ctx.model)
+					) {
+						startBackgroundOutcomeReview(ctx, sessionDir, settlement.turnId, ctx.model, skillStore);
+					}
+				}
 			}
 		} finally {
 			turnUi = undefined;

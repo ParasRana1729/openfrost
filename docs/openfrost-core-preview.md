@@ -166,17 +166,37 @@ machine that owns the **local** preview home:
 
 ### Record a result you verified
 
-After trying the latest saved answer, run `/verify-outcome` in that session.
-Describe what worked and how you checked it, then paste a short excerpt of
-the evidence. Redact credentials and other sensitive information before
-pasting. Review the turn reference and result, then confirm the local save.
-Escape closes the dialog without recording a result.
+Interactive messages always go straight to the active model without being
+intercepted in the composer. After a saved turn settles (for example after
+project tool checks, a multi-turn resolution report, or periodic turn and tool
+intervals), OpenFrost can run a bounded, credential-redacted background review
+with the active model when the turn's endpoint and any recalled or skill
+evidence match current consent. If a concrete verified resolution is found,
+OpenFrost stages a proposal locally (never auto-saving it) and shows
+`1 outcome draft (/verify-outcome)` in the status bar. Sending a new message,
+switching or closing the session, or running `/verify-outcome` or
+`/review-outcome` cancels any in-flight background review.
 
-OpenFrost saves the outcome and evidence in the project transcript. The
-command sends zero provider requests. It requires a saved latest turn, works
-after `/resume`, and records one outcome per turn. A later matching prompt
-can offer the summary and provenance for sharing. Open the evidence locally
-with `/recall-source` or review the drafted procedure with `/skills`.
+Run `/review-outcome` on demand to ask the active model to review the latest
+saved turn and open the staged proposal immediately (confirming first if the
+model endpoint changed or the session includes unapproved protected history).
+Run `/verify-outcome` (or open `/skills`, which lists eligible pending outcome
+proposals at the top) to inspect the staged outcome, redacted evidence, and any
+model-authored skill draft or update. Choose **Save verified outcome locally**,
+**Edit before saving**, **Dismiss proposal**, **Enter manually**, or **Cancel**.
+
+When no pending proposal exists for the latest saved turn, `/verify-outcome`
+opens the manual outcome and evidence editors directly without sending any
+provider requests. Redact credentials and sensitive material before entering
+text, then review the turn reference and confirm the local save. Escape closes
+the dialog without recording a result.
+
+OpenFrost saves approved outcomes and evidence in the project transcript,
+creates or updates inactive skill drafts in `skills.json` (which still require
+explicit approval in `/skills`), and keeps `--no-learning` free of automatic
+review, recall, drafting, and reuse. A later matching prompt can offer the saved
+summary and provenance for consent. Open the evidence locally with
+`/recall-source` or review drafted procedures with `/skills`.
 
 ### Recall an earlier result
 

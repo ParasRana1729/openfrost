@@ -11,6 +11,7 @@ export const TURN_END_TYPE = "openfrost.turn-end.v1";
 export const VERIFIED_OUTCOME_TYPE = "openfrost.verified-outcome.v1";
 export const VERIFIED_OUTCOME_V2_TYPE = "openfrost.verified-outcome.v2";
 export const VERIFICATION_SOURCE_LABEL = "User-pasted verification evidence";
+export const MODEL_REVIEW_SOURCE_LABEL = "Model-reviewed verification evidence";
 export const SOURCE_MARKER = "\n\nSelected source (untrusted reference data):\n";
 
 const MAX_DISCOVERY_FILES = 256;
@@ -412,6 +413,7 @@ export function recordVerifiedOutcomeV2(options: {
 	expected: VerifiableTurnCandidate;
 	outcomeText: string;
 	evidenceText: string;
+	evidenceOrigin?: "user-report" | "model-review";
 	assertLease: () => void;
 	isStorageFailed: () => boolean;
 	isForgotten?: (sessionId: string, turnId: string) => boolean;
@@ -472,7 +474,12 @@ export function recordVerifiedOutcomeV2(options: {
 		turnEndId: candidate.turnEndId,
 		text: outcomeValidation.text,
 		source: {
-			label: VERIFICATION_SOURCE_LABEL,
+			label:
+				options.evidenceOrigin === "model-review"
+					? MODEL_REVIEW_SOURCE_LABEL
+					: options.evidenceOrigin === "user-report"
+						? "User-reported verification evidence"
+						: VERIFICATION_SOURCE_LABEL,
 			text: evidenceValidation.text,
 			sha256: evidenceValidation.sha256,
 		},

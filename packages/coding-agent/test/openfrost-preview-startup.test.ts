@@ -354,6 +354,7 @@ describe("OpenFrost preview startup", () => {
 
 	it("passes --no-learning through startup without modifying skills.json and shows Learning disabled status", async () => {
 		let learningDisabledStatus: string | undefined;
+		let outcomeStatus: string | undefined = "initial";
 		const setStatusSpy = vi
 			.spyOn(
 				InteractiveMode.prototype as unknown as {
@@ -363,6 +364,7 @@ describe("OpenFrost preview startup", () => {
 			)
 			.mockImplementation((id, text) => {
 				if (id === "openfrost-skills") learningDisabledStatus = text;
+				if (id === "openfrost-outcome") outcomeStatus = text;
 			});
 		vi.spyOn(InteractiveMode.prototype, "run").mockImplementation(async function (this: InteractiveMode) {
 			const internal = this as unknown as {
@@ -376,6 +378,7 @@ describe("OpenFrost preview startup", () => {
 		await startOpenFrost(["--no-learning"]);
 		setStatusSpy.mockRestore();
 		expect(learningDisabledStatus).toBe("Learning disabled");
+		expect(outcomeStatus).toBeUndefined();
 	});
 
 	it("reports the OpenFrost 0.2.0 version and help text without Pi references or workspace version leakage", async () => {
@@ -390,12 +393,13 @@ describe("OpenFrost preview startup", () => {
 		const helpOutput = String(logSpy.mock.calls[0]?.[0] ?? "");
 		expect(helpOutput).toContain("OpenFrost 0.2.0");
 		expect(helpOutput).toContain("Usage: openfrost-preview");
+		expect(helpOutput).toContain("/review-outcome");
 		expect(helpOutput).toContain("/verify-outcome");
 		expect(helpOutput).not.toContain("1.7.0");
 		expect(helpOutput).not.toMatch(/\bPi\b/i);
 	});
 
-	it("allowlists /verify-outcome", async () => {
+	it("allowlists /verify-outcome and /review-outcome", async () => {
 		let allowedCommands: ReadonlySet<string> | undefined;
 		vi.spyOn(InteractiveMode.prototype, "run").mockImplementation(async function (this: InteractiveMode) {
 			const internal = this as unknown as {
@@ -407,5 +411,6 @@ describe("OpenFrost preview startup", () => {
 		});
 		await startOpenFrost([]);
 		expect(allowedCommands?.has("verify-outcome")).toBe(true);
+		expect(allowedCommands?.has("review-outcome")).toBe(true);
 	});
 });

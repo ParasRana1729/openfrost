@@ -6,6 +6,8 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { SessionManager } from "../src/core/session-manager.ts";
 import { findVerifiedOutcome, readVerifiedOutcome } from "../src/openfrost/recall.ts";
 import {
+	type AuthoredSkillDraftInput,
+	applyAuthoredSkillDraft,
 	approveSkillProposal,
 	declineSkillProposal,
 	diffSkillProcedures,
@@ -20,20 +22,31 @@ import {
 	getActiveSkillVersion,
 	isOutcomeForgotten,
 	markSkillPrerequisitesVerified,
+	type ProjectSkillStore,
 	parseEditableProcedure,
 	proposeSkillUpdate,
 	readProjectSkillStore,
+	redactCredentials,
+	redactEvidenceText,
 	revertSkillVersion,
 	SKILL_STORE_FILENAME,
+	sanitizeSkillProcedure,
+	summarizeSkillsForReview,
 	syncProjectSkills,
 } from "../src/openfrost/skills.ts";
 import { projectId } from "../src/openfrost/storage.ts";
 import {
+	inspectLatestTurnForVerification,
+	MODEL_REVIEW_SOURCE_LABEL,
+	readVerifiedOutcomeByTurn,
+	recordVerifiedOutcomeV2,
 	TURN_END_TYPE,
 	TURN_START_TYPE,
 	VERIFICATION_SOURCE_LABEL,
 	VERIFIED_OUTCOME_TYPE,
 	VERIFIED_OUTCOME_V2_TYPE,
+	type VerifiedOutcome,
+	validateEvidenceText,
 } from "../src/openfrost/verified-outcomes.ts";
 import { assistantMsg, userMsg } from "./utilities.ts";
 
@@ -721,6 +734,734 @@ describe("OpenFrost L2 skill drafting and review store", () => {
 		const syncedAfterForget = await syncProjectSkills(alphaSessionDir, alphaDir, () => {});
 		expect(syncedAfterForget.addedDrafts).toBe(0);
 		expect(readFileSync(session.getSessionFile()!)).toEqual(originalBytes);
+	});
+
+	it("records model-review, user-report, and default v2 source labels without changing v2 data structure", async () => {
+		const session = SessionManager.create(alphaDir, alphaSessionDir);
+		const appendSavedTurn = (prompt: string, answer: string) => {
+			const turnId = session.appendMessage(userMsg(prompt));
+			session.appendCustomEntry(TURN_START_TYPE, {
+				turnId,
+				provider: "openai-completions",
+				model: "fixture-model",
+			});
+			const answerId = session.appendMessage(assistantMsg(answer));
+			session.appendCustomEntry(TURN_END_TYPE, { turnId, status: "saved", answerId });
+			const eligibility = inspectLatestTurnForVerification(session, alphaDir);
+			expect(eligibility.kind).toBe("eligible");
+			if (eligibility.kind !== "eligible") throw new Error("Expected eligible turn");
+			return eligibility.candidate;
+		};
+
+		const c1 = appendSavedTurn("Check model review origin", "Fixed with retry.");
+		const r1 = recordVerifiedOutcomeV2({
+			session,
+			cwd: alphaDir,
+			expected: c1,
+			outcomeText: "Retried transient error and verified test pass.",
+			evidenceText: "vitest: 4 passed (4)",
+			evidenceOrigin: "model-review",
+			assertLease: () => {},
+			isStorageFailed: () => false,
+			appendCustomEntry: (type, data) => session.appendCustomEntry(type, data),
+		});
+		expect(r1.kind).toBe("saved");
+		if (r1.kind === "saved") {
+			expect(Object.keys(r1.data).sort()).toEqual([
+				"answerId",
+				"projectId",
+				"sessionId",
+				"source",
+				"text",
+				"turnEndId",
+				"turnId",
+			]);
+			expect(Object.keys(r1.data.source).sort()).toEqual(["label", "sha256", "text"]);
+			expect(r1.data.source.label).toBe(MODEL_REVIEW_SOURCE_LABEL);
+			const decoded = await readVerifiedOutcomeByTurn(alphaSessionDir, alphaDir, c1.sessionId, c1.turnId);
+			expect(decoded?.source.label).toBe(MODEL_REVIEW_SOURCE_LABEL);
+		}
+
+		const c2 = appendSavedTurn("Check user report origin", "Updated lock config.");
+		const r2 = recordVerifiedOutcomeV2({
+			session,
+			cwd: alphaDir,
+			expected: c2,
+			outcomeText: "Confirmed lock contention stopped.",
+			evidenceText: "User reported clean run.",
+			evidenceOrigin: "user-report",
+			assertLease: () => {},
+			isStorageFailed: () => false,
+			appendCustomEntry: (type, data) => session.appendCustomEntry(type, data),
+		});
+		expect(r2.kind).toBe("saved");
+		if (r2.kind === "saved") {
+			expect(r2.data.source.label).toBe("User-reported verification evidence");
+		}
+
+		const c3 = appendSavedTurn("Check default pasted origin", "Pinned version.");
+		const r3 = recordVerifiedOutcomeV2({
+			session,
+			cwd: alphaDir,
+			expected: c3,
+			outcomeText: "Verified clean install.",
+			evidenceText: "npm ci exited 0",
+			assertLease: () => {},
+			isStorageFailed: () => false,
+			appendCustomEntry: (type, data) => session.appendCustomEntry(type, data),
+		});
+		expect(r3.kind).toBe("saved");
+		if (r3.kind === "saved") {
+			expect(r3.data.source.label).toBe(VERIFICATION_SOURCE_LABEL);
+		}
+	});
+
+	it("redacts credentials and evidence control characters while preserving tabs and newlines", () => {
+		const raw = [
+			"  https://alice:topsecret@repo.example.com/pkg.git  ",
+			"HTTPS://bob:pw123@example.org/api",
+			"Header: Bearer tok_abc.123-XYZ   Basic dXNlcjpwYXNz",
+			"Authorization: Bearer super-secret-token",
+			"sk-1234567890abcdef",
+			"api_key=my_secret_123, password=\"hunter2\" token: 'tok999'",
+		].join("\r\n");
+
+		const redactedCreds = redactCredentials(raw);
+		expect(redactedCreds).toContain("\r\n");
+		expect(redactedCreds).toContain("  https://<redacted>@repo.example.com/pkg.git  ");
+		expect(redactedCreds).toContain("https://<redacted>@example.org/api");
+		expect(redactedCreds).toContain("Header: Bearer <redacted>   Basic <redacted>");
+		expect(redactedCreds).not.toContain("super-secret-token");
+		expect(redactedCreds).not.toContain("sk-1234567890abcdef");
+		expect(redactedCreds).toContain("api_key=<redacted>");
+		expect(redactedCreds).toContain('password="<redacted>"');
+		expect(redactedCreds).toContain("token: '<redacted>'");
+
+		const rawEvidence = "ok\tBearer secret-tok\r\n\tline2\x1b[31mred\x07\u200b\u202e\r";
+		const cleanedEvidence = redactEvidenceText(rawEvidence);
+		expect(cleanedEvidence).toBe("ok\tBearer <redacted>\n\tline2\\u{1b}[31mred\\u{7}\\u{200b}\\u{202e}\\u{d}");
+		expect(cleanedEvidence).not.toContain("\r");
+		expect(cleanedEvidence).not.toContain("secret-tok");
+		expect(validateEvidenceText(cleanedEvidence).ok).toBe(true);
+
+		const sanitizedProc = sanitizeSkillProcedure({
+			title: "  Fix\twith Bearer secret-tok\x1b[0m  ",
+			trigger: "",
+			prerequisites: ["", "token=abc123"],
+			steps: ["   ", ...Array.from({ length: 15 }, (_, idx) => `Step ${idx + 1} sk-abcdefghijklmnop`)],
+			verification: "   ",
+		});
+		expect(sanitizedProc.title).toBe("Fix with Bearer <redacted>\\u{1b}[0m");
+		expect(sanitizedProc.trigger).toBe(sanitizedProc.title);
+		expect(sanitizedProc.prerequisites).toEqual(["token=<redacted>"]);
+		expect(sanitizedProc.steps).toHaveLength(12);
+		expect(sanitizedProc.steps[0]).toBe("Step 1 <redacted>");
+		expect(sanitizedProc.verification).toBe("Confirm the verified outcome succeeds.");
+	});
+
+	it("summarizes approved, pending, and disabled skills for review while excluding forgotten and declined-only entries", () => {
+		const pid = projectId(alphaDir);
+		const baseProv = {
+			projectId: pid,
+			sessionId: "sess-1",
+			turnId: "turn-1",
+			answerId: "ans-1",
+			verificationRecordId: "rec-1",
+			sourceLabel: MODEL_REVIEW_SOURCE_LABEL,
+			sourceSha256: "a".repeat(64),
+			timestampMs: 1000,
+		};
+		const store: ProjectSkillStore = {
+			version: 1,
+			projectId: pid,
+			forgottenOutcomeKeys: [],
+			skills: [
+				{
+					skillId: "approved-with-pending-update",
+					projectId: pid,
+					originSessionId: "sess-1",
+					originTurnId: "turn-1",
+					activeVersion: 1,
+					versions: [
+						{
+							version: 1,
+							procedure: {
+								title: "Approved\x1b title",
+								trigger: "When Bearer sec123 fails",
+								prerequisites: ["In workspace"],
+								steps: ["Step\twith token=abc"],
+								verification: "Check 1",
+							},
+							provenance: baseProv,
+							sourceVerificationId: "rec-1",
+							draftDigest: "b".repeat(64),
+							status: "approved",
+							createdAt: "2026-01-01T00:00:00.000Z",
+							approvedAt: "2026-01-01T00:00:01.000Z",
+						},
+					],
+					pendingProposal: {
+						proposalId: "prop-2",
+						baseVersion: 1,
+						targetVersion: 2,
+						procedure: {
+							title: "Unapproved v2 title",
+							trigger: "Unapproved v2 trigger",
+							prerequisites: ["In workspace"],
+							steps: ["Unapproved v2 step"],
+							verification: "Check 2",
+						},
+						provenance: baseProv,
+						sourceVerificationId: "rec-2",
+						draftDigest: "c".repeat(64),
+						createdAt: "2026-01-01T00:01:00.000Z",
+					},
+					declinedProposals: [],
+				},
+				{
+					skillId: "pending-only",
+					projectId: pid,
+					originSessionId: "sess-1",
+					originTurnId: "turn-2",
+					versions: [],
+					pendingProposal: {
+						proposalId: "prop-pending",
+						targetVersion: 1,
+						procedure: {
+							title: "Pending sk-12345678901234",
+							trigger: "When pending\x07",
+							prerequisites: ["In workspace"],
+							steps: ["Run check\nnow"],
+							verification: "Verify",
+						},
+						provenance: baseProv,
+						sourceVerificationId: "rec-3",
+						draftDigest: "d".repeat(64),
+						createdAt: "2026-01-01T00:02:00.000Z",
+					},
+					declinedProposals: [],
+				},
+				{
+					skillId: "disabled-skill",
+					projectId: pid,
+					originSessionId: "sess-1",
+					originTurnId: "turn-3",
+					versions: [
+						{
+							version: 1,
+							procedure: {
+								title: "Disabled title",
+								trigger: "Disabled trigger",
+								prerequisites: ["In workspace"],
+								steps: ["Disabled step"],
+								verification: "Verify disabled",
+							},
+							provenance: baseProv,
+							sourceVerificationId: "rec-4",
+							draftDigest: "e".repeat(64),
+							status: "disabled",
+							createdAt: "2026-01-01T00:03:00.000Z",
+							approvedAt: "2026-01-01T00:03:01.000Z",
+							disabledAt: "2026-01-01T00:04:00.000Z",
+						},
+					],
+					declinedProposals: [],
+				},
+				{
+					skillId: "declined-only",
+					projectId: pid,
+					originSessionId: "sess-1",
+					originTurnId: "turn-4",
+					versions: [],
+					declinedProposals: [
+						{
+							proposalId: "prop-dec",
+							procedure: {
+								title: "Declined",
+								trigger: "Declined",
+								prerequisites: ["In workspace"],
+								steps: ["Declined step"],
+								verification: "Verify",
+							},
+							provenance: baseProv,
+							sourceVerificationId: "rec-5",
+							draftDigest: "f".repeat(64),
+							declinedAt: "2026-01-01T00:05:00.000Z",
+						},
+					],
+				},
+				{
+					skillId: "forgotten-skill",
+					projectId: pid,
+					originSessionId: "sess-1",
+					originTurnId: "turn-5",
+					versions: [],
+					declinedProposals: [],
+					forgotten: true,
+					forgottenAt: "2026-01-01T00:06:00.000Z",
+				},
+			],
+		};
+
+		expect(summarizeSkillsForReview(store)).toEqual([
+			{
+				skillId: "approved-with-pending-update",
+				status: "approved",
+				title: "Approved\\u{1b} title",
+				trigger: "When Bearer <redacted> fails",
+				steps: ["Step with token=<redacted>"],
+			},
+			{
+				skillId: "pending-only",
+				status: "pending",
+				title: "Pending <redacted>",
+				trigger: "When pending\\u{7}",
+				steps: ["Run check now"],
+			},
+			{
+				skillId: "disabled-skill",
+				status: "disabled",
+				title: "Disabled title",
+				trigger: "Disabled trigger",
+				steps: ["Disabled step"],
+			},
+		]);
+	});
+
+	it("applies authored drafts directly with lease, forgotten, edit, active-match, and update-proposal guards", async () => {
+		const session = SessionManager.create(alphaDir, alphaSessionDir);
+		const t1 = session.appendMessage(userMsg("Fix port conflict"));
+		session.appendCustomEntry(TURN_START_TYPE, { turnId: t1, provider: "p", model: "m" });
+		const a1 = session.appendMessage(assistantMsg("Bind ephemeral port 0."));
+		const e1 = session.appendCustomEntry(TURN_END_TYPE, { turnId: t1, status: "saved", answerId: a1 });
+		const rec1 = session.appendCustomEntry(VERIFIED_OUTCOME_V2_TYPE, {
+			projectId: projectId(alphaDir),
+			sessionId: session.getSessionId(),
+			turnId: t1,
+			answerId: a1,
+			turnEndId: e1,
+			text: "Bound port 0 and ran tests.",
+			source: {
+				label: MODEL_REVIEW_SOURCE_LABEL,
+				text: "10 passed",
+				sha256: createHash("sha256").update("10 passed", "utf8").digest("hex"),
+			},
+		});
+		const outcome1 = (await readVerifiedOutcomeByTurn(alphaSessionDir, alphaDir, session.getSessionId(), t1))!;
+
+		// Lost lease rejects before touching store.
+		expect(() =>
+			applyAuthoredSkillDraft(
+				alphaSessionDir,
+				alphaDir,
+				outcome1,
+				{
+					procedure: {
+						title: "Use ephemeral port 0",
+						trigger: "When EADDRINUSE occurs",
+						prerequisites: ["Test harness supports random port"],
+						steps: ["Listen on port 0 with Bearer secret-tok"],
+						verification: "Test suite passes without EADDRINUSE",
+					},
+				},
+				() => {
+					throw new Error("Lease lost");
+				},
+			),
+		).toThrow(/Lease lost/);
+
+		// Creates sanitized pending draft under derived skillId.
+		const afterCreate = applyAuthoredSkillDraft(
+			alphaSessionDir,
+			alphaDir,
+			outcome1,
+			{
+				procedure: {
+					title: "Use ephemeral port 0",
+					trigger: "When EADDRINUSE occurs",
+					prerequisites: ["Test harness supports random port"],
+					steps: ["Listen on port 0 with Bearer secret-tok"],
+					verification: "Test suite passes without EADDRINUSE",
+				},
+			},
+			() => {},
+		);
+		expect(afterCreate.skills).toHaveLength(1);
+		const skill1 = afterCreate.skills[0]!;
+		expect(skill1.activeVersion).toBeUndefined();
+		expect(skill1.pendingProposal?.provenance.verificationRecordId).toBe(rec1);
+		expect(skill1.pendingProposal?.procedure.steps).toEqual(["Listen on port 0 with Bearer <redacted>"]);
+		expect(readFileSync(join(alphaSessionDir, SKILL_STORE_FILENAME), "utf8")).not.toContain("secret-tok");
+
+		// Re-applying same outcome is skipped (isAlreadyProcessed).
+		const afterReapply = applyAuthoredSkillDraft(
+			alphaSessionDir,
+			alphaDir,
+			outcome1,
+			{
+				procedure: {
+					title: "Different title ignored",
+					trigger: "Ignored",
+					prerequisites: ["Ignored"],
+					steps: ["Ignored"],
+					verification: "Ignored",
+				},
+			},
+			() => {},
+		);
+		expect(afterReapply.skills[0]!.pendingProposal?.proposalId).toBe(skill1.pendingProposal?.proposalId);
+
+		// Approve v1, then propose an update from a second turn targeting skill1.skillId.
+		approveSkillProposal(alphaSessionDir, alphaDir, skill1.skillId, () => {});
+
+		const t2 = session.appendMessage(userMsg("Port conflict in IPv6 tests"));
+		session.appendCustomEntry(TURN_START_TYPE, { turnId: t2, provider: "p", model: "m" });
+		const a2 = session.appendMessage(assistantMsg("Bind 127.0.0.1:0 explicitly."));
+		const e2 = session.appendCustomEntry(TURN_END_TYPE, { turnId: t2, status: "saved", answerId: a2 });
+		const rec2 = session.appendCustomEntry(VERIFIED_OUTCOME_V2_TYPE, {
+			projectId: projectId(alphaDir),
+			sessionId: session.getSessionId(),
+			turnId: t2,
+			answerId: a2,
+			turnEndId: e2,
+			text: "Bound 127.0.0.1:0 and verified IPv6 suite.",
+			source: {
+				label: MODEL_REVIEW_SOURCE_LABEL,
+				text: "12 passed",
+				sha256: createHash("sha256").update("12 passed", "utf8").digest("hex"),
+			},
+		});
+		const outcome2 = (await readVerifiedOutcomeByTurn(alphaSessionDir, alphaDir, session.getSessionId(), t2))!;
+
+		// Matching active procedure skips without creating an empty update proposal even across turns.
+		const afterMatchingActive = applyAuthoredSkillDraft(
+			alphaSessionDir,
+			alphaDir,
+			outcome2,
+			{
+				targetSkillId: skill1.skillId,
+				procedure: {
+					title: "Use ephemeral port 0",
+					trigger: "When EADDRINUSE occurs",
+					prerequisites: ["Test harness supports random port"],
+					steps: ["Listen on port 0 with Bearer secret-tok"],
+					verification: "Test suite passes without EADDRINUSE",
+				},
+			},
+			() => {},
+		);
+		expect(afterMatchingActive.skills[0]!.pendingProposal).toBeUndefined();
+
+		// Different procedure creates pending v2 update while leaving v1 active until approved.
+		const afterUpdate = applyAuthoredSkillDraft(
+			alphaSessionDir,
+			alphaDir,
+			outcome2,
+			{
+				targetSkillId: skill1.skillId,
+				procedure: {
+					title: "Use ephemeral IPv4 loopback port 0",
+					trigger: "When EADDRINUSE occurs",
+					prerequisites: ["Test harness supports random port"],
+					steps: ["Listen on 127.0.0.1:0"],
+					verification: "Test suite passes on IPv4 and IPv6 hosts",
+				},
+			},
+			() => {},
+		);
+		expect(afterUpdate.skills).toHaveLength(1);
+		expect(afterUpdate.skills[0]!.activeVersion).toBe(1);
+		expect(getActiveSkillVersion(afterUpdate.skills[0]!)?.procedure.steps).toEqual([
+			"Listen on port 0 with Bearer <redacted>",
+		]);
+		expect(afterUpdate.skills[0]!.pendingProposal).toMatchObject({
+			baseVersion: 1,
+			targetVersion: 2,
+			sourceVerificationId: rec2,
+		});
+
+		// Subsequent 3-arg sync recognizes outcome2 as already processed on skill1 (no duplicate skill).
+		const syncAfterUpdate = await syncProjectSkills(alphaSessionDir, alphaDir, () => {});
+		expect(syncAfterUpdate.changed).toBe(false);
+		expect(syncAfterUpdate.store.skills).toHaveLength(1);
+
+		approveSkillProposal(alphaSessionDir, alphaDir, skill1.skillId, () => {});
+		expect(readProjectSkillStore(alphaSessionDir, alphaDir).skills[0]!.activeVersion).toBe(2);
+
+		// Owner edit proposal (`edit:...`) is preserved when applyAuthoredSkillDraft targets the same skill.
+		const afterManualEdit = proposeSkillUpdate(
+			alphaSessionDir,
+			alphaDir,
+			skill1.skillId,
+			{
+				title: "Owner edited title",
+				trigger: "When EADDRINUSE occurs",
+				prerequisites: ["Test harness supports random port"],
+				steps: ["Owner custom step"],
+				verification: "Owner verification",
+			},
+			() => {},
+		);
+		const editProposalId = afterManualEdit.skills[0]!.pendingProposal?.proposalId;
+		const outcomeEditBypass: VerifiedOutcome = {
+			projectId: projectId(alphaDir),
+			sessionId: session.getSessionId(),
+			turnId: "turn-edit-guard",
+			answerId: "ans-edit-guard",
+			verificationRecordId: "rec-edit-guard",
+			text: "Attempted overwrite",
+			promptText: "Prompt",
+			answerText: "Answer",
+			source: {
+				label: MODEL_REVIEW_SOURCE_LABEL,
+				text: "ok",
+				sha256: createHash("sha256").update("ok", "utf8").digest("hex"),
+			},
+			timestampMs: Date.now(),
+		};
+		const afterGuardedApply = applyAuthoredSkillDraft(
+			alphaSessionDir,
+			alphaDir,
+			outcomeEditBypass,
+			{
+				targetSkillId: skill1.skillId,
+				procedure: {
+					title: "Should not clobber owner edit",
+					trigger: "Never",
+					prerequisites: ["None"],
+					steps: ["Nope"],
+					verification: "Nope",
+				},
+			},
+			() => {},
+		);
+		expect(afterGuardedApply.skills[0]!.pendingProposal?.proposalId).toBe(editProposalId);
+		expect(afterGuardedApply.skills[0]!.pendingProposal?.procedure.title).toBe("Owner edited title");
+
+		// Forgotten outcome is skipped even if passed to applyAuthoredSkillDraft.
+		const t3 = session.appendMessage(userMsg("Fix forgotten turn"));
+		session.appendCustomEntry(TURN_START_TYPE, { turnId: t3, provider: "p", model: "m" });
+		const a3 = session.appendMessage(assistantMsg("Applied fix 3."));
+		const e3 = session.appendCustomEntry(TURN_END_TYPE, { turnId: t3, status: "saved", answerId: a3 });
+		session.appendCustomEntry(VERIFIED_OUTCOME_V2_TYPE, {
+			projectId: projectId(alphaDir),
+			sessionId: session.getSessionId(),
+			turnId: t3,
+			answerId: a3,
+			turnEndId: e3,
+			text: "Fixed 3.",
+			source: {
+				label: MODEL_REVIEW_SOURCE_LABEL,
+				text: "ok",
+				sha256: createHash("sha256").update("ok", "utf8").digest("hex"),
+			},
+		});
+		const outcome3 = (await readVerifiedOutcomeByTurn(alphaSessionDir, alphaDir, session.getSessionId(), t3))!;
+		await forgetOutcome(alphaSessionDir, alphaDir, outcome3.sessionId, outcome3.turnId, () => {});
+
+		const afterForgotten = applyAuthoredSkillDraft(
+			alphaSessionDir,
+			alphaDir,
+			outcome3,
+			{
+				procedure: {
+					title: "Should not revive",
+					trigger: "Never",
+					prerequisites: ["None"],
+					steps: ["Nope"],
+					verification: "Nope",
+				},
+			},
+			() => {},
+		);
+		expect(afterForgotten.skills.filter((s) => !s.forgotten)).toHaveLength(1);
+
+		// Forgotten targetSkillId falls back to derived skillId for a non-forgotten outcome.
+		forgetSkill(alphaSessionDir, alphaDir, skill1.skillId, () => {});
+		const syntheticOutcome: VerifiedOutcome = {
+			projectId: projectId(alphaDir),
+			sessionId: session.getSessionId(),
+			turnId: "turn-fallback",
+			answerId: "ans-fallback",
+			verificationRecordId: "rec-fallback",
+			text: "Fallback verified.",
+			promptText: "Fallback prompt",
+			answerText: "Fallback answer",
+			source: {
+				label: MODEL_REVIEW_SOURCE_LABEL,
+				text: "ok",
+				sha256: createHash("sha256").update("ok", "utf8").digest("hex"),
+			},
+			timestampMs: Date.now(),
+		};
+		const afterFallback = applyAuthoredSkillDraft(
+			alphaSessionDir,
+			alphaDir,
+			syntheticOutcome,
+			{
+				targetSkillId: skill1.skillId,
+				procedure: {
+					title: "Fallback drafted skill",
+					trigger: "When fallback occurs",
+					prerequisites: ["In canonical project workspace"],
+					steps: ["Apply fallback"],
+					verification: "Verify fallback",
+				},
+			},
+			() => {},
+		);
+		expect(afterFallback.skills.filter((s) => !s.forgotten)).toHaveLength(1);
+		expect(afterFallback.skills.find((s) => !s.forgotten)?.pendingProposal?.procedure.title).toBe(
+			"Fallback drafted skill",
+		);
+	});
+
+	it("syncs authoredDrafts keyed by turn key or record id with targeted updates, decline handling, and idempotence", async () => {
+		const session = SessionManager.create(alphaDir, alphaSessionDir);
+		const addV2Outcome = (prompt: string, answer: string, outcomeText: string) => {
+			const turnId = session.appendMessage(userMsg(prompt));
+			session.appendCustomEntry(TURN_START_TYPE, { turnId, provider: "p", model: "m" });
+			const answerId = session.appendMessage(assistantMsg(answer));
+			const turnEndId = session.appendCustomEntry(TURN_END_TYPE, { turnId, status: "saved", answerId });
+			const recordId = session.appendCustomEntry(VERIFIED_OUTCOME_V2_TYPE, {
+				projectId: projectId(alphaDir),
+				sessionId: session.getSessionId(),
+				turnId,
+				answerId,
+				turnEndId,
+				text: outcomeText,
+				source: {
+					label: MODEL_REVIEW_SOURCE_LABEL,
+					text: "verified ok",
+					sha256: createHash("sha256").update("verified ok", "utf8").digest("hex"),
+				},
+			});
+			return { sessionId: session.getSessionId(), turnId, recordId };
+		};
+
+		const o1 = addV2Outcome("Prompt 1", "Raw answer 1", "Outcome 1");
+		const o2 = addV2Outcome("Prompt 2", "Raw answer 2", "Outcome 2");
+		const o3 = addV2Outcome("Prompt 3", "1. Fallback step.", "Outcome 3");
+
+		const authoredDrafts = new Map<string, AuthoredSkillDraftInput>([
+			[
+				`${o1.sessionId}:${o1.turnId}`,
+				{
+					procedure: {
+						title: "Authored skill one",
+						trigger: "When prompt 1 happens",
+						prerequisites: ["Repo checked out"],
+						steps: ["Run authored step 1 with api_key=leak1"],
+						verification: "Verify step 1",
+					},
+				},
+			],
+			[
+				o2.recordId,
+				{
+					procedure: {
+						title: "Authored skill two",
+						trigger: "When prompt 2 happens",
+						prerequisites: ["Repo checked out"],
+						steps: ["Run authored step 2"],
+						verification: "Verify step 2",
+					},
+				},
+			],
+		]);
+
+		const firstSync = await syncProjectSkills(alphaSessionDir, alphaDir, () => {}, authoredDrafts);
+		expect(firstSync.changed).toBe(true);
+		expect(firstSync.addedDrafts).toBe(3);
+		expect(firstSync.addedUpdates).toBe(0);
+
+		const s1 = firstSync.store.skills.find((s) => s.originTurnId === o1.turnId)!;
+		const s2 = firstSync.store.skills.find((s) => s.originTurnId === o2.turnId)!;
+		const s3 = firstSync.store.skills.find((s) => s.originTurnId === o3.turnId)!;
+		expect(s1.pendingProposal?.procedure.title).toBe("Authored skill one");
+		expect(s1.pendingProposal?.procedure.steps).toEqual(["Run authored step 1 with api_key=<redacted>"]);
+		expect(s2.pendingProposal?.procedure.title).toBe("Authored skill two");
+		expect(s3.pendingProposal?.procedure.steps).toEqual(["Fallback step.", "Outcome 3"]);
+
+		// Idempotence when resynced with same authoredDrafts and with 3 args.
+		const repeatAuthored = await syncProjectSkills(alphaSessionDir, alphaDir, () => {}, authoredDrafts);
+		expect(repeatAuthored.changed).toBe(false);
+		expect(repeatAuthored.addedDrafts).toBe(0);
+		expect(repeatAuthored.addedUpdates).toBe(0);
+		const repeatPlain = await syncProjectSkills(alphaSessionDir, alphaDir, () => {});
+		expect(repeatPlain.changed).toBe(false);
+
+		// Approve s1, then add outcome o4 targeting s1; also verify pending skill update on s2 stays idempotent.
+		approveSkillProposal(alphaSessionDir, alphaDir, s1.skillId, () => {});
+		const o4 = addV2Outcome("Prompt 4", "Refined answer 1", "Refined outcome 1");
+		const o5 = addV2Outcome("Prompt 5", "Refined answer 2", "Refined outcome 2");
+		authoredDrafts.set(`${o4.sessionId}:${o4.turnId}`, {
+			targetSkillId: s1.skillId,
+			procedure: {
+				title: "Authored skill one v2",
+				trigger: "When prompt 1 or 4 happens",
+				prerequisites: ["Repo checked out", "Node 20+"],
+				steps: ["Run refined step 1"],
+				verification: "Verify refined step 1",
+			},
+		});
+		authoredDrafts.set(o5.recordId, {
+			targetSkillId: s2.skillId,
+			procedure: {
+				title: "Authored skill two updated while pending",
+				trigger: "When prompt 2 or 5 happens",
+				prerequisites: ["Repo checked out"],
+				steps: ["Run refined step 2"],
+				verification: "Verify refined step 2",
+			},
+		});
+
+		const updateSync = await syncProjectSkills(alphaSessionDir, alphaDir, () => {}, authoredDrafts);
+		expect(updateSync.changed).toBe(true);
+		expect(updateSync.addedUpdates).toBe(1);
+		expect(updateSync.addedDrafts).toBe(1);
+		expect(updateSync.store.skills).toHaveLength(3);
+
+		const updatedS1 = updateSync.store.skills.find((s) => s.skillId === s1.skillId)!;
+		expect(updatedS1.activeVersion).toBe(1);
+		expect(updatedS1.pendingProposal?.baseVersion).toBe(1);
+		expect(updatedS1.pendingProposal?.targetVersion).toBe(2);
+		expect(updatedS1.pendingProposal?.procedure.title).toBe("Authored skill one v2");
+
+		const updatedS2 = updateSync.store.skills.find((s) => s.skillId === s2.skillId)!;
+		expect(updatedS2.pendingProposal?.procedure.title).toBe("Authored skill two updated while pending");
+
+		// Reprocessing with authoredDrafts and with 3 args remains strictly idempotent.
+		expect((await syncProjectSkills(alphaSessionDir, alphaDir, () => {}, authoredDrafts)).changed).toBe(false);
+		const afterPlainResync = await syncProjectSkills(alphaSessionDir, alphaDir, () => {});
+		expect(afterPlainResync.changed).toBe(false);
+		expect(
+			afterPlainResync.store.skills.find((s) => s.skillId === s2.skillId)?.pendingProposal?.procedure.title,
+		).toBe("Authored skill two updated while pending");
+
+		// Declining targeted update on s1 prevents revival on resync while preserving v1.
+		declineSkillProposal(alphaSessionDir, alphaDir, s1.skillId, () => {});
+		const afterDecline = await syncProjectSkills(alphaSessionDir, alphaDir, () => {}, authoredDrafts);
+		expect(afterDecline.changed).toBe(false);
+		const declinedS1 = afterDecline.store.skills.find((s) => s.skillId === s1.skillId)!;
+		expect(declinedS1.activeVersion).toBe(1);
+		expect(declinedS1.pendingProposal).toBeUndefined();
+
+		// Forgotten outcome stays excluded even when matched in authoredDrafts.
+		const o6 = addV2Outcome("Prompt 6", "Answer 6", "Outcome 6");
+		authoredDrafts.set(`${o6.sessionId}:${o6.turnId}`, {
+			procedure: {
+				title: "Should stay forgotten",
+				trigger: "Never",
+				prerequisites: ["Repo checked out"],
+				steps: ["Never step"],
+				verification: "Never verify",
+			},
+		});
+		await forgetOutcome(alphaSessionDir, alphaDir, o6.sessionId, o6.turnId, () => {});
+		const afterForgetSync = await syncProjectSkills(alphaSessionDir, alphaDir, () => {}, authoredDrafts);
+		expect(afterForgetSync.changed).toBe(false);
+		expect(afterForgetSync.addedDrafts).toBe(0);
 	});
 });
 
