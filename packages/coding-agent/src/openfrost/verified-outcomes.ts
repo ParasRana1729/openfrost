@@ -166,23 +166,25 @@ export async function readVerifiedOutcomeByTurn(
 	cwd: string,
 	sessionId: string,
 	turnId: string,
+	options?: { includeArchived?: boolean },
 ): Promise<VerifiedOutcome | undefined> {
 	if (!sessionDir || !cwd || !RECORD_ID_RE.test(sessionId) || !RECORD_ID_RE.test(turnId)) return undefined;
 
 	const canonicalCwd = canonicalizePath(resolvePath(cwd));
 	const expectedProjectId = projectId(canonicalCwd);
-	const files = await listRegularSessionFiles(sessionDir, sessionId);
+	const directories = options?.includeArchived ? [sessionDir, `${sessionDir}.archive`] : [sessionDir];
+	for (const directory of directories) {
+		for (const filePath of await listRegularSessionFiles(directory, sessionId)) {
+			const loaded = await readMatchedSessionFile(filePath, canonicalCwd, (header) => header.id === sessionId, {
+				remaining: MAX_SESSION_FILE_BYTES,
+			});
+			if (!loaded) continue;
 
-	for (const filePath of files) {
-		const loaded = await readMatchedSessionFile(filePath, canonicalCwd, (header) => header.id === sessionId, {
-			remaining: MAX_SESSION_FILE_BYTES,
-		});
-		if (!loaded) continue;
-
-		const matched = extractVerifiedOutcomes(loaded.entries, expectedProjectId, sessionId).find(
-			(outcome) => outcome.turnId === turnId,
-		);
-		if (matched) return matched;
+			const matched = extractVerifiedOutcomes(loaded.entries, expectedProjectId, sessionId).find(
+				(outcome) => outcome.turnId === turnId,
+			);
+			if (matched) return matched;
+		}
 	}
 
 	return undefined;

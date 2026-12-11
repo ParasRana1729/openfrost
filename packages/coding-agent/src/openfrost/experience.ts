@@ -5,7 +5,7 @@ import type { Api, Model } from "@earendil-works/pi-ai";
 import { Text } from "@earendil-works/pi-tui";
 import type { ExtensionAPI, ExtensionContext, ExtensionUIContext } from "../core/extensions/index.ts";
 import type { ModelRegistry } from "../core/model-registry.ts";
-import type { SessionManager } from "../core/session-manager.ts";
+import type { SessionEntry, SessionManager } from "../core/session-manager.ts";
 import { pathsEqual } from "../utils/paths.ts";
 import {
 	clearSyncedOutcomeProposal,
@@ -17,6 +17,7 @@ import {
 	markProposalSavedAwaitingSkillSync,
 	markTurnReviewed,
 	type ProjectOutcomeProposalStore,
+	pruneStaleOutcomeProposals,
 	readOutcomeProposalStore,
 	type StagedOutcomeProposal,
 	stageOutcomeProposal,
@@ -43,6 +44,7 @@ import {
 	parseEditableProcedure,
 	proposeSkillUpdate,
 	readProjectSkillStore,
+	redactCredentials,
 	redactEvidenceText,
 	revertSkillVersion,
 	SKILL_STORE_FILENAME,
@@ -72,6 +74,7 @@ import {
 	readProjectVerifiedOutcomes,
 	recordVerifiedOutcomeV2,
 	VERIFICATION_SOURCE_LABEL,
+	VERIFIED_OUTCOME_V2_TYPE,
 	type VerifiableTurnCandidate,
 	validateEvidenceText,
 	validateOutcomeText,
@@ -81,6 +84,8 @@ const SHARE_RECALL = "Send with recalled outcome";
 const SKIP_RECALL = "Send without recalled outcome";
 const SKIP_SKILL = "Send without skill";
 const DISPLAY_OUTCOME_LIMIT = 600;
+const PROPOSALS_UNAVAILABLE =
+	"Outcome proposals could not be read. Staged proposals are unavailable until storage is restored.";
 
 function sessionStatus(session: SessionManager): string {
 	const state = lastTurnState(session.getBranch());
@@ -501,7 +506,7 @@ async function promptOutcomeText(
 	while (true) {
 		const entered = await ctx.ui.editor(outcomeTitle, outcomeDraft);
 		if (entered === undefined) return undefined;
-		const validated = validateOutcomeText(entered);
+		const validated = validateOutcomeText(redactCredentials(entered));
 		if (validated.ok) return validated.text;
 		ctx.ui.notify(validated.message, "warning");
 		outcomeDraft = entered;
@@ -524,7 +529,7 @@ async function promptEvidenceText(
 	while (true) {
 		const entered = await ctx.ui.editor(evidenceTitle, evidenceDraft);
 		if (entered === undefined) return undefined;
-		const validated = validateEvidenceText(entered);
+		const validated = validateEvidenceText(redactCredentials(entered));
 		if (validated.ok) {
 			return { text: validated.text, bytes: validated.bytes, sha256: validated.sha256 };
 		}
@@ -644,14 +649,67 @@ export function registerExperience(
 		ui.setStatus("openfrost-outcome", undefined);
 	}
 
-	async function syncSkillsWithPendingProposals(sessionDir: string, cwd: string): Promise<ProjectSkillStore> {
-		const proposalStore = readOutcomeProposalStore(sessionDir, cwd);
+	function readProposalStoreForUi(
+		ui: ExtensionUIContext,
+		sessionDir: string,
+		cwd: string,
+	): ProjectOutcomeProposalStore | undefined {
+		try {
+			return readOutcomeProposalStore(sessionDir, cwd);
+		} catch {
+			ui.notify(PROPOSALS_UNAVAILABLE, "warning");
+			return undefined;
+		}
+	}
+
+	function pruneSessionProposals(
+		sessionDir: string,
+		cwd: string,
+		sessionId: string,
+		entries: SessionEntry[],
+		latestTurnId?: string,
+	): void {
+		try {
+			const store = readOutcomeProposalStore(sessionDir, cwd);
+			if (
+				!store.proposals.some(
+					(proposal) =>
+						proposal.sessionId === sessionId && proposal.status === "pending" && proposal.turnId !== latestTurnId,
+				)
+			)
+				return;
+			const approvedProposalIds = new Set<string>();
+			for (const entry of entries) {
+				if (entry.type !== "custom" || entry.customType !== VERIFIED_OUTCOME_V2_TYPE) continue;
+				const data = entry.data;
+				if (
+					typeof data === "object" &&
+					data !== null &&
+					"approvedSkillProposalId" in data &&
+					typeof data.approvedSkillProposalId === "string"
+				) {
+					approvedProposalIds.add(data.approvedSkillProposalId);
+				}
+			}
+			pruneStaleOutcomeProposals(sessionDir, store, sessionId, latestTurnId, approvedProposalIds, assertLease);
+		} catch {
+			// Keep the proposal store intact if cleanup fails.
+		}
+	}
+
+	async function syncSkillsWithPendingProposals(
+		sessionDir: string,
+		cwd: string,
+		proposalStore: ProjectOutcomeProposalStore,
+	): Promise<ProjectSkillStore> {
 		const authoredDrafts = getPendingAuthoredDraftsMap(proposalStore);
+		const authoredSources = proposalStore.proposals.filter((proposal) => authoredDrafts.has(proposal.proposalId));
 		const { store, resolvedAuthoredProposalIds } = await syncProjectSkills(
 			sessionDir,
 			cwd,
 			assertLease,
 			authoredDrafts,
+			authoredSources,
 		);
 		for (const proposalId of resolvedAuthoredProposalIds) {
 			clearSyncedOutcomeProposal(sessionDir, cwd, proposalId, assertLease);
@@ -736,21 +794,28 @@ export function registerExperience(
 			case "saved": {
 				if (sessionDir) {
 					try {
+						let proposalStore = readProposalStoreForUi(ctx.ui, sessionDir, ctx.cwd);
 						if (approvedSkillProposalId) {
-							markProposalSavedAwaitingSkillSync(sessionDir, ctx.cwd, approvedSkillProposalId, assertLease);
-						} else {
-							const currentProposals = readOutcomeProposalStore(sessionDir, ctx.cwd);
+							proposalStore = markProposalSavedAwaitingSkillSync(
+								sessionDir,
+								ctx.cwd,
+								approvedSkillProposalId,
+								assertLease,
+							);
+						} else if (proposalStore) {
 							const existingPending = getPendingOutcomeProposal(
-								currentProposals,
+								proposalStore,
 								candidate.sessionId,
 								candidate.turnId,
 							);
 							const idToClear = saveOptions?.proposal?.proposalId ?? existingPending?.proposalId;
 							if (idToClear) {
-								clearSyncedOutcomeProposal(sessionDir, ctx.cwd, idToClear, assertLease);
+								proposalStore = clearSyncedOutcomeProposal(sessionDir, ctx.cwd, idToClear, assertLease);
 							}
 						}
-						const store = await syncSkillsWithPendingProposals(sessionDir, ctx.cwd);
+						const store = proposalStore
+							? await syncSkillsWithPendingProposals(sessionDir, ctx.cwd, proposalStore)
+							: (await syncProjectSkills(sessionDir, ctx.cwd, assertLease)).store;
 						updateSkillStatus(ctx.ui, store);
 						updateOutcomeStatusSafe(ctx.ui, sessionDir, ctx.cwd, store);
 					} catch {
@@ -859,7 +924,7 @@ export function registerExperience(
 		const reviewPrompt = [
 			"Save verified outcome locally?",
 			`Turn: session ${candidate.sessionId}, turn ${candidate.turnId} (answer ${candidate.answerId})`,
-			`Outcome: ${redactEvidenceText(outcomeText)}`,
+			`Outcome: ${terminalEvidence(outcomeText)}`,
 			`Evidence: ${MODEL_REVIEW_SOURCE_LABEL} (${evidence.bytes} bytes · SHA-256 ${evidence.sha256})`,
 			...(skillConfirmLine ? [skillConfirmLine] : []),
 			"The evidence excerpt stays in the local transcript. Only the outcome summary and source references can be offered later for consent.",
@@ -995,7 +1060,6 @@ export function registerExperience(
 					},
 					assertLease,
 				);
-				markTurnReviewed(sessionDir, cwd, sessionId, turnId, assertLease);
 				updateOutcomeStatus(ui, sessionDir, cwd, latestSkillStore);
 				ui.notify("Proposed verified outcome staged locally. Run /verify-outcome or /skills to review.", "info");
 			} catch {
@@ -1020,9 +1084,17 @@ export function registerExperience(
 			ctx.ui.setStatus("openfrost-outcome", undefined);
 			return;
 		}
+		const latestTurn = lastTurnState(session.getBranch());
+		if (latestTurn) {
+			pruneSessionProposals(sessionDir, ctx.cwd, session.getSessionId(), session.getEntries(), latestTurn.turnId);
+		}
 		let skillStore: ProjectSkillStore | undefined;
 		try {
-			skillStore = await syncSkillsWithPendingProposals(sessionDir, ctx.cwd);
+			skillStore = await syncSkillsWithPendingProposals(
+				sessionDir,
+				ctx.cwd,
+				readOutcomeProposalStore(sessionDir, ctx.cwd),
+			);
 			updateSkillStatus(ctx.ui, skillStore);
 		} catch (error) {
 			const message = error instanceof Error ? error.message : "Failed to inspect project skill drafts.";
@@ -1071,12 +1143,15 @@ export function registerExperience(
 			}
 			if (!(await ctx.ui.confirm("Archive this session?", "The JSONL will be moved out of active project history.")))
 				return;
+			const archivedSessionId = session.getSessionId();
+			const archivedEntries = session.getEntries();
 			const result = await ctx.newSession({
 				withSession: async (next) => {
 					assertLease();
 					const directory = `${dirname(file)}.archive`;
 					mkdirSync(directory, { recursive: true, mode: 0o700 });
 					renameSync(file, join(directory, basename(file)));
+					if (learningEnabled) pruneSessionProposals(dirname(file), ctx.cwd, archivedSessionId, archivedEntries);
 					next.ui.notify("Session archived.");
 				},
 			});
@@ -1127,9 +1202,13 @@ export function registerExperience(
 				return;
 			}
 			let store: ProjectSkillStore;
+			let proposalStore: ProjectOutcomeProposalStore | undefined;
 			try {
 				assertLease();
-				store = await syncSkillsWithPendingProposals(sessionDir, ctx.cwd);
+				proposalStore = readProposalStoreForUi(ctx.ui, sessionDir, ctx.cwd);
+				store = proposalStore
+					? await syncSkillsWithPendingProposals(sessionDir, ctx.cwd, proposalStore)
+					: readProjectSkillStore(sessionDir, ctx.cwd);
 				updateSkillStatus(ctx.ui, store);
 				updateOutcomeStatusSafe(ctx.ui, sessionDir, ctx.cwd, store);
 			} catch (error) {
@@ -1153,17 +1232,7 @@ export function registerExperience(
 			}
 
 			while (true) {
-				let eligibleProposals: StagedOutcomeProposal[];
-				try {
-					eligibleProposals = getEligiblePendingProposals(
-						readOutcomeProposalStore(sessionDir, ctx.cwd),
-						store,
-						ctx.cwd,
-					);
-				} catch (error) {
-					ctx.ui.notify(error instanceof Error ? error.message : STORAGE_FAILED_MESSAGE, "error");
-					return;
-				}
+				const eligibleProposals = proposalStore ? getEligiblePendingProposals(proposalStore, store, ctx.cwd) : [];
 				const visible = store.skills
 					.filter((skill) => !skill.forgotten)
 					.sort((left, right) => {
@@ -1228,6 +1297,7 @@ export function registerExperience(
 						lifecycle.setVerifying(false);
 					}
 					try {
+						proposalStore = readProposalStoreForUi(ctx.ui, sessionDir, ctx.cwd);
 						store = readProjectSkillStore(sessionDir, ctx.cwd);
 						updateSkillStatus(ctx.ui, store);
 						updateOutcomeStatusSafe(ctx.ui, sessionDir, ctx.cwd, store);
@@ -1280,12 +1350,10 @@ export function registerExperience(
 
 			const sessionDir = session.getSessionDir();
 			let initialStore: ProjectSkillStore | undefined;
-			let pendingProposalStore: ProjectOutcomeProposalStore | undefined;
 			try {
 				assertLease();
 				if (sessionDir) {
 					initialStore = readProjectSkillStore(sessionDir, ctx.cwd);
-					pendingProposalStore = readOutcomeProposalStore(sessionDir, ctx.cwd);
 				}
 			} catch (error) {
 				ctx.ui.notify(error instanceof Error ? error.message : LEASE_LOST_MESSAGE, "error");
@@ -1300,6 +1368,7 @@ export function registerExperience(
 				return;
 			}
 			const { candidate } = initialEligibility;
+			const pendingProposalStore = sessionDir ? readProposalStoreForUi(ctx.ui, sessionDir, ctx.cwd) : undefined;
 			const pendingProposal = pendingProposalStore
 				? getPendingOutcomeProposal(pendingProposalStore, candidate.sessionId, candidate.turnId)
 				: undefined;
@@ -1455,7 +1524,6 @@ export function registerExperience(
 					},
 					assertLease,
 				);
-				markTurnReviewed(sessionDir, ctx.cwd, candidate.sessionId, candidate.turnId, assertLease);
 				updateOutcomeStatus(ctx.ui, sessionDir, ctx.cwd, latestSkillStore);
 				const stagedProposal = getPendingOutcomeProposal(stagedStore, candidate.sessionId, candidate.turnId);
 				if (!stagedProposal) return;
@@ -1675,6 +1743,15 @@ export function registerExperience(
 						return;
 					}
 					if (!sessionDir) return;
+					if (settlement.turnId) {
+						pruneSessionProposals(
+							sessionDir,
+							ctx.cwd,
+							session.getSessionId(),
+							session.getEntries(),
+							settlement.turnId,
+						);
+					}
 					let skillStore: ProjectSkillStore | undefined;
 					try {
 						skillStore = readProjectSkillStore(sessionDir, ctx.cwd);

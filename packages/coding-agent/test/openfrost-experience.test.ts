@@ -1,7 +1,16 @@
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import {
+	existsSync,
+	mkdirSync,
+	mkdtempSync,
+	readFileSync,
+	realpathSync,
+	renameSync,
+	rmSync,
+	writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import { createAssistantMessageEventStream } from "@earendil-works/pi-ai";
 import { getModel } from "@earendil-works/pi-ai/compat";
 import { describe, expect, test, vi } from "vitest";
@@ -1466,14 +1475,18 @@ describe("/verify-outcome command", () => {
 			const ans3Id = session.appendMessage(assistantMsg("Checked."));
 			turnEndHandler({ type: "turn_end", message: assistantMsg("Checked."), messageEntryId: ans3Id }, ctx);
 			streamSimple.mockImplementationOnce(() => makeReviewStream(JSON.stringify({ shouldPropose: false })));
+			ui.setStatus.mockClear();
 			await settledHandler({ type: "agent_settled", aborted: false }, ctx);
-			expect(ui.setStatus).toHaveBeenCalledWith("openfrost-outcome", undefined);
+			expect(ui.setStatus.mock.calls.filter(([key]) => key === "openfrost-outcome").at(-1)).toEqual([
+				"openfrost-outcome",
+				undefined,
+			]);
 			await vi.waitFor(() => {
 				expect(readOutcomeProposalStore(sessionDir, cwd).reviewedTurnKeys).toContain(
 					`${session.getSessionId()}:${turn3Id}`,
 				);
 			});
-			expect(readOutcomeProposalStore(sessionDir, cwd).proposals).toHaveLength(1);
+			expect(readOutcomeProposalStore(sessionDir, cwd).proposals).toHaveLength(0);
 
 			// Turn 4: in-flight background review is aborted on input, session_before_switch, and session_shutdown.
 			for (const abortVia of ["input", "switch", "shutdown"] as const) {
@@ -1659,10 +1672,14 @@ describe("/verify-outcome command", () => {
 					expect(title).toContain(`Skill update (targets Drain pool handles [${skillId}])`);
 					return "Edit before saving";
 				})
-				.mockResolvedValueOnce("Save verified outcome locally");
+				.mockImplementationOnce(async (title: string) => {
+					expect(title).toContain("password=<redacted>");
+					expect(title).toContain(createHash("sha256").update("Edited evidence: token=<redacted>.").digest("hex"));
+					return "Save verified outcome locally";
+				});
 			ui.editor
-				.mockResolvedValueOnce("Edited outcome with timeout=500.")
-				.mockResolvedValueOnce("Edited evidence: 24 passed in 1.2s.")
+				.mockResolvedValueOnce("Edited outcome with password=fixture-outcome.")
+				.mockResolvedValueOnce("Edited evidence: token=fixture-evidence.")
 				.mockResolvedValueOnce("Title: Missing steps\nTrigger: When pool exhausts\nVerification: Check passes")
 				.mockResolvedValueOnce(
 					formatEditableProcedure({
@@ -1680,8 +1697,8 @@ describe("/verify-outcome command", () => {
 				customType: VERIFIED_OUTCOME_V2_TYPE,
 				data: {
 					turnId: t2.turnId,
-					text: "Edited outcome with timeout=500.",
-					source: { label: MODEL_REVIEW_SOURCE_LABEL, text: "Edited evidence: 24 passed in 1.2s." },
+					text: "Edited outcome with password=<redacted>.",
+					source: { label: MODEL_REVIEW_SOURCE_LABEL, text: "Edited evidence: token=<redacted>." },
 				},
 			});
 			const storeAfterEdit = readProjectSkillStore(sessionDir, cwd);
@@ -2243,6 +2260,21 @@ describe("/verify-outcome command", () => {
 				),
 			).toBe(true);
 
+			setupSavedTurn(s2, "Follow up after saving the outcome", "The original draft still needs sync.");
+			const skipSync = vi.spyOn(skillsModule, "syncProjectSkills").mockRejectedValueOnce(new Error("ENOSPC"));
+			await ext2.handlers.get("session_start")![0](
+				{ type: "session_start", reason: "startup" },
+				{ cwd, ui: ui2, isIdle: () => true },
+			);
+			skipSync.mockRestore();
+			expect(
+				getPendingOutcomeProposal(readOutcomeProposalStore(sessionDir, cwd), s2.getSessionId(), tRelaunch.turnId),
+			).toBeDefined();
+			const archivedFile = s2.getSessionFile()!;
+			const archiveDir = `${sessionDir}.archive`;
+			mkdirSync(archiveDir);
+			renameSync(archivedFile, join(archiveDir, basename(archivedFile)));
+
 			const relaunchSession = SessionManager.create(cwd, sessionDir);
 			const relaunchExt = await loadExtensionFromFactory(
 				(pi) => {
@@ -2304,6 +2336,56 @@ describe("/verify-outcome command", () => {
 			await forgetOutcome(sessionDir, cwd, relaunchSession.getSessionId(), queuedTurn.turnId, () => {});
 			expect(readTarget()?.pendingProposal).toBeUndefined();
 			expect(readTarget()?.activeVersion).toBe(1);
+		} finally {
+			rmSync(tempRoot, { recursive: true, force: true });
+		}
+	});
+
+	test("keeps manual verification and existing skills available when proposal storage is unreadable", async () => {
+		const tempRoot = realpathSync(mkdtempSync(join(tmpdir(), "openfrost-exp-damaged-proposals-")));
+		try {
+			const cwd = join(tempRoot, "project");
+			const sessionDir = join(tempRoot, "home", "projects", projectId(cwd));
+			mkdirSync(cwd, { recursive: true });
+			mkdirSync(sessionDir, { recursive: true });
+			const session = SessionManager.create(cwd, sessionDir);
+			const turn = setupSavedTurn(session);
+			const corruptPath = join(sessionDir, OUTCOME_PROPOSAL_STORE_FILENAME);
+			const corruptBytes = "{ incomplete proposal store";
+			writeFileSync(corruptPath, corruptBytes, "utf8");
+			const extension = await loadExtensionFromFactory(
+				(pi) => {
+					registerExperience(pi, session, () => {});
+				},
+				cwd,
+				createEventBus(),
+				createExtensionRuntime(),
+			);
+			const ui = {
+				select: vi.fn().mockResolvedValueOnce("Save verified outcome locally").mockResolvedValueOnce("Close"),
+				editor: vi
+					.fn()
+					.mockResolvedValueOnce("Draining the pool fixed the timeout.")
+					.mockResolvedValueOnce("24 passed."),
+				notify: vi.fn(),
+				setStatus: vi.fn(),
+			};
+			const ctx = { cwd, ui, isIdle: () => true } as never;
+			await extension.commands.get("verify-outcome")!.handler("", ctx);
+			expect(session.getEntries().at(-1)).toMatchObject({
+				customType: VERIFIED_OUTCOME_V2_TYPE,
+				data: { turnId: turn.turnId, text: "Draining the pool fixed the timeout." },
+			});
+			await extension.commands.get("skills")!.handler("", ctx);
+			expect(ui.select).toHaveBeenLastCalledWith(
+				"Project skills (drafts and reviewed)",
+				expect.arrayContaining([expect.stringMatching(/^\[Pending v1\]/u)]),
+			);
+			expect(ui.notify).toHaveBeenCalledWith(
+				expect.stringContaining("Outcome proposals could not be read"),
+				"warning",
+			);
+			expect(readFileSync(corruptPath, "utf8")).toBe(corruptBytes);
 		} finally {
 			rmSync(tempRoot, { recursive: true, force: true });
 		}

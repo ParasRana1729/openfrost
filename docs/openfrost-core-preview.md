@@ -166,14 +166,16 @@ machine that owns the **local** preview home:
 
 ### Record a result you verified
 
-Interactive messages always go straight to the active model without being
-intercepted in the composer. After a saved turn settles (for example after
+Outcome reports go through the normal credential and consent checks before
+dispatch. The composer no longer opens a verification dialog when you submit
+one. After a saved turn settles (for example after
 project tool checks, a multi-turn resolution report, or periodic turn and tool
 intervals), OpenFrost can run a bounded, credential-redacted background review
 with the active model when the turn's endpoint and any protected history
 match current consent. The review uses the model-visible transcript and can
-include active skills already shared with that endpoint in this session. If a concrete verified resolution is found,
-OpenFrost stages a proposal locally (never auto-saving it) and shows
+include active skills already shared with that endpoint in this session.
+Earlier turns provide context for the latest turn. If that turn establishes
+or verifies a concrete resolution, OpenFrost stages a proposal locally and shows
 `1 outcome draft (/verify-outcome)` in the status bar. Sending a new message,
 switching or closing the session, or running `/verify-outcome` or
 `/review-outcome` cancels any in-flight background review.
@@ -186,10 +188,13 @@ Run `/verify-outcome` (or open `/skills`, which lists eligible pending outcome
 proposals at the top) to inspect the staged outcome, redacted evidence, and any
 model-authored skill draft or update. Choose **Save verified outcome locally**,
 **Edit before saving**, **Dismiss proposal**, **Enter manually**, or **Cancel**.
+OpenFrost discards unapproved proposals when a newer turn takes their place
+or you archive the session.
 
-When no pending proposal exists for the latest saved turn, `/verify-outcome`
-opens the manual outcome and evidence editors directly without sending any
-provider requests. Redact credentials and sensitive material before entering
+When the latest turn has a saved answer and is eligible for verification,
+`/verify-outcome` opens the manual editors if there is no pending proposal.
+Manual entry sends zero provider requests. The command is disabled with
+`--no-learning`. Redact credentials and sensitive material before entering
 text, then review the turn reference and confirm the local save. Escape closes
 the dialog without recording a result.
 

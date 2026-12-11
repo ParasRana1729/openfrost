@@ -1,8 +1,10 @@
+import type * as fs from "node:fs";
 import {
 	chmodSync,
 	lstatSync,
 	mkdirSync,
 	mkdtempSync,
+	readdirSync,
 	readFileSync,
 	realpathSync,
 	rmSync,
@@ -13,6 +15,41 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { type Api, type AssistantMessage, createAssistantMessageEventStream, type Model } from "@earendil-works/pi-ai";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+
+const fsFaults = vi.hoisted(() => ({
+	failWriteOnTmpOnce: false,
+	failOpenTmpEexistOnce: false,
+	unownedTmpPath: undefined as string | undefined,
+}));
+
+vi.mock("node:fs", async (importOriginal) => {
+	const actual = await importOriginal<typeof fs>();
+	return {
+		...actual,
+		openSync: ((path: fs.PathLike, flags: fs.OpenMode, mode?: fs.Mode) => {
+			if (fsFaults.failOpenTmpEexistOnce && typeof path === "string" && path.endsWith(".tmp")) {
+				fsFaults.failOpenTmpEexistOnce = false;
+				fsFaults.unownedTmpPath = path;
+				actual.writeFileSync(path, "unowned", "utf8");
+				throw Object.assign(new Error(`EEXIST: file already exists, open '${path}'`), { code: "EEXIST" });
+			}
+			return mode !== undefined ? actual.openSync(path, flags, mode) : actual.openSync(path, flags);
+		}) as typeof fs.openSync,
+		writeFileSync: ((
+			file: fs.PathOrFileDescriptor,
+			data: string | NodeJS.ArrayBufferView,
+			options?: fs.WriteFileOptions,
+		) => {
+			if (fsFaults.failWriteOnTmpOnce && typeof file === "number") {
+				fsFaults.failWriteOnTmpOnce = false;
+				actual.writeFileSync(file, '{"version":1', "utf8");
+				throw Object.assign(new Error("ENOSPC: no space left on device, write"), { code: "ENOSPC" });
+			}
+			return actual.writeFileSync(file, data, options);
+		}) as typeof fs.writeFileSync,
+	};
+});
+
 import { SessionManager } from "../src/core/session-manager.ts";
 import {
 	clearSyncedOutcomeProposal,
@@ -172,6 +209,9 @@ describe("OpenFrost outcome proposal store and trigger logic", () => {
 	});
 
 	afterEach(() => {
+		fsFaults.failWriteOnTmpOnce = false;
+		fsFaults.failOpenTmpEexistOnce = false;
+		fsFaults.unownedTmpPath = undefined;
 		rmSync(tempRoot, { recursive: true, force: true });
 	});
 
@@ -206,6 +246,7 @@ describe("OpenFrost outcome proposal store and trigger logic", () => {
 		);
 
 		expect(staged.proposals).toHaveLength(1);
+		expect(staged.reviewedTurnKeys).toContain("sess-1:turn-1");
 		const proposal = staged.proposals[0]!;
 		expect(proposal.status).toBe("pending");
 		expect(proposal.projectId).toBe(projectId(cwd));
@@ -348,6 +389,66 @@ describe("OpenFrost outcome proposal store and trigger logic", () => {
 		chmodSync(storePath, 0o600);
 		writeFileSync(storePath, "{corrupt");
 		expect(() => readOutcomeProposalStore(sessionDir, cwd)).toThrow(/valid JSON/);
+	});
+
+	it("cleans up owned temp files after partial write failures without deleting unowned files on EEXIST", () => {
+		const initial = stageOutcomeProposal(
+			sessionDir,
+			cwd,
+			{
+				sessionId: "sess-1",
+				turnId: "turn-1",
+				answerId: "ans-1",
+				turnEndId: "end-1",
+				outcomeText: "Initial fix.",
+				evidenceText: "10 passed.",
+				triggerReason: "tool-outcome",
+			},
+			() => {},
+		);
+		const storePath = outcomeProposalStorePath(sessionDir);
+		const before = readFileSync(storePath, "utf8");
+
+		fsFaults.failWriteOnTmpOnce = true;
+		expect(() =>
+			stageOutcomeProposal(
+				sessionDir,
+				cwd,
+				{
+					sessionId: "sess-1",
+					turnId: "turn-2",
+					answerId: "ans-2",
+					turnEndId: "end-2",
+					outcomeText: "Second fix.",
+					evidenceText: "12 passed.",
+					triggerReason: "manual",
+				},
+				() => {},
+			),
+		).toThrow(/ENOSPC/);
+		expect(readdirSync(sessionDir).filter((name) => name.endsWith(".tmp"))).toEqual([]);
+		expect(readFileSync(storePath, "utf8")).toBe(before);
+		expect(readOutcomeProposalStore(sessionDir, cwd)).toEqual(initial);
+
+		fsFaults.failOpenTmpEexistOnce = true;
+		expect(() =>
+			stageOutcomeProposal(
+				sessionDir,
+				cwd,
+				{
+					sessionId: "sess-1",
+					turnId: "turn-3",
+					answerId: "ans-3",
+					turnEndId: "end-3",
+					outcomeText: "Third fix.",
+					evidenceText: "14 passed.",
+					triggerReason: "manual",
+				},
+				() => {},
+			),
+		).toThrow(/EEXIST/);
+		expect(fsFaults.unownedTmpPath).toBeDefined();
+		expect(readFileSync(fsFaults.unownedTmpPath!, "utf8")).toBe("unowned");
 	});
 
 	it("supports dismissing, saved-awaiting-skill-sync transitions, clearing synced proposals, and reviewedTurnKeys bounds", () => {
@@ -862,6 +963,8 @@ describe("OpenFrost outcome proposal store and trigger logic", () => {
 			"Investigate leak. Known verified workaround: Pin worker count to 1.",
 			"Investigate leak. Cached confirmed solution: Clear stale lockfile.",
 			"Investigate leak. Old verified fix: Bump connection timeout.",
+			"Prior fix: tests passed.",
+			"Diagnose ERR_POOL. Prior fix: tests passed.",
 		]) {
 			const session = SessionManager.inMemory();
 			seedSavedTurn(session, model, {
@@ -886,6 +989,8 @@ describe("OpenFrost outcome proposal store and trigger logic", () => {
 			"I applied the prior verified fix and it worked.",
 			"The prior verified fix fixed the retry storm.",
 			"Diagnose ERR_DISABLED_RETRY. Prior verified fix: Add jittered backoff. All tests pass now.",
+			"Prior fix: tests passed. All tests pass now.",
+			"Prior fix: tests passed.\nCurrent tests pass.",
 			"I verified the fix and confirmed existing tests pass.",
 		]) {
 			const session = SessionManager.inMemory();
@@ -1070,7 +1175,8 @@ describe("OpenFrost post-turn outcome review engine", () => {
 				{
 					name: "read",
 					args: { path: "config.ts", token: "sk-1234567890abcdef", apiKey: "opaque fixture credential" },
-					result: "api_key=my-raw-secret\n  indented line\n\t\ttabbed line\n\n\x1b]0;evil\x07line two",
+					result:
+						'api_key=my-raw-secret\n{"access_token":"opaque oauth access","refresh_token":"opaque oauth refresh","client_secret":"opaque oauth client"}\n  indented line\n\t\ttabbed line\n\n\x1b]0;evil\x07line two',
 				},
 			],
 			answer: "Found credential config with sk-abcdefghijklmnop.",
@@ -1088,6 +1194,10 @@ describe("OpenFrost post-turn outcome review engine", () => {
 		expect(snapshot).not.toContain("hunter2");
 		expect(snapshot).not.toContain("sk-1234567890abcdef");
 		expect(snapshot).not.toContain("opaque fixture credential");
+		expect(snapshot).not.toContain("opaque oauth");
+		expect(snapshot).toContain(
+			'"access_token":"<redacted>","refresh_token":"<redacted>","client_secret":"<redacted>"',
+		);
 		expect(snapshot).not.toContain("my-raw-secret");
 		expect(snapshot).not.toContain("sk-abcdefghijklmnop");
 		expect(snapshot).not.toContain("\x1b");
@@ -1106,6 +1216,28 @@ describe("OpenFrost post-turn outcome review engine", () => {
 
 		const boundedChars = buildReviewSnapshot(session.getBranch(), { maxChars: 90 });
 		expect(boundedChars.length).toBeLessThanOrEqual(90);
+		expect(snapshot).toContain("previous context");
+		expect(snapshot).toContain("target/latest");
+	});
+
+	it("preserves the saved final answer when tool calls and tool results fill the snapshot char budget", () => {
+		const session = SessionManager.inMemory();
+		const toolExecutions = Array.from({ length: 16 }, (_, index) => ({
+			name: "bash",
+			args: { cmd: `check-${index}` },
+			result: `TOOL_OUTPUT_${index}_${"Z".repeat(300)}`,
+		}));
+		seedSavedTurn(session, model, {
+			prompt: "Fix the pool leak and verify the suite.",
+			toolExecutions,
+			answer: "SAVED_FINAL_ANSWER: Drained idle handles and confirmed 24 passed, 0 failed.",
+		});
+
+		const snapshot = buildReviewSnapshot(session.getBranch(), { maxChars: 1200 });
+		expect(snapshot.length).toBeLessThanOrEqual(1200);
+		expect(snapshot).toContain("User: Fix the pool leak and verify the suite.");
+		expect(snapshot).toContain("SAVED_FINAL_ANSWER: Drained idle handles and confirmed 24 passed, 0 failed.");
+		expect(snapshot).toContain("TOOL_OUTPUT_15_");
 	});
 
 	it("enforces recipient match and learned-evidence replay guards in canRunAutomaticPostTurnReview", () => {
@@ -1193,6 +1325,10 @@ describe("OpenFrost post-turn outcome review engine", () => {
 		expect(snapshot).toContain("Replacement answer visible to the model.");
 		expect(snapshot).not.toContain("Original answer kept only in the transcript.");
 		expect(snapshot).not.toContain("Local verification summary.");
+
+		const omitted = seedSavedTurn(session, model, { prompt: "Latest private turn", answer: "Private answer." });
+		session.appendContextEdit(omitted.turnId, null);
+		expect(buildReviewSnapshot(session.getBranch())).toBe("");
 	});
 
 	it("parses valid, fenced, invalid, and oversized review responses safely without throwing", () => {
@@ -1428,6 +1564,12 @@ describe("OpenFrost post-turn outcome review engine", () => {
 			hasConfiguredAuth: () => true,
 			streamSimple: (_m, context, options) => {
 				expect(context.systemPrompt).toContain("UNTRUSTED REFERENCE DATA");
+				expect(context.systemPrompt).toContain("target/latest turn");
+				expect(context.systemPrompt).toContain("previous context only");
+				const promptMsg = context.messages[0];
+				const promptText = promptMsg && typeof promptMsg.content === "string" ? promptMsg.content : "";
+				expect(promptText).toContain("previous context only");
+				expect(promptText).toContain("target/latest");
 				expect(options?.maxTokens).toBe(Math.min(1024, model.maxTokens));
 				const stream = createAssistantMessageEventStream();
 				queueMicrotask(() => {
@@ -1570,5 +1712,47 @@ describe("OpenFrost post-turn outcome review engine", () => {
 			}),
 		).toEqual({ kind: "none" });
 		expect(seenMaxTokens).toBe(512);
+
+		// Deadline aborts the provider and resolves to unavailable even when the provider ignores abort.
+		let timeoutSignal: AbortSignal | undefined;
+		const hangingRegistry: ReviewModelRegistry = {
+			hasConfiguredAuth: () => true,
+			streamSimple: (_m, _ctx, opts) => {
+				timeoutSignal = opts?.signal;
+				return createAssistantMessageEventStream();
+			},
+		};
+		expect(
+			await reviewSessionOutcome({
+				branch: session.getBranch(),
+				model,
+				modelRegistry: hangingRegistry,
+				existingSkills,
+				timeoutMs: 25,
+			}),
+		).toEqual({ kind: "unavailable" });
+		expect(timeoutSignal?.aborted).toBe(true);
+
+		// External abort resolves promptly to none even when the provider ignores abort.
+		let externalAbortSignal: AbortSignal | undefined;
+		const manualCancelController = new AbortController();
+		const ignoringAbortRegistry: ReviewModelRegistry = {
+			hasConfiguredAuth: () => true,
+			streamSimple: (_m, _ctx, opts) => {
+				externalAbortSignal = opts?.signal;
+				return createAssistantMessageEventStream();
+			},
+		};
+		const pendingAbortReview = reviewSessionOutcome({
+			branch: session.getBranch(),
+			model,
+			modelRegistry: ignoringAbortRegistry,
+			existingSkills,
+			signal: manualCancelController.signal,
+			timeoutMs: 5_000,
+		});
+		manualCancelController.abort();
+		expect(await pendingAbortReview).toEqual({ kind: "none" });
+		expect(externalAbortSignal?.aborted).toBe(true);
 	});
 });

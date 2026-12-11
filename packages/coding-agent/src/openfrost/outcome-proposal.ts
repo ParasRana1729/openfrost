@@ -3,6 +3,7 @@ import {
 	closeSync,
 	constants,
 	fstatSync,
+	fsyncSync,
 	lstatSync,
 	openSync,
 	readFileSync,
@@ -287,15 +288,25 @@ function writeOutcomeProposalStore(
 	if (Buffer.byteLength(serialized, "utf8") > MAX_STORE_BYTES) {
 		throw new Error("OpenFrost outcome proposal store exceeds maximum allowed size.");
 	}
-	writeFileSync(tmpPath, serialized, { flag: "wx", mode: 0o600, flush: true });
+	let createdTmp = false;
 	try {
+		const fd = openSync(tmpPath, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL, 0o600);
+		createdTmp = true;
+		try {
+			writeFileSync(fd, serialized, "utf8");
+			fsyncSync(fd);
+		} finally {
+			closeSync(fd);
+		}
 		assertLease();
 		renameSync(tmpPath, target);
 	} catch (error) {
-		try {
-			unlinkSync(tmpPath);
-		} catch {
-			// Best-effort cleanup when lease check or rename fails.
+		if (createdTmp) {
+			try {
+				unlinkSync(tmpPath);
+			} catch {
+				// Best-effort cleanup of owned temp file when write, fsync, lease check, or rename fails.
+			}
 		}
 		throw error;
 	}
@@ -356,7 +367,7 @@ export function readOutcomeProposalStore(sessionDir: string, cwd: string): Proje
 	}
 }
 
-/** Stage a post-turn outcome proposal locally for explicit user review before saving. */
+/** Stage a post-turn outcome proposal locally and record its turn as reviewed in one atomic write. */
 export function stageOutcomeProposal(
 	sessionDir: string,
 	cwd: string,
@@ -407,43 +418,32 @@ export function stageOutcomeProposal(
 	);
 	if (existingIndex >= 0) {
 		const existing = store.proposals[existingIndex]!;
-		if (existing.status === "saved-awaiting-skill-sync") {
+		if (existing.status === "saved-awaiting-skill-sync" || input.triggerReason !== "manual") {
 			return store;
 		}
-		if (input.triggerReason !== "manual") {
-			return store;
-		}
-		store.proposals[existingIndex] = {
-			proposalId: randomUUID(),
-			projectId: store.projectId,
-			sessionId: input.sessionId,
-			turnId: input.turnId,
-			answerId: input.answerId,
-			turnEndId: input.turnEndId,
-			outcomeText: outcomeValidation.text,
-			evidenceText: evidenceValidation.text,
-			...(sanitizedSkill ? { skill: sanitizedSkill } : {}),
-			triggerReason: input.triggerReason,
-			createdAt: new Date().toISOString(),
-			status: "pending",
-		};
-	} else {
-		store.proposals.push({
-			proposalId: randomUUID(),
-			projectId: store.projectId,
-			sessionId: input.sessionId,
-			turnId: input.turnId,
-			answerId: input.answerId,
-			turnEndId: input.turnEndId,
-			outcomeText: outcomeValidation.text,
-			evidenceText: evidenceValidation.text,
-			...(sanitizedSkill ? { skill: sanitizedSkill } : {}),
-			triggerReason: input.triggerReason,
-			createdAt: new Date().toISOString(),
-			status: "pending",
-		});
 	}
 
+	const nextProposal: StagedOutcomeProposal = {
+		proposalId: randomUUID(),
+		projectId: store.projectId,
+		sessionId: input.sessionId,
+		turnId: input.turnId,
+		answerId: input.answerId,
+		turnEndId: input.turnEndId,
+		outcomeText: outcomeValidation.text,
+		evidenceText: evidenceValidation.text,
+		...(sanitizedSkill ? { skill: sanitizedSkill } : {}),
+		triggerReason: input.triggerReason,
+		createdAt: new Date().toISOString(),
+		status: "pending",
+	};
+	if (existingIndex >= 0) {
+		store.proposals[existingIndex] = nextProposal;
+	} else {
+		store.proposals.push(nextProposal);
+	}
+
+	recordReviewedTurnKey(store, `${input.sessionId}:${input.turnId}`);
 	pruneDismissedProposals(store);
 	writeOutcomeProposalStore(sessionDir, store, assertLease);
 	return store;
@@ -572,6 +572,27 @@ export function listPendingOutcomeProposals(
 	return store.proposals.filter(
 		(proposal) => proposal.status === "pending" && (sessionId === undefined || proposal.sessionId === sessionId),
 	);
+}
+
+/** Reclaim proposals from a session once their turns can no longer be reviewed. */
+export function pruneStaleOutcomeProposals(
+	sessionDir: string,
+	store: ProjectOutcomeProposalStore,
+	sessionId: string,
+	latestTurnId: string | undefined,
+	approvedProposalIds: ReadonlySet<string>,
+	assertLease: () => void,
+): void {
+	const proposals = store.proposals.filter(
+		(proposal) =>
+			proposal.sessionId !== sessionId ||
+			proposal.status !== "pending" ||
+			proposal.turnId === latestTurnId ||
+			approvedProposalIds.has(proposal.proposalId),
+	);
+	if (proposals.length !== store.proposals.length) {
+		writeOutcomeProposalStore(sessionDir, { ...store, proposals }, assertLease);
+	}
 }
 
 /** Collect drafts by proposal ID. The verified transcript determines which of these were approved. */
@@ -731,6 +752,8 @@ const NEGATION_BEFORE_CUE_RE =
 const PRIOR_REFERENCE_BEFORE_CUE_RE =
 	/\b(?:prior|previous|earlier|recalled|existing|known|cached|old)\s+(?:(?:verified|confirmed)\s+)?$/iu;
 const PRIOR_REFERENCE_CUE_RE = /^(?:verified|confirmed|workaround)$/iu;
+const PRIOR_CITATION_SEGMENT_RE =
+	/^(?:[-*•>]\s+|\d+\)\s+)?(?:prior|previous|earlier|recalled|existing|known|cached|old)\s+(?:(?:verified|confirmed|recalled|known|cached)\s+)*(?:fix|outcome|workaround|solution|resolution|note|entry|attempt|check|result)s?(?:\s*\([^)\n]*\))?\s*:/iu;
 const BARE_STATUS_QUESTION_RE =
 	/^(?:(?:so|well|wait|hey|ok|okay|btw|and|but|then|now),?\s+)?(?:(?:why|how)\s+)?(?:is|are|was|were|has|have|had|can|could|would|should|will|did|does|do)\s+(?:it|this|that|there|they|you|we|i|everything|(?:all(?:\s+of)?\s+)?(?:the\s+|these\s+|those\s+|my\s+|our\s+)?\w+)\b[^.!]*\?$/iu;
 const USER_FIX_REPORT_RE =
@@ -757,6 +780,7 @@ function hasResolutionOrVerificationCue(text: string): boolean {
 	for (const rawSegment of segments) {
 		const segment = rawSegment.trim();
 		if (!segment) continue;
+		if (PRIOR_CITATION_SEGMENT_RE.test(segment)) continue;
 		if (BARE_STATUS_QUESTION_RE.test(segment)) continue;
 		if (hasUnnegatedMatch(segment, ZERO_FAILURE_CUE_RE)) return true;
 		if (hasUnnegatedMatch(segment, POSITIVE_CUE_RE)) return true;

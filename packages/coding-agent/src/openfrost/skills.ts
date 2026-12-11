@@ -175,7 +175,7 @@ export function redactCredentials(text: string): string {
 		.replace(/\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]+/giu, "$1 <redacted>")
 		.replace(/\bsk-[A-Za-z0-9_-]{12,}/gu, "<redacted>")
 		.replace(
-			/(\b(?:api[-_]?key|secret|token|password|passwd|credential|authorization)\b["']?\s*[:=]\s*)(?:(["'])(?:\\[\s\S]|(?!\2)[^\\\r\n])*\2|([^\s"']+?)(?=[.,;:!?)}\]]*(?:\s|$)|["']))/giu,
+			/(\b(?:api[-_]?key|access[-_]?token|refresh[-_]?token|client[-_]?secret|secret|token|password|passwd|credential|authorization)\b["']?\s*[:=]\s*)(?:(["'])(?:\\[\s\S]|(?!\2)[^\\\r\n])*\2|([^\s"']+?)(?=[.,;:!?)}\]]*(?:\s|$)|["']))/giu,
 			(_match, prefix: string, quote: string = "") => `${prefix}${quote}<redacted>${quote}`,
 		);
 }
@@ -640,11 +640,28 @@ function writeProjectSkillStore(sessionDir: string, store: ProjectSkillStore, as
 	fsyncDirectory(dirname(target));
 }
 
-function isAlreadyProcessed(skill: SkillRecord, verificationRecordId: string): boolean {
+function verificationOrderKey(sessionId: string, verificationRecordId: string): string {
+	return `${sessionId}\0${verificationRecordId}`;
+}
+
+function matchesOutcomeVerification(
+	provenance: SkillProvenance,
+	sessionId: string,
+	verificationRecordId: string,
+): boolean {
+	return provenance.sessionId === sessionId && provenance.verificationRecordId === verificationRecordId;
+}
+
+function isAlreadyProcessed(skill: SkillRecord, sessionId: string, verificationRecordId: string): boolean {
 	return (
-		skill.pendingProposal?.provenance.verificationRecordId === verificationRecordId ||
-		skill.versions.some((version) => version.provenance.verificationRecordId === verificationRecordId) ||
-		skill.declinedProposals.some((declined) => declined.provenance.verificationRecordId === verificationRecordId)
+		(skill.pendingProposal !== undefined &&
+			matchesOutcomeVerification(skill.pendingProposal.provenance, sessionId, verificationRecordId)) ||
+		skill.versions.some((version) =>
+			matchesOutcomeVerification(version.provenance, sessionId, verificationRecordId),
+		) ||
+		skill.declinedProposals.some((declined) =>
+			matchesOutcomeVerification(declined.provenance, sessionId, verificationRecordId),
+		)
 	);
 }
 
@@ -674,7 +691,7 @@ function applyOutcomeToStore(
 	}
 	const outcomeKey = `${outcome.sessionId}:${outcome.turnId}`;
 	const sourceVerificationId = outcome.verificationRecordId || outcomeKey;
-	if (store.skills.some((candidate) => isAlreadyProcessed(candidate, sourceVerificationId))) {
+	if (store.skills.some((candidate) => isAlreadyProcessed(candidate, outcome.sessionId, sourceVerificationId))) {
 		return "none";
 	}
 
@@ -698,7 +715,9 @@ function applyOutcomeToStore(
 		}
 		if (syncOrder) {
 			if (pending.provenance.timestampMs > outcome.timestampMs) return "none";
-			const pendingIndex = syncOrder.indexByVerificationId.get(pending.provenance.verificationRecordId);
+			const pendingIndex = syncOrder.indexByVerificationId.get(
+				verificationOrderKey(pending.provenance.sessionId, pending.provenance.verificationRecordId),
+			);
 			if (
 				pending.provenance.sessionId === outcome.sessionId &&
 				pendingIndex !== undefined &&
@@ -764,6 +783,7 @@ export async function syncProjectSkills(
 	cwd: string,
 	assertLease: () => void,
 	authoredDrafts?: ReadonlyMap<string, AuthoredSkillDraftInput>,
+	authoredTurnRefs?: readonly { sessionId: string; turnId: string }[],
 ): Promise<SkillSyncResult> {
 	const store = readProjectSkillStore(sessionDir, cwd);
 	if (!sessionDir || !cwd) {
@@ -771,13 +791,32 @@ export async function syncProjectSkills(
 	}
 
 	const outcomes = await readProjectVerifiedOutcomes(sessionDir, cwd);
+	if (authoredTurnRefs && authoredTurnRefs.length > 0) {
+		const seenTurns = new Set<string>();
+		for (const outcome of outcomes) {
+			seenTurns.add(`${outcome.sessionId}\0${outcome.turnId}`);
+		}
+		for (const ref of authoredTurnRefs) {
+			const turnKey = `${ref.sessionId}\0${ref.turnId}`;
+			if (seenTurns.has(turnKey)) continue;
+			seenTurns.add(turnKey);
+			const recovered = await readVerifiedOutcomeByTurn(sessionDir, cwd, ref.sessionId, ref.turnId, {
+				includeArchived: true,
+			});
+			if (recovered?.approvedSkillProposalId && authoredDrafts?.has(recovered.approvedSkillProposalId)) {
+				outcomes.push(recovered);
+			}
+		}
+	}
+
 	const bySkillId = new Map(store.skills.map((skill) => [skill.skillId, skill]));
 	const indexByVerificationId = new Map<string, number>();
 	for (let index = 0; index < outcomes.length; index++) {
 		const item = outcomes[index]!;
 		const verificationId = item.verificationRecordId || `${item.sessionId}:${item.turnId}`;
-		if (!indexByVerificationId.has(verificationId)) {
-			indexByVerificationId.set(verificationId, index);
+		const orderKey = verificationOrderKey(item.sessionId, verificationId);
+		if (!indexByVerificationId.has(orderKey)) {
+			indexByVerificationId.set(orderKey, index);
 		}
 	}
 
@@ -846,6 +885,7 @@ export function isOutcomeForgotten(
 	verificationRecordId?: string,
 ): boolean {
 	if (store.forgottenOutcomeKeys.includes(`${sessionId}:${turnId}`)) return true;
+	// Older skill stores also recorded bare verification IDs.
 	return verificationRecordId !== undefined && store.forgottenOutcomeKeys.includes(verificationRecordId);
 }
 
@@ -1135,39 +1175,18 @@ export async function forgetOutcome(
 		throw new Error("No verified outcome found for that turn in this project.");
 	}
 
-	const keysToAdd = new Set<string>([outcomeKey]);
-	if (verified?.verificationRecordId) {
-		keysToAdd.add(verified.verificationRecordId);
-	}
-	if (matchingSkill) {
-		for (const version of matchingSkill.versions) {
-			if (!version.sourceVerificationId.startsWith("edit:")) keysToAdd.add(version.sourceVerificationId);
-			keysToAdd.add(version.provenance.verificationRecordId);
-		}
-		if (matchingSkill.pendingProposal) {
-			if (!matchingSkill.pendingProposal.sourceVerificationId.startsWith("edit:")) {
-				keysToAdd.add(matchingSkill.pendingProposal.sourceVerificationId);
-			}
-			keysToAdd.add(matchingSkill.pendingProposal.provenance.verificationRecordId);
-		}
-		for (const declined of matchingSkill.declinedProposals) {
-			if (!declined.sourceVerificationId.startsWith("edit:")) keysToAdd.add(declined.sourceVerificationId);
-			keysToAdd.add(declined.provenance.verificationRecordId);
-		}
-	}
+	let changed = !alreadyForgotten;
+	if (changed) store.forgottenOutcomeKeys.push(outcomeKey);
 
-	const existingKeys = new Set(store.forgottenOutcomeKeys);
-	let changed = false;
-	for (const key of keysToAdd) {
-		if (!existingKeys.has(key)) {
-			store.forgottenOutcomeKeys.push(key);
-			existingKeys.add(key);
-			changed = true;
-		}
-	}
+	const matchingSkillHasOtherProvenance =
+		matchingSkill !== undefined &&
+		(matchingSkill.versions.some((version) => !fromOutcome(version)) ||
+			(matchingSkill.pendingProposal !== undefined && !fromOutcome(matchingSkill.pendingProposal)) ||
+			matchingSkill.declinedProposals.some((declined) => !fromOutcome(declined)));
 
 	if (
 		matchingSkill &&
+		!matchingSkillHasOtherProvenance &&
 		(!matchingSkill.forgotten ||
 			matchingSkill.activeVersion !== undefined ||
 			matchingSkill.versions.length > 0 ||
@@ -1179,7 +1198,16 @@ export async function forgetOutcome(
 		changed = true;
 	}
 
-	for (const skill of updatedSkills) {
+	const skillsToPrune =
+		matchingSkill &&
+		matchingSkillHasOtherProvenance &&
+		(matchingSkill.versions.some(fromOutcome) ||
+			(matchingSkill.pendingProposal !== undefined && fromOutcome(matchingSkill.pendingProposal)) ||
+			matchingSkill.declinedProposals.some(fromOutcome))
+			? [matchingSkill, ...updatedSkills]
+			: updatedSkills;
+
+	for (const skill of skillsToPrune) {
 		skill.versions = skill.versions.filter((version) => !fromOutcome(version));
 		if (!skill.versions.some((version) => version.version === skill.activeVersion)) {
 			skill.activeVersion = undefined;
