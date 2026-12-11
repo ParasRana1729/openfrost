@@ -134,12 +134,26 @@ export interface SkillSyncResult {
 	addedDrafts: number;
 	addedUpdates: number;
 	changed: boolean;
+	resolvedAuthoredProposalIds: string[];
 }
 
 export interface SkillDiffLine {
 	field: "Title" | "Trigger" | "Prerequisites" | "Steps" | "Verification";
 	kind: "removed" | "added";
 	text: string;
+}
+
+export interface SkillSummaryForReview {
+	skillId: string;
+	status: "approved" | "pending" | "disabled";
+	title: string;
+	trigger: string;
+	steps: string[];
+}
+
+export interface AuthoredSkillDraftInput {
+	procedure: SkillProcedure;
+	targetSkillId?: string;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -151,20 +165,31 @@ export function skillStorePath(sessionDir: string): string {
 	return join(sessionDir, SKILL_STORE_FILENAME);
 }
 
-/** Redact credential-like tokens and escape terminal control/format characters in untrusted text. */
-export function sanitizeSkillText(text: string): string {
-	const redacted = text
+/** Redact credential-like tokens in untrusted text without collapsing whitespace or newlines. */
+export function redactCredentials(text: string): string {
+	return text
 		.replace(/https?:\/\/[^/\s:@]+:[^/\s@]+@/giu, (match) => {
-			const scheme = match.startsWith("https") ? "https://" : "http://";
+			const scheme = match.toLowerCase().startsWith("https") ? "https://" : "http://";
 			return `${scheme}<redacted>@`;
 		})
 		.replace(/\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]+/giu, "$1 <redacted>")
 		.replace(/\bsk-[A-Za-z0-9_-]{12,}/gu, "<redacted>")
 		.replace(
-			/(\b(?:api[-_]?key|secret|token|password|passwd|credential|authorization)\b\s*[:=]\s*)(["']?)([^\s"']+?)(?=[.,;:!?)]*(?:\s|$)|["'])/giu,
-			"$1$2<redacted>",
+			/(\b(?:api[-_]?key|access[-_]?token|refresh[-_]?token|client[-_]?secret|secret|token|password|passwd|credential|authorization)\b["']?\s*[:=]\s*)(?:(["'])(?:\\[\s\S]|(?!\2)[^\\\r\n])*\2|([^\s"']+?)(?=[.,;:!?)}\]]*(?:\s|$)|["']))/giu,
+			(_match, prefix: string, quote: string = "") => `${prefix}${quote}<redacted>${quote}`,
 		);
-	return redacted
+}
+
+/** Redact credentials and escape unsafe control/format characters while preserving newlines and tabs. */
+export function redactEvidenceText(text: string): string {
+	return redactCredentials(text)
+		.replace(/\r\n/gu, "\n")
+		.replace(/[\p{Cf}]|[^\P{Cc}\t\n]/gu, (ch) => `\\u{${ch.codePointAt(0)!.toString(16)}}`);
+}
+
+/** Redact credential-like tokens and escape terminal control/format characters in untrusted text. */
+export function sanitizeSkillText(text: string): string {
+	return redactCredentials(text)
 		.replace(/[\t\r\n]+/gu, " ")
 		.replace(/[\p{Cc}\p{Cf}]/gu, (ch) => `\\u{${ch.codePointAt(0)!.toString(16)}}`)
 		.replace(/\s{2,}/gu, " ")
@@ -226,6 +251,29 @@ function extractSteps(answerText: string, outcomeText: string): string[] {
 	return steps.length > 0 ? steps : [cleanOutcome || "Apply the verified procedure."];
 }
 
+function buildOutcomeProvenance(outcome: VerifiedOutcome): {
+	cleanSourceLabel: string;
+	provenance: SkillProvenance;
+	sourceVerificationId: string;
+} {
+	const cleanSourceLabel = truncateText(sanitizeSkillText(outcome.source.label), 120) || "source";
+	const sourceVerificationId = outcome.verificationRecordId || `${outcome.sessionId}:${outcome.turnId}`;
+	return {
+		cleanSourceLabel,
+		sourceVerificationId,
+		provenance: {
+			projectId: outcome.projectId,
+			sessionId: outcome.sessionId,
+			turnId: outcome.turnId,
+			answerId: outcome.answerId,
+			verificationRecordId: sourceVerificationId,
+			sourceLabel: cleanSourceLabel,
+			sourceSha256: outcome.source.sha256,
+			timestampMs: outcome.timestampMs,
+		},
+	};
+}
+
 function draftFromOutcome(outcome: VerifiedOutcome): {
 	procedure: SkillProcedure;
 	provenance: SkillProvenance;
@@ -234,7 +282,7 @@ function draftFromOutcome(outcome: VerifiedOutcome): {
 } {
 	const cleanPrompt = sanitizeSkillText(outcome.promptText);
 	const cleanOutcome = sanitizeSkillText(outcome.text);
-	const cleanSourceLabel = truncateText(sanitizeSkillText(outcome.source.label), 120) || "source";
+	const { cleanSourceLabel, provenance, sourceVerificationId } = buildOutcomeProvenance(outcome);
 
 	const title = truncateText(cleanPrompt || cleanOutcome || `Skill ${outcome.turnId}`, MAX_TITLE_CHARS);
 	const trigger = truncateText(
@@ -251,17 +299,6 @@ function draftFromOutcome(outcome: VerifiedOutcome): {
 		MAX_VERIFICATION_CHARS,
 	);
 
-	const sourceVerificationId = outcome.verificationRecordId || `${outcome.sessionId}:${outcome.turnId}`;
-	const provenance: SkillProvenance = {
-		projectId: outcome.projectId,
-		sessionId: outcome.sessionId,
-		turnId: outcome.turnId,
-		answerId: outcome.answerId,
-		verificationRecordId: sourceVerificationId,
-		sourceLabel: cleanSourceLabel,
-		sourceSha256: outcome.source.sha256,
-		timestampMs: outcome.timestampMs,
-	};
 	const procedure: SkillProcedure = {
 		title,
 		trigger,
@@ -269,6 +306,25 @@ function draftFromOutcome(outcome: VerifiedOutcome): {
 		steps,
 		verification,
 	};
+	return {
+		procedure,
+		provenance,
+		sourceVerificationId,
+		draftDigest: computeDraftDigest(procedure, provenance),
+	};
+}
+
+function draftAuthoredFromOutcome(
+	outcome: VerifiedOutcome,
+	authoredProcedure: SkillProcedure,
+): {
+	procedure: SkillProcedure;
+	provenance: SkillProvenance;
+	sourceVerificationId: string;
+	draftDigest: string;
+} {
+	const { provenance, sourceVerificationId } = buildOutcomeProvenance(outcome);
+	const procedure = sanitizeSkillProcedure(authoredProcedure);
 	return {
 		procedure,
 		provenance,
@@ -584,11 +640,28 @@ function writeProjectSkillStore(sessionDir: string, store: ProjectSkillStore, as
 	fsyncDirectory(dirname(target));
 }
 
-function isAlreadyProcessed(skill: SkillRecord, verificationRecordId: string): boolean {
+function verificationOrderKey(sessionId: string, verificationRecordId: string): string {
+	return `${sessionId}\0${verificationRecordId}`;
+}
+
+function matchesOutcomeVerification(
+	provenance: SkillProvenance,
+	sessionId: string,
+	verificationRecordId: string,
+): boolean {
+	return provenance.sessionId === sessionId && provenance.verificationRecordId === verificationRecordId;
+}
+
+function isAlreadyProcessed(skill: SkillRecord, sessionId: string, verificationRecordId: string): boolean {
 	return (
-		skill.pendingProposal?.provenance.verificationRecordId === verificationRecordId ||
-		skill.versions.some((version) => version.provenance.verificationRecordId === verificationRecordId) ||
-		skill.declinedProposals.some((declined) => declined.provenance.verificationRecordId === verificationRecordId)
+		(skill.pendingProposal !== undefined &&
+			matchesOutcomeVerification(skill.pendingProposal.provenance, sessionId, verificationRecordId)) ||
+		skill.versions.some((version) =>
+			matchesOutcomeVerification(version.provenance, sessionId, verificationRecordId),
+		) ||
+		skill.declinedProposals.some((declined) =>
+			matchesOutcomeVerification(declined.provenance, sessionId, verificationRecordId),
+		)
 	);
 }
 
@@ -606,91 +679,195 @@ function sameProcedure(left: SkillProcedure, right: SkillProcedure): boolean {
 	);
 }
 
+function applyOutcomeToStore(
+	store: ProjectSkillStore,
+	outcome: VerifiedOutcome,
+	bySkillId: Map<string, SkillRecord>,
+	authored?: AuthoredSkillDraftInput,
+	syncOrder?: { currentIndex: number; indexByVerificationId: ReadonlyMap<string, number> },
+): "none" | "draft" | "update" | "deferred" {
+	if (isOutcomeForgotten(store, outcome.sessionId, outcome.turnId, outcome.verificationRecordId)) {
+		return "none";
+	}
+	const outcomeKey = `${outcome.sessionId}:${outcome.turnId}`;
+	const sourceVerificationId = outcome.verificationRecordId || outcomeKey;
+	if (store.skills.some((candidate) => isAlreadyProcessed(candidate, outcome.sessionId, sourceVerificationId))) {
+		return "none";
+	}
+
+	const requestedTarget = authored?.targetSkillId ? bySkillId.get(authored.targetSkillId) : undefined;
+	const targetRecord = requestedTarget && !requestedTarget.forgotten ? requestedTarget : undefined;
+	const skillId = targetRecord
+		? targetRecord.skillId
+		: deriveSkillId(store.projectId, outcome.sessionId, outcome.turnId);
+	const existing = targetRecord ?? bySkillId.get(skillId);
+	if (existing?.forgotten) return "none";
+
+	if (existing?.pendingProposal) {
+		const pending = existing.pendingProposal;
+		// Keep a pending procedure available for review before applying another approved draft to that skill.
+		if (pending.sourceVerificationId.startsWith("edit:") || outcome.approvedSkillProposalId) return "deferred";
+		if (
+			!targetRecord &&
+			(pending.provenance.sessionId !== outcome.sessionId || pending.provenance.turnId !== outcome.turnId)
+		) {
+			return "none";
+		}
+		if (syncOrder) {
+			if (pending.provenance.timestampMs > outcome.timestampMs) return "none";
+			const pendingIndex = syncOrder.indexByVerificationId.get(
+				verificationOrderKey(pending.provenance.sessionId, pending.provenance.verificationRecordId),
+			);
+			if (
+				pending.provenance.sessionId === outcome.sessionId &&
+				pendingIndex !== undefined &&
+				pendingIndex > syncOrder.currentIndex
+			) {
+				return "none";
+			}
+		}
+	}
+
+	const drafted = authored ? draftAuthoredFromOutcome(outcome, authored.procedure) : draftFromOutcome(outcome);
+	const now = new Date().toISOString();
+
+	if (!existing) {
+		const created: SkillRecord = {
+			skillId,
+			projectId: store.projectId,
+			originSessionId: outcome.sessionId,
+			originTurnId: outcome.turnId,
+			versions: [],
+			pendingProposal: {
+				proposalId: randomUUID(),
+				targetVersion: 1,
+				procedure: drafted.procedure,
+				provenance: drafted.provenance,
+				sourceVerificationId: drafted.sourceVerificationId,
+				draftDigest: drafted.draftDigest,
+				createdAt: now,
+			},
+			declinedProposals: [],
+		};
+		store.skills.push(created);
+		bySkillId.set(skillId, created);
+		return "draft";
+	}
+
+	const active = getActiveSkillVersion(existing);
+	if (
+		active &&
+		sameProcedure(active.procedure, drafted.procedure) &&
+		(authored !== undefined || active.provenance.sourceSha256 === drafted.provenance.sourceSha256)
+	) {
+		return "none";
+	}
+
+	const maxVersion = existing.versions.reduce((max, version) => Math.max(max, version.version), 0);
+	existing.pendingProposal = {
+		proposalId: randomUUID(),
+		...(active ? { baseVersion: active.version } : {}),
+		targetVersion: maxVersion + 1,
+		procedure: drafted.procedure,
+		provenance: drafted.provenance,
+		sourceVerificationId: drafted.sourceVerificationId,
+		draftDigest: drafted.draftDigest,
+		createdAt: now,
+	};
+	return active ? "update" : "draft";
+}
+
 /** Discover existing verified outcomes outside model execution and produce deduplicated project skill drafts. */
 export async function syncProjectSkills(
 	sessionDir: string,
 	cwd: string,
 	assertLease: () => void,
+	authoredDrafts?: ReadonlyMap<string, AuthoredSkillDraftInput>,
+	authoredTurnRefs?: readonly { sessionId: string; turnId: string }[],
 ): Promise<SkillSyncResult> {
 	const store = readProjectSkillStore(sessionDir, cwd);
 	if (!sessionDir || !cwd) {
-		return { store, addedDrafts: 0, addedUpdates: 0, changed: false };
+		return { store, addedDrafts: 0, addedUpdates: 0, changed: false, resolvedAuthoredProposalIds: [] };
 	}
 
 	const outcomes = await readProjectVerifiedOutcomes(sessionDir, cwd);
-	const forgottenKeys = new Set(store.forgottenOutcomeKeys);
+	if (authoredTurnRefs && authoredTurnRefs.length > 0) {
+		const seenTurns = new Set<string>();
+		for (const outcome of outcomes) {
+			seenTurns.add(`${outcome.sessionId}\0${outcome.turnId}`);
+		}
+		for (const ref of authoredTurnRefs) {
+			const turnKey = `${ref.sessionId}\0${ref.turnId}`;
+			if (seenTurns.has(turnKey)) continue;
+			seenTurns.add(turnKey);
+			const recovered = await readVerifiedOutcomeByTurn(sessionDir, cwd, ref.sessionId, ref.turnId, {
+				includeArchived: true,
+			});
+			if (recovered?.approvedSkillProposalId && authoredDrafts?.has(recovered.approvedSkillProposalId)) {
+				outcomes.push(recovered);
+			}
+		}
+	}
+
 	const bySkillId = new Map(store.skills.map((skill) => [skill.skillId, skill]));
+	const indexByVerificationId = new Map<string, number>();
+	for (let index = 0; index < outcomes.length; index++) {
+		const item = outcomes[index]!;
+		const verificationId = item.verificationRecordId || `${item.sessionId}:${item.turnId}`;
+		const orderKey = verificationOrderKey(item.sessionId, verificationId);
+		if (!indexByVerificationId.has(orderKey)) {
+			indexByVerificationId.set(orderKey, index);
+		}
+	}
+
 	let addedDrafts = 0;
 	let addedUpdates = 0;
-
-	for (const outcome of outcomes) {
+	const resolvedAuthoredProposalIds: string[] = [];
+	for (let index = 0; index < outcomes.length; index++) {
+		const outcome = outcomes[index]!;
 		const outcomeKey = `${outcome.sessionId}:${outcome.turnId}`;
 		const sourceVerificationId = outcome.verificationRecordId || outcomeKey;
-		if (forgottenKeys.has(outcomeKey) || forgottenKeys.has(sourceVerificationId)) continue;
-
-		const skillId = deriveSkillId(store.projectId, outcome.sessionId, outcome.turnId);
-		const existing = bySkillId.get(skillId);
-		if (existing?.forgotten) continue;
-		// Preserve an owner edit until review. The latest verification remains in the transcript for the next sync.
-		if (existing?.pendingProposal?.sourceVerificationId.startsWith("edit:")) continue;
-		if (existing && isAlreadyProcessed(existing, sourceVerificationId)) continue;
-
-		const drafted = draftFromOutcome(outcome);
-		const now = new Date().toISOString();
-
-		if (!existing) {
-			const created: SkillRecord = {
-				skillId,
-				projectId: store.projectId,
-				originSessionId: outcome.sessionId,
-				originTurnId: outcome.turnId,
-				versions: [],
-				pendingProposal: {
-					proposalId: randomUUID(),
-					targetVersion: 1,
-					procedure: drafted.procedure,
-					provenance: drafted.provenance,
-					sourceVerificationId: drafted.sourceVerificationId,
-					draftDigest: drafted.draftDigest,
-					createdAt: now,
-				},
-				declinedProposals: [],
-			};
-			store.skills.push(created);
-			bySkillId.set(skillId, created);
-			addedDrafts++;
-			continue;
-		}
-
-		const active = getActiveSkillVersion(existing);
-		if (
-			active &&
-			active.provenance.sourceSha256 === drafted.provenance.sourceSha256 &&
-			sameProcedure(active.procedure, drafted.procedure)
-		) {
-			continue;
-		}
-
-		const maxVersion = existing.versions.reduce((max, version) => Math.max(max, version.version), 0);
-		existing.pendingProposal = {
-			proposalId: randomUUID(),
-			...(active ? { baseVersion: active.version } : {}),
-			targetVersion: maxVersion + 1,
-			procedure: drafted.procedure,
-			provenance: drafted.provenance,
-			sourceVerificationId: drafted.sourceVerificationId,
-			draftDigest: drafted.draftDigest,
-			createdAt: now,
-		};
-		if (active) addedUpdates++;
-		else addedDrafts++;
+		const proposalId = outcome.approvedSkillProposalId;
+		const authored = proposalId
+			? authoredDrafts?.get(proposalId)
+			: (authoredDrafts?.get(outcomeKey) ?? authoredDrafts?.get(sourceVerificationId));
+		if (proposalId && !authored) continue;
+		const result = applyOutcomeToStore(store, outcome, bySkillId, authored, {
+			currentIndex: index,
+			indexByVerificationId,
+		});
+		if (result === "draft") addedDrafts++;
+		else if (result === "update") addedUpdates++;
+		if (proposalId && result !== "deferred") resolvedAuthoredProposalIds.push(proposalId);
 	}
 
 	const changed = addedDrafts > 0 || addedUpdates > 0;
 	if (changed) {
 		writeProjectSkillStore(sessionDir, store, assertLease);
 	}
-	return { store, addedDrafts, addedUpdates, changed };
+	return { store, addedDrafts, addedUpdates, changed, resolvedAuthoredProposalIds };
+}
+
+/** Apply one model-authored skill draft or update proposal for a verified outcome and persist atomically. */
+export function applyAuthoredSkillDraft(
+	sessionDir: string,
+	cwd: string,
+	outcome: VerifiedOutcome,
+	authored: AuthoredSkillDraftInput,
+	assertLease: () => void,
+): ProjectSkillStore {
+	assertLease();
+	const store = readProjectSkillStore(sessionDir, cwd);
+	if (!sessionDir || !cwd) return store;
+	if (outcome.projectId !== store.projectId) {
+		throw new Error("Verified outcome belongs to another project.");
+	}
+	const bySkillId = new Map(store.skills.map((skill) => [skill.skillId, skill]));
+	const result = applyOutcomeToStore(store, outcome, bySkillId, authored);
+	if (result === "draft" || result === "update") {
+		writeProjectSkillStore(sessionDir, store, assertLease);
+	}
+	return store;
 }
 
 /** Return the active approved skill version for a non-forgotten skill, if any. */
@@ -708,6 +885,7 @@ export function isOutcomeForgotten(
 	verificationRecordId?: string,
 ): boolean {
 	if (store.forgottenOutcomeKeys.includes(`${sessionId}:${turnId}`)) return true;
+	// Older skill stores also recorded bare verification IDs.
 	return verificationRecordId !== undefined && store.forgottenOutcomeKeys.includes(verificationRecordId);
 }
 
@@ -775,7 +953,8 @@ export function declineSkillProposal(
 	return store;
 }
 
-function sanitizeProcedure(procedure: SkillProcedure): SkillProcedure {
+/** Sanitize, redact, and bound a skill procedure's fields for safe local storage and rendering. */
+export function sanitizeSkillProcedure(procedure: SkillProcedure): SkillProcedure {
 	const title = truncateText(sanitizeSkillText(procedure.title), MAX_TITLE_CHARS) || "Untitled skill";
 	const trigger = truncateText(sanitizeSkillText(procedure.trigger), MAX_TRIGGER_CHARS) || title;
 	const prerequisites = procedure.prerequisites
@@ -795,6 +974,32 @@ function sanitizeProcedure(procedure: SkillProcedure): SkillProcedure {
 		steps: steps.length > 0 ? steps : ["Apply the verified procedure."],
 		verification,
 	};
+}
+
+/** Summarize non-forgotten project skills into sanitized metadata for post-turn model review. */
+export function summarizeSkillsForReview(
+	store: ProjectSkillStore,
+	include?: (skill: SkillRecord, active: SkillVersion | undefined) => boolean,
+): SkillSummaryForReview[] {
+	const summaries: SkillSummaryForReview[] = [];
+	for (const skill of store.skills) {
+		if (skill.forgotten) continue;
+		const active = getActiveSkillVersion(skill);
+		if (include && !include(skill, active)) continue;
+		const pending = skill.pendingProposal;
+		const latest = skill.versions.at(-1);
+		const selected = active ?? pending ?? latest;
+		if (!selected) continue;
+		const status: SkillSummaryForReview["status"] = active ? "approved" : pending ? "pending" : "disabled";
+		summaries.push({
+			skillId: skill.skillId,
+			status,
+			title: sanitizeSkillText(selected.procedure.title),
+			trigger: sanitizeSkillText(selected.procedure.trigger),
+			steps: selected.procedure.steps.map((step) => sanitizeSkillText(step)),
+		});
+	}
+	return summaries;
 }
 
 /** Propose an updated procedure for an existing skill while leaving any approved version active until reviewed. */
@@ -821,7 +1026,7 @@ export function proposeSkillUpdate(
 	if (!provenance) {
 		throw new Error("Skill provenance is missing.");
 	}
-	const sanitized = sanitizeProcedure(procedure);
+	const sanitized = sanitizeSkillProcedure(procedure);
 	const draftDigest = computeDraftDigest(sanitized, provenance);
 	if (active && sameProcedure(active.procedure, sanitized)) {
 		throw new Error("Proposed procedure matches the currently approved version.");
@@ -955,45 +1160,33 @@ export async function forgetOutcome(
 	const matchingSkill = store.skills.find(
 		(candidate) => candidate.originSessionId === sessionId && candidate.originTurnId === turnId,
 	);
+	const fromOutcome = ({ provenance }: { provenance: SkillProvenance }) =>
+		provenance.sessionId === sessionId && provenance.turnId === turnId;
+	const updatedSkills = store.skills.filter(
+		(skill) =>
+			skill !== matchingSkill &&
+			(skill.versions.some(fromOutcome) ||
+				(skill.pendingProposal && fromOutcome(skill.pendingProposal)) ||
+				skill.declinedProposals.some(fromOutcome)),
+	);
 	const verified = await readVerifiedOutcomeByTurn(sessionDir, cwd, sessionId, turnId);
 	const alreadyForgotten = store.forgottenOutcomeKeys.includes(outcomeKey);
-	if (!alreadyForgotten && !matchingSkill && !verified) {
+	if (!alreadyForgotten && !matchingSkill && !verified && updatedSkills.length === 0) {
 		throw new Error("No verified outcome found for that turn in this project.");
 	}
 
-	const keysToAdd = new Set<string>([outcomeKey]);
-	if (verified?.verificationRecordId) {
-		keysToAdd.add(verified.verificationRecordId);
-	}
-	if (matchingSkill) {
-		for (const version of matchingSkill.versions) {
-			if (!version.sourceVerificationId.startsWith("edit:")) keysToAdd.add(version.sourceVerificationId);
-			keysToAdd.add(version.provenance.verificationRecordId);
-		}
-		if (matchingSkill.pendingProposal) {
-			if (!matchingSkill.pendingProposal.sourceVerificationId.startsWith("edit:")) {
-				keysToAdd.add(matchingSkill.pendingProposal.sourceVerificationId);
-			}
-			keysToAdd.add(matchingSkill.pendingProposal.provenance.verificationRecordId);
-		}
-		for (const declined of matchingSkill.declinedProposals) {
-			if (!declined.sourceVerificationId.startsWith("edit:")) keysToAdd.add(declined.sourceVerificationId);
-			keysToAdd.add(declined.provenance.verificationRecordId);
-		}
-	}
+	let changed = !alreadyForgotten;
+	if (changed) store.forgottenOutcomeKeys.push(outcomeKey);
 
-	const existingKeys = new Set(store.forgottenOutcomeKeys);
-	let changed = false;
-	for (const key of keysToAdd) {
-		if (!existingKeys.has(key)) {
-			store.forgottenOutcomeKeys.push(key);
-			existingKeys.add(key);
-			changed = true;
-		}
-	}
+	const matchingSkillHasOtherProvenance =
+		matchingSkill !== undefined &&
+		(matchingSkill.versions.some((version) => !fromOutcome(version)) ||
+			(matchingSkill.pendingProposal !== undefined && !fromOutcome(matchingSkill.pendingProposal)) ||
+			matchingSkill.declinedProposals.some((declined) => !fromOutcome(declined)));
 
 	if (
 		matchingSkill &&
+		!matchingSkillHasOtherProvenance &&
 		(!matchingSkill.forgotten ||
 			matchingSkill.activeVersion !== undefined ||
 			matchingSkill.versions.length > 0 ||
@@ -1002,6 +1195,35 @@ export async function forgetOutcome(
 			matchingSkill.verifiedPrerequisites !== undefined)
 	) {
 		clearSkillForForget(matchingSkill, new Date().toISOString());
+		changed = true;
+	}
+
+	const skillsToPrune =
+		matchingSkill &&
+		matchingSkillHasOtherProvenance &&
+		(matchingSkill.versions.some(fromOutcome) ||
+			(matchingSkill.pendingProposal !== undefined && fromOutcome(matchingSkill.pendingProposal)) ||
+			matchingSkill.declinedProposals.some(fromOutcome))
+			? [matchingSkill, ...updatedSkills]
+			: updatedSkills;
+
+	for (const skill of skillsToPrune) {
+		skill.versions = skill.versions.filter((version) => !fromOutcome(version));
+		if (!skill.versions.some((version) => version.version === skill.activeVersion)) {
+			skill.activeVersion = undefined;
+		}
+		if (!skill.versions.some((version) => version.version === skill.verifiedPrerequisites?.version)) {
+			skill.verifiedPrerequisites = undefined;
+		}
+		if (skill.pendingProposal && fromOutcome(skill.pendingProposal)) {
+			skill.pendingProposal = undefined;
+		} else if (
+			skill.pendingProposal &&
+			!skill.versions.some((v) => v.version === skill.pendingProposal?.baseVersion)
+		) {
+			skill.pendingProposal.baseVersion = undefined;
+		}
+		skill.declinedProposals = skill.declinedProposals.filter((declined) => !fromOutcome(declined));
 		changed = true;
 	}
 
@@ -1154,7 +1376,7 @@ export function parseEditableProcedure(
 
 	return {
 		ok: true,
-		procedure: sanitizeProcedure({
+		procedure: sanitizeSkillProcedure({
 			title,
 			trigger,
 			prerequisites,

@@ -67,9 +67,10 @@ Set RADEON_API_KEY before launching to list AMD Radeon Token Factory models.
 /permissions changes file access for the active session.
 /jobs reviews reports and runs priority questions in the background on Linux.
 /recall-source <session-id> <turn-id> opens the evidence for a recalled outcome.
-/verify-outcome records a verified outcome and evidence for the latest saved turn.
+/review-outcome asks the active model to propose an outcome and skill draft for the latest saved turn.
+/verify-outcome reviews a staged outcome proposal or records one manually for the latest saved turn.
 /skills inspects, reviews, edits, disables, reverts, and forgets project skills.
---no-learning disables outcome recall, skill drafting, and approved skill reuse.
+--no-learning disables outcome recall, automatic review, skill drafting, and approved skill reuse.
 /resume opens project history. /new starts a session, /name renames it,
 /session shows its details, and /archive removes it from history.
 /quit exits.
@@ -263,6 +264,7 @@ export async function startOpenFrost(args: string[]): Promise<void> {
 				"session",
 				"quit",
 				"recall-source",
+				"review-outcome",
 				"skills",
 				"verify-outcome",
 			]),
