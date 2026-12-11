@@ -110,7 +110,7 @@ await withScenario("permissions", spawn, entry, async ({ root, home, launch, wri
 	writeModels(provider.modelsConfig, privateHome);
 
 	const state = launch("permission picker", project);
-	await watch(state, "OpenFrost ready", 4000);
+	await watch(state, "OpenFrost ready");
 
 	async function cancelPicker(terminal = state, label = "Composer regains focus") {
 		const offset = terminal.raw.length;
@@ -197,7 +197,7 @@ await withScenario("permissions", spawn, entry, async ({ root, home, launch, wri
 	await quit(state);
 
 	const resumed = launch("resumed permissions", project, ["--session", id]);
-	await watch(resumed, "Last turn: saved", 4000);
+	await watch(resumed, "Last turn: saved");
 	await send(resumed, "/permissions");
 	await watch(resumed, "Chat only (current)");
 	await cancelPicker(resumed, "Resumed composer regains focus");
@@ -205,7 +205,7 @@ await withScenario("permissions", spawn, entry, async ({ root, home, launch, wri
 	await quit(resumed);
 
 	const switched = launch("fresh provider consent", project, ["--session", id, "--model", "other/fixture-model"]);
-	await watch(switched, "Last turn: saved", 4000);
+	await watch(switched, "Last turn: saved");
 	const beforeDecline = provider.requests.length;
 	await send(switched, "chat only");
 	await watch(switched, "Share session history?");
@@ -253,7 +253,7 @@ await withScenario("permissions", spawn, entry, async ({ root, home, launch, wri
 
 	const priorSessions = new Set(projectSessions(home, project));
 	const crash = launch("tool crash", project);
-	await watch(crash, "OpenFrost ready", 4000);
+	await watch(crash, "OpenFrost ready");
 	await choose("Chat only", "\x1b[B\x1b[B", "Workspace write", crash);
 	await send(crash, "crash write");
 	let crashSessionFile;
@@ -283,7 +283,7 @@ await withScenario("permissions", spawn, entry, async ({ root, home, launch, wri
 
 	const requestsBeforeReopen = provider.requests.length;
 	const reopened = launch("crash reopened", project, ["--session", crashHeader.id]);
-	await watch(reopened, "Last turn: interrupted", 4000);
+	await watch(reopened, "Last turn: interrupted");
 	assert.equal(readFileSync(crashTarget, "utf8"), crashContent);
 	assert(hasWriteToolResult(crashSessionFile, "crash-boundary.txt"));
 	assert.equal(provider.requests.length, requestsBeforeReopen, "Reopen must send zero requests");
@@ -291,7 +291,7 @@ await withScenario("permissions", spawn, entry, async ({ root, home, launch, wri
 	assert.equal(provider.requests.length, requestsBeforeReopen, "Quitting reopened interrupted session sends zero requests");
 
 	const priv = launch("private data path", privateProject, [], undefined, { homeDir: privateHome });
-	await watch(priv, "OpenFrost ready", 4000);
+	await watch(priv, "OpenFrost ready");
 	await choose("Chat only", "\x1b[B\x1b[B", "Workspace write", priv);
 	await ask("read private data", "ACCESS_DENIED", priv);
 	assert(
