@@ -26,7 +26,7 @@ OpenFrost supports Linux x86_64 in an interactive PTY or tmux with Node 26.13.1.
 Quit any running OpenFrost sessions before upgrading.
 
 ```bash
-npm install -g --ignore-scripts https://github.com/ParasRana1729/openfrost/releases/latest/download/openfrost-preview.tgz
+npm install -g --ignore-scripts --allow-remote=root https://github.com/ParasRana1729/openfrost/releases/latest/download/openfrost-preview.tgz
 openfrost-preview --version
 ```
 

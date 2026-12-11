@@ -10,7 +10,7 @@ Quit any running OpenFrost sessions before installing. If you use a custom
 npm prefix, use it again when switching versions.
 
 ```bash
-npm install -g --ignore-scripts https://github.com/ParasRana1729/openfrost/releases/latest/download/openfrost-preview.tgz
+npm install -g --ignore-scripts --allow-remote=root https://github.com/ParasRana1729/openfrost/releases/latest/download/openfrost-preview.tgz
 openfrost-preview --version
 ```
 
