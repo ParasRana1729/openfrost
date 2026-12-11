@@ -170,16 +170,18 @@ Interactive messages always go straight to the active model without being
 intercepted in the composer. After a saved turn settles (for example after
 project tool checks, a multi-turn resolution report, or periodic turn and tool
 intervals), OpenFrost can run a bounded, credential-redacted background review
-with the active model when the turn's endpoint and any recalled or skill
-evidence match current consent. If a concrete verified resolution is found,
+with the active model when the turn's endpoint and any protected history
+match current consent. The review uses the model-visible transcript and can
+include active skills already shared with that endpoint in this session. If a concrete verified resolution is found,
 OpenFrost stages a proposal locally (never auto-saving it) and shows
 `1 outcome draft (/verify-outcome)` in the status bar. Sending a new message,
 switching or closing the session, or running `/verify-outcome` or
 `/review-outcome` cancels any in-flight background review.
 
 Run `/review-outcome` on demand to ask the active model to review the latest
-saved turn and open the staged proposal immediately (confirming first if the
-model endpoint changed or the session includes unapproved protected history).
+saved turn and open the staged proposal immediately. OpenFrost asks before
+sharing with a changed endpoint, sending unapproved protected history, or
+including project skill summaries.
 Run `/verify-outcome` (or open `/skills`, which lists eligible pending outcome
 proposals at the top) to inspect the staged outcome, redacted evidence, and any
 model-authored skill draft or update. Choose **Save verified outcome locally**,

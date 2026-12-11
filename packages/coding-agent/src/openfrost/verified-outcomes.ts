@@ -38,6 +38,7 @@ export interface VerifiedOutcome {
 	turnId: string;
 	answerId: string;
 	verificationRecordId?: string;
+	approvedSkillProposalId?: string;
 	text: string;
 	promptText: string;
 	answerText: string;
@@ -51,6 +52,7 @@ export interface VerifiedOutcomeV2Data {
 	turnId: string;
 	answerId: string;
 	turnEndId: string;
+	approvedSkillProposalId?: string;
 	text: string;
 	source: VerifiedOutcomeSource;
 }
@@ -117,6 +119,7 @@ interface RawOutcomeV2Entry {
 	turnId: string;
 	answerId: string;
 	turnEndId: string;
+	approvedSkillProposalId?: string;
 	text: string;
 	source: VerifiedOutcomeSource;
 }
@@ -414,6 +417,7 @@ export function recordVerifiedOutcomeV2(options: {
 	outcomeText: string;
 	evidenceText: string;
 	evidenceOrigin?: "user-report" | "model-review";
+	approvedSkillProposalId?: string;
 	assertLease: () => void;
 	isStorageFailed: () => boolean;
 	isForgotten?: (sessionId: string, turnId: string) => boolean;
@@ -472,6 +476,7 @@ export function recordVerifiedOutcomeV2(options: {
 		turnId: candidate.turnId,
 		answerId: candidate.answerId,
 		turnEndId: candidate.turnEndId,
+		...(options.approvedSkillProposalId ? { approvedSkillProposalId: options.approvedSkillProposalId } : {}),
 		text: outcomeValidation.text,
 		source: {
 			label:
@@ -648,6 +653,9 @@ export function extractVerifiedOutcomes(
 				turnId: data.turnId,
 				answerId: data.answerId,
 				turnEndId: data.turnEndId,
+				...(typeof data.approvedSkillProposalId === "string" && RECORD_ID_RE.test(data.approvedSkillProposalId)
+					? { approvedSkillProposalId: data.approvedSkillProposalId }
+					: {}),
 				text: data.text,
 				source,
 			});
@@ -751,6 +759,7 @@ export function extractVerifiedOutcomes(
 			turnId: raw.turnId,
 			answerId: raw.answerId,
 			verificationRecordId: raw.id,
+			...(raw.approvedSkillProposalId ? { approvedSkillProposalId: raw.approvedSkillProposalId } : {}),
 			text: raw.text,
 			promptText: userTurn.text,
 			answerText: answer.text,

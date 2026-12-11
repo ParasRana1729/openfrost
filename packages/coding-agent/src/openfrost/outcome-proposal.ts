@@ -278,7 +278,12 @@ function writeOutcomeProposalStore(
 	}
 
 	const tmpPath = `${target}.${randomUUID()}.tmp`;
-	const serialized = `${JSON.stringify(store, null, 2)}\n`;
+	let serialized = `${JSON.stringify(store, null, 2)}\n`;
+	if (Buffer.byteLength(serialized, "utf8") > MAX_STORE_BYTES) {
+		// Reviewed turn keys already record dismissals. Reclaim the full payloads before rejecting a write.
+		store.proposals = store.proposals.filter((proposal) => proposal.status !== "dismissed");
+		serialized = `${JSON.stringify(store, null, 2)}\n`;
+	}
 	if (Buffer.byteLength(serialized, "utf8") > MAX_STORE_BYTES) {
 		throw new Error("OpenFrost outcome proposal store exceeds maximum allowed size.");
 	}
@@ -569,12 +574,12 @@ export function listPendingOutcomeProposals(
 	);
 }
 
-/** Build a map of `${sessionId}:${turnId}` to authored skill draft for proposals awaiting skill sync. */
+/** Collect drafts by proposal ID. The verified transcript determines which of these were approved. */
 export function getPendingAuthoredDraftsMap(store: ProjectOutcomeProposalStore): Map<string, ProposedSkillDraft> {
 	const drafts = new Map<string, ProposedSkillDraft>();
 	for (const proposal of store.proposals) {
-		if (proposal.status === "saved-awaiting-skill-sync" && proposal.skill) {
-			drafts.set(`${proposal.sessionId}:${proposal.turnId}`, proposal.skill);
+		if (proposal.status !== "dismissed" && proposal.skill) {
+			drafts.set(proposal.proposalId, proposal.skill);
 		}
 	}
 	return drafts;

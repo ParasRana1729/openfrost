@@ -54,12 +54,14 @@ import {
 } from "./skills.ts";
 import {
 	APPLIED_SKILL_TYPE,
+	approvedHistoryIds,
 	CONSENT_REQUIRED_MESSAGE,
 	LEASE_LOST_MESSAGE,
 	LOCAL_RECALL_NOTICE,
 	LOCAL_SKILL_NOTICE,
 	lastTurnState,
 	RECALLED_OUTCOME_TYPE,
+	recipientFor,
 	STORAGE_FAILED_MESSAGE,
 	TurnLifecycle,
 } from "./turn-lifecycle.ts";
@@ -587,12 +589,12 @@ export function registerExperience(
 	const learningEnabled = options?.learningEnabled ?? true;
 	const lifecycle = new TurnLifecycle(session, assertLease);
 	let turnUi: ExtensionUIContext | undefined;
-	let backgroundReview: { controller: AbortController; promise: Promise<void> } | undefined;
+	let backgroundReview: AbortController | undefined;
 	let manualReviewController: AbortController | undefined;
 
 	function abortBackgroundReview(): void {
 		if (!backgroundReview) return;
-		backgroundReview.controller.abort();
+		backgroundReview.abort();
 		backgroundReview = undefined;
 	}
 
@@ -645,11 +647,14 @@ export function registerExperience(
 	async function syncSkillsWithPendingProposals(sessionDir: string, cwd: string): Promise<ProjectSkillStore> {
 		const proposalStore = readOutcomeProposalStore(sessionDir, cwd);
 		const authoredDrafts = getPendingAuthoredDraftsMap(proposalStore);
-		const { store } = await syncProjectSkills(sessionDir, cwd, assertLease, authoredDrafts);
-		for (const proposal of proposalStore.proposals) {
-			if (proposal.status === "saved-awaiting-skill-sync") {
-				clearSyncedOutcomeProposal(sessionDir, cwd, proposal.proposalId, assertLease);
-			}
+		const { store, resolvedAuthoredProposalIds } = await syncProjectSkills(
+			sessionDir,
+			cwd,
+			assertLease,
+			authoredDrafts,
+		);
+		for (const proposalId of resolvedAuthoredProposalIds) {
+			clearSyncedOutcomeProposal(sessionDir, cwd, proposalId, assertLease);
 		}
 		return store;
 	}
@@ -667,8 +672,38 @@ export function registerExperience(
 	): Promise<boolean> {
 		const sessionDir = session.getSessionDir();
 		let latestStore: ProjectSkillStore | undefined;
+		let approvedSkillProposalId: string | undefined;
 		try {
-			if (sessionDir) latestStore = readProjectSkillStore(sessionDir, ctx.cwd);
+			if (sessionDir) {
+				latestStore = readProjectSkillStore(sessionDir, ctx.cwd);
+				const proposal = saveOptions?.proposal;
+				if (proposal?.skill) {
+					approvedSkillProposalId = proposal.proposalId;
+					if (saveOptions?.proposalEdited) {
+						const restaged = stageOutcomeProposal(
+							sessionDir,
+							ctx.cwd,
+							{
+								sessionId: candidate.sessionId,
+								turnId: candidate.turnId,
+								answerId: candidate.answerId,
+								turnEndId: candidate.turnEndId,
+								outcomeText,
+								evidenceText,
+								skill: proposal.skill,
+								triggerReason: "manual",
+							},
+							assertLease,
+						);
+						approvedSkillProposalId = getPendingOutcomeProposal(
+							restaged,
+							candidate.sessionId,
+							candidate.turnId,
+						)?.proposalId;
+						if (!approvedSkillProposalId) throw new Error("Unable to stage the edited skill draft.");
+					}
+				}
+			}
 		} catch (error) {
 			ctx.ui.notify(error instanceof Error ? error.message : STORAGE_FAILED_MESSAGE, "error");
 			return false;
@@ -681,6 +716,7 @@ export function registerExperience(
 			outcomeText,
 			evidenceText,
 			evidenceOrigin: saveOptions?.evidenceOrigin,
+			approvedSkillProposalId,
 			assertLease,
 			isStorageFailed: () => lifecycle.isStorageFailed(),
 			isForgotten: (sid, tid) => latestStore !== undefined && isOutcomeForgotten(latestStore, sid, tid),
@@ -699,31 +735,9 @@ export function registerExperience(
 				return false;
 			case "saved": {
 				if (sessionDir) {
-					const proposal = saveOptions?.proposal;
 					try {
-						if (proposal?.skill) {
-							let proposalId = proposal.proposalId;
-							if (saveOptions?.proposalEdited) {
-								const restaged = stageOutcomeProposal(
-									sessionDir,
-									ctx.cwd,
-									{
-										sessionId: candidate.sessionId,
-										turnId: candidate.turnId,
-										answerId: candidate.answerId,
-										turnEndId: candidate.turnEndId,
-										outcomeText,
-										evidenceText,
-										skill: proposal.skill,
-										triggerReason: "manual",
-									},
-									assertLease,
-								);
-								proposalId =
-									getPendingOutcomeProposal(restaged, candidate.sessionId, candidate.turnId)?.proposalId ??
-									proposalId;
-							}
-							markProposalSavedAwaitingSkillSync(sessionDir, ctx.cwd, proposalId, assertLease);
+						if (approvedSkillProposalId) {
+							markProposalSavedAwaitingSkillSync(sessionDir, ctx.cwd, approvedSkillProposalId, assertLease);
 						} else {
 							const currentProposals = readOutcomeProposalStore(sessionDir, ctx.cwd);
 							const existingPending = getPendingOutcomeProposal(
@@ -731,20 +745,11 @@ export function registerExperience(
 								candidate.sessionId,
 								candidate.turnId,
 							);
-							const idToClear = proposal?.proposalId ?? existingPending?.proposalId;
+							const idToClear = saveOptions?.proposal?.proposalId ?? existingPending?.proposalId;
 							if (idToClear) {
 								clearSyncedOutcomeProposal(sessionDir, ctx.cwd, idToClear, assertLease);
 							}
 						}
-					} catch {
-						updateOutcomeStatusSafe(ctx.ui, sessionDir, ctx.cwd, latestStore);
-						ctx.ui.notify(
-							"Verified outcome saved locally. Skill drafting failed and can be retried through /skills or relaunch.",
-							"warning",
-						);
-						return true;
-					}
-					try {
 						const store = await syncSkillsWithPendingProposals(sessionDir, ctx.cwd);
 						updateSkillStatus(ctx.ui, store);
 						updateOutcomeStatusSafe(ctx.ui, sessionDir, ctx.cwd, store);
@@ -921,15 +926,32 @@ export function registerExperience(
 		}
 
 		const candidate = eligibility.candidate;
-		const existingSkills = summarizeSkillsForReview(skillStore);
+		const approved = approvedHistoryIds(branch, recipientFor(model));
+		const sharedSkills = new Set(
+			session
+				.buildSessionProjection()
+				.entries.flatMap(({ sourceEntry, messages }) =>
+					approved.has(sourceEntry.id)
+						? messages.flatMap((message) =>
+								message.role === "custom" && message.customType === APPLIED_SKILL_TYPE ? [message.details] : [],
+							)
+						: [],
+				),
+		);
+		const existingSkills = summarizeSkillsForReview(
+			skillStore,
+			(skill, active) => active !== undefined && sharedSkills.has(formatAppliedSkill(skill, active)),
+		);
 		const cwd = ctx.cwd;
 		const ui = ctx.ui;
 		const triggerReason = trigger.reason;
 
 		abortBackgroundReview();
 		const controller = new AbortController();
-		const promise = (async () => {
+		backgroundReview = controller;
+		void (async () => {
 			try {
+				assertLease();
 				const result = await reviewSessionOutcome({
 					branch,
 					model,
@@ -937,7 +959,7 @@ export function registerExperience(
 					existingSkills,
 					signal: controller.signal,
 				});
-				if (controller.signal.aborted) return;
+				if (controller.signal.aborted || result.kind === "unavailable") return;
 				if (session.getSessionId() !== sessionId) return;
 				if (lifecycle.isStorageFailed()) return;
 				assertLease();
@@ -979,12 +1001,11 @@ export function registerExperience(
 			} catch {
 				// Background review is best-effort and must never surface unhandled failures.
 			} finally {
-				if (backgroundReview?.controller === controller) {
+				if (backgroundReview === controller) {
 					backgroundReview = undefined;
 				}
 			}
 		})();
-		backgroundReview = { controller, promise };
 	}
 
 	pi.on("session_start", async (_event, ctx) => {
@@ -1347,7 +1368,8 @@ export function registerExperience(
 			const { candidate } = initialEligibility;
 
 			const branch = session.getBranch();
-			const allowedAutomatically = canRunAutomaticPostTurnReview(branch, model, (type, details) =>
+			const existingSkills = summarizeSkillsForReview(skillStore);
+			const historyApproved = canRunAutomaticPostTurnReview(branch, model, (type, details) =>
 				canReplayLearnedEvidence(skillStore, type, details),
 			);
 
@@ -1356,22 +1378,34 @@ export function registerExperience(
 			manualReviewController = controller;
 			lifecycle.setVerifying(true);
 			try {
-				if (!allowedAutomatically) {
+				if (!historyApproved || existingSkills.length > 0) {
 					const target = formatModelTarget(model);
+					const scope =
+						existingSkills.length > 0
+							? "recent session history and project skill summaries"
+							: "recent session history";
 					const confirmed = await ctx.ui.confirm(
 						"Share session history?",
-						`Reviewing the latest turn will send recent session history to ${target}. Continue?`,
+						`Reviewing the latest turn will send ${scope} to ${target}. Continue?`,
 					);
 					if (!confirmed || controller.signal.aborted) return;
 				}
+				assertLease();
 				const result = await reviewSessionOutcome({
 					branch,
 					model,
 					modelRegistry,
-					existingSkills: summarizeSkillsForReview(skillStore),
+					existingSkills,
 					signal: controller.signal,
 				});
 				if (controller.signal.aborted) return;
+				if (result.kind === "unavailable") {
+					ctx.ui.notify(
+						"Outcome review did not complete. Check the provider and retry /review-outcome.",
+						"warning",
+					);
+					return;
+				}
 				try {
 					assertLease();
 				} catch (error) {

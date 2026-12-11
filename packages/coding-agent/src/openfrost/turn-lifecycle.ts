@@ -105,7 +105,7 @@ function isLearnedEvidence(type: string): type is LearnedEvidenceType {
 	return type === RECALLED_OUTCOME_TYPE || type === APPLIED_SKILL_TYPE;
 }
 
-function protectedHistoryIds(
+export function protectedHistoryIds(
 	entries: ProjectedSessionEntry[],
 	canReplayEvidence: CanReplayEvidence | undefined,
 	approvedNewEvidence?: string,
@@ -130,7 +130,7 @@ function protectedHistoryIds(
 		.map(({ sourceEntry }) => sourceEntry.id);
 }
 
-function fileToolTurns(branch: SessionEntry[]): Map<string, string | undefined> {
+export function fileToolTurns(branch: SessionEntry[]): Map<string, string | undefined> {
 	const turns = new Map<string, string | undefined>();
 	let turnId: string | undefined;
 	let recipient: string | undefined;
@@ -153,6 +153,27 @@ function fileToolTurns(branch: SessionEntry[]): Map<string, string | undefined> 
 		}
 	}
 	return turns;
+}
+
+export function approvedHistoryIds(
+	branch: SessionEntry[],
+	recipient: string,
+	toolTurns?: ReadonlyMap<string, string | undefined>,
+): Set<string> {
+	const approved = new Set<string>();
+	if (toolTurns) {
+		for (const [id, originalRecipient] of toolTurns) {
+			if (originalRecipient === recipient) approved.add(id);
+		}
+	}
+	for (const entry of branch) {
+		if (entry.type !== "custom" || entry.customType !== TURN_START_TYPE) continue;
+		const start = parseTurnStartApproval(entry.data);
+		if (!start || start.recipient !== recipient) continue;
+		if (start.hasSource && start.turnId) approved.add(start.turnId);
+		for (const id of start.approvedSourceTurns) approved.add(id);
+	}
+	return approved;
 }
 
 /** Derive the latest user turn ID and its durable outcome status from the current branch. */
@@ -236,21 +257,16 @@ export class TurnLifecycle {
 		const recalled = new Set<string>();
 		const applied = new Set<string>();
 		const historyIds = new Set(protectedHistoryIds(this.session.buildSessionProjection().entries, canReplayEvidence));
-		const previouslyApproved = new Set<string>();
-		for (const [id, originalRecipient] of fileToolTurns(branch)) {
+		const toolTurns = fileToolTurns(branch);
+		const previouslyApproved = approvedHistoryIds(branch, recipient, toolTurns);
+		for (const id of toolTurns.keys()) {
 			historyIds.add(id);
-			if (originalRecipient === recipient) previouslyApproved.add(id);
 		}
 		for (const entry of branch) {
 			if (entry.type === "custom_message" && historyIds.has(entry.id) && typeof entry.details === "string") {
 				if (entry.customType === RECALLED_OUTCOME_TYPE) recalled.add(entry.details);
 				if (entry.customType === APPLIED_SKILL_TYPE) applied.add(entry.details);
 			}
-			if (entry.type !== "custom" || entry.customType !== TURN_START_TYPE) continue;
-			const start = parseTurnStartApproval(entry.data);
-			if (!start || start.recipient !== recipient) continue;
-			if (start.hasSource && start.turnId) previouslyApproved.add(start.turnId);
-			for (const id of start.approvedSourceTurns) previouslyApproved.add(id);
 		}
 		const history = [...historyIds];
 		const newlyApproved = history.filter((id) => !previouslyApproved.has(id));

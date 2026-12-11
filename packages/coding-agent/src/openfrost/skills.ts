@@ -134,6 +134,7 @@ export interface SkillSyncResult {
 	addedDrafts: number;
 	addedUpdates: number;
 	changed: boolean;
+	resolvedAuthoredProposalIds: string[];
 }
 
 export interface SkillDiffLine {
@@ -174,8 +175,8 @@ export function redactCredentials(text: string): string {
 		.replace(/\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]+/giu, "$1 <redacted>")
 		.replace(/\bsk-[A-Za-z0-9_-]{12,}/gu, "<redacted>")
 		.replace(
-			/(\b(?:api[-_]?key|secret|token|password|passwd|credential|authorization)\b\s*[:=]\s*)(["']?)([^\s"']+?)(?=[.,;:!?)]*(?:\s|$)|["'])/giu,
-			"$1$2<redacted>",
+			/(\b(?:api[-_]?key|secret|token|password|passwd|credential|authorization)\b["']?\s*[:=]\s*)(?:(["'])(?:\\[\s\S]|(?!\2)[^\\\r\n])*\2|([^\s"']+?)(?=[.,;:!?)}\]]*(?:\s|$)|["']))/giu,
+			(_match, prefix: string, quote: string = "") => `${prefix}${quote}<redacted>${quote}`,
 		);
 }
 
@@ -667,7 +668,7 @@ function applyOutcomeToStore(
 	bySkillId: Map<string, SkillRecord>,
 	authored?: AuthoredSkillDraftInput,
 	syncOrder?: { currentIndex: number; indexByVerificationId: ReadonlyMap<string, number> },
-): "none" | "draft" | "update" {
+): "none" | "draft" | "update" | "deferred" {
 	if (isOutcomeForgotten(store, outcome.sessionId, outcome.turnId, outcome.verificationRecordId)) {
 		return "none";
 	}
@@ -687,8 +688,8 @@ function applyOutcomeToStore(
 
 	if (existing?.pendingProposal) {
 		const pending = existing.pendingProposal;
-		// Preserve an owner edit until review. The latest verification remains in the transcript for the next sync.
-		if (pending.sourceVerificationId.startsWith("edit:")) return "none";
+		// Keep a pending procedure available for review before applying another approved draft to that skill.
+		if (pending.sourceVerificationId.startsWith("edit:") || outcome.approvedSkillProposalId) return "deferred";
 		if (
 			!targetRecord &&
 			(pending.provenance.sessionId !== outcome.sessionId || pending.provenance.turnId !== outcome.turnId)
@@ -766,7 +767,7 @@ export async function syncProjectSkills(
 ): Promise<SkillSyncResult> {
 	const store = readProjectSkillStore(sessionDir, cwd);
 	if (!sessionDir || !cwd) {
-		return { store, addedDrafts: 0, addedUpdates: 0, changed: false };
+		return { store, addedDrafts: 0, addedUpdates: 0, changed: false, resolvedAuthoredProposalIds: [] };
 	}
 
 	const outcomes = await readProjectVerifiedOutcomes(sessionDir, cwd);
@@ -782,24 +783,30 @@ export async function syncProjectSkills(
 
 	let addedDrafts = 0;
 	let addedUpdates = 0;
+	const resolvedAuthoredProposalIds: string[] = [];
 	for (let index = 0; index < outcomes.length; index++) {
 		const outcome = outcomes[index]!;
 		const outcomeKey = `${outcome.sessionId}:${outcome.turnId}`;
 		const sourceVerificationId = outcome.verificationRecordId || outcomeKey;
-		const authored = authoredDrafts?.get(outcomeKey) ?? authoredDrafts?.get(sourceVerificationId);
+		const proposalId = outcome.approvedSkillProposalId;
+		const authored = proposalId
+			? authoredDrafts?.get(proposalId)
+			: (authoredDrafts?.get(outcomeKey) ?? authoredDrafts?.get(sourceVerificationId));
+		if (proposalId && !authored) continue;
 		const result = applyOutcomeToStore(store, outcome, bySkillId, authored, {
 			currentIndex: index,
 			indexByVerificationId,
 		});
 		if (result === "draft") addedDrafts++;
 		else if (result === "update") addedUpdates++;
+		if (proposalId && result !== "deferred") resolvedAuthoredProposalIds.push(proposalId);
 	}
 
 	const changed = addedDrafts > 0 || addedUpdates > 0;
 	if (changed) {
 		writeProjectSkillStore(sessionDir, store, assertLease);
 	}
-	return { store, addedDrafts, addedUpdates, changed };
+	return { store, addedDrafts, addedUpdates, changed, resolvedAuthoredProposalIds };
 }
 
 /** Apply one model-authored skill draft or update proposal for a verified outcome and persist atomically. */
@@ -818,7 +825,7 @@ export function applyAuthoredSkillDraft(
 	}
 	const bySkillId = new Map(store.skills.map((skill) => [skill.skillId, skill]));
 	const result = applyOutcomeToStore(store, outcome, bySkillId, authored);
-	if (result !== "none") {
+	if (result === "draft" || result === "update") {
 		writeProjectSkillStore(sessionDir, store, assertLease);
 	}
 	return store;
@@ -930,11 +937,15 @@ export function sanitizeSkillProcedure(procedure: SkillProcedure): SkillProcedur
 }
 
 /** Summarize non-forgotten project skills into sanitized metadata for post-turn model review. */
-export function summarizeSkillsForReview(store: ProjectSkillStore): SkillSummaryForReview[] {
+export function summarizeSkillsForReview(
+	store: ProjectSkillStore,
+	include?: (skill: SkillRecord, active: SkillVersion | undefined) => boolean,
+): SkillSummaryForReview[] {
 	const summaries: SkillSummaryForReview[] = [];
 	for (const skill of store.skills) {
 		if (skill.forgotten) continue;
 		const active = getActiveSkillVersion(skill);
+		if (include && !include(skill, active)) continue;
 		const pending = skill.pendingProposal;
 		const latest = skill.versions.at(-1);
 		const selected = active ?? pending ?? latest;
@@ -1109,9 +1120,18 @@ export async function forgetOutcome(
 	const matchingSkill = store.skills.find(
 		(candidate) => candidate.originSessionId === sessionId && candidate.originTurnId === turnId,
 	);
+	const fromOutcome = ({ provenance }: { provenance: SkillProvenance }) =>
+		provenance.sessionId === sessionId && provenance.turnId === turnId;
+	const updatedSkills = store.skills.filter(
+		(skill) =>
+			skill !== matchingSkill &&
+			(skill.versions.some(fromOutcome) ||
+				(skill.pendingProposal && fromOutcome(skill.pendingProposal)) ||
+				skill.declinedProposals.some(fromOutcome)),
+	);
 	const verified = await readVerifiedOutcomeByTurn(sessionDir, cwd, sessionId, turnId);
 	const alreadyForgotten = store.forgottenOutcomeKeys.includes(outcomeKey);
-	if (!alreadyForgotten && !matchingSkill && !verified) {
+	if (!alreadyForgotten && !matchingSkill && !verified && updatedSkills.length === 0) {
 		throw new Error("No verified outcome found for that turn in this project.");
 	}
 
@@ -1156,6 +1176,26 @@ export async function forgetOutcome(
 			matchingSkill.verifiedPrerequisites !== undefined)
 	) {
 		clearSkillForForget(matchingSkill, new Date().toISOString());
+		changed = true;
+	}
+
+	for (const skill of updatedSkills) {
+		skill.versions = skill.versions.filter((version) => !fromOutcome(version));
+		if (!skill.versions.some((version) => version.version === skill.activeVersion)) {
+			skill.activeVersion = undefined;
+		}
+		if (!skill.versions.some((version) => version.version === skill.verifiedPrerequisites?.version)) {
+			skill.verifiedPrerequisites = undefined;
+		}
+		if (skill.pendingProposal && fromOutcome(skill.pendingProposal)) {
+			skill.pendingProposal = undefined;
+		} else if (
+			skill.pendingProposal &&
+			!skill.versions.some((v) => v.version === skill.pendingProposal?.baseVersion)
+		) {
+			skill.pendingProposal.baseVersion = undefined;
+		}
+		skill.declinedProposals = skill.declinedProposals.filter((declined) => !fromOutcome(declined));
 		changed = true;
 	}
 

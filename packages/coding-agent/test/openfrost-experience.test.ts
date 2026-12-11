@@ -15,6 +15,7 @@ import {
 import { type CustomMessage, convertToLlm } from "../src/core/messages.ts";
 import { SessionManager } from "../src/core/session-manager.ts";
 import { registerExperience } from "../src/openfrost/experience.ts";
+import * as outcomeProposalModule from "../src/openfrost/outcome-proposal.ts";
 import {
 	getPendingOutcomeProposal,
 	OUTCOME_PROPOSAL_STORE_FILENAME,
@@ -1904,8 +1905,13 @@ describe("/verify-outcome command", () => {
 			expect(bgSignal?.aborted).toBe(false);
 
 			streamSimple.mockImplementationOnce(() => makeReviewStream(JSON.stringify({ shouldPropose: false })));
+			ui.confirm.mockResolvedValueOnce(true);
 			await reviewCmd.handler("", ctx as never);
 			expect(bgSignal?.aborted).toBe(true);
+			expect(ui.confirm).toHaveBeenLastCalledWith(
+				"Share session history?",
+				expect.stringContaining("project skill summaries"),
+			);
 			resolveBgStream(
 				JSON.stringify({
 					shouldPropose: true,
@@ -2142,6 +2148,7 @@ describe("/verify-outcome command", () => {
 				addedDrafts: 0,
 				addedUpdates: 0,
 				changed: false,
+				resolvedAuthoredProposalIds: [],
 			}); // initial /skills sync before menu
 			syncSpy.mockRejectedValueOnce(new Error("EACCES")); // sync inside saveVerifiedOutcome
 
@@ -2184,7 +2191,7 @@ describe("/verify-outcome command", () => {
 				readOutcomeProposalStore(sessionDir, cwd).proposals.some((p) => p.status === "saved-awaiting-skill-sync"),
 			).toBe(false);
 
-			// 2. Also verify saved-awaiting-skill-sync recovery on session_start relaunch.
+			// 2. Recover when the transcript commits but the proposal status update fails.
 			const s2 = SessionManager.create(cwd, sessionDir);
 			const tRelaunch = setupSavedTurn(s2, "Fix relaunch sync", "Persist authored draft.");
 			const relaunchProcedure = {
@@ -2218,7 +2225,10 @@ describe("/verify-outcome command", () => {
 				createEventBus(),
 				createExtensionRuntime(),
 			);
-			const syncSpy2 = vi.spyOn(skillsModule, "syncProjectSkills").mockRejectedValueOnce(new Error("ENOSPC"));
+			const markSaved = vi.spyOn(outcomeProposalModule, "markProposalSavedAwaitingSkillSync");
+			markSaved.mockImplementationOnce(() => {
+				throw new Error("ENOSPC");
+			});
 			const ui2 = {
 				select: vi.fn().mockResolvedValueOnce("Save verified outcome locally"),
 				editor: vi.fn(),
@@ -2226,10 +2236,10 @@ describe("/verify-outcome command", () => {
 				setStatus: vi.fn(),
 			};
 			await ext2.commands.get("verify-outcome")!.handler("", { cwd, ui: ui2, isIdle: () => true } as never);
-			syncSpy2.mockRestore();
+			markSaved.mockRestore();
 			expect(
 				readOutcomeProposalStore(sessionDir, cwd).proposals.some(
-					(p) => p.turnId === tRelaunch.turnId && p.status === "saved-awaiting-skill-sync",
+					(p) => p.turnId === tRelaunch.turnId && p.status === "pending",
 				),
 			).toBe(true);
 
@@ -2251,9 +2261,49 @@ describe("/verify-outcome command", () => {
 			expect(
 				finalSkills.skills.some((s) => s.pendingProposal?.procedure.title === "Recover authored draft on relaunch"),
 			).toBe(true);
+			expect(readOutcomeProposalStore(sessionDir, cwd).proposals.some((p) => p.turnId === tRelaunch.turnId)).toBe(
+				false,
+			);
+
+			const target = finalSkills.skills.find(
+				(skill) => skill.pendingProposal?.procedure.title === relaunchProcedure.title,
+			)!;
+			approveSkillProposal(sessionDir, cwd, target.skillId, () => {});
+			proposeSkillUpdate(sessionDir, cwd, target.skillId, { ...relaunchProcedure, title: "Owner edit" }, () => {});
+			const queuedTurn = setupSavedTurn(relaunchSession, "Fix a second recovery issue", "Use the new procedure.");
+			const queuedProcedure = { ...relaunchProcedure, title: "Verified follow-up procedure" };
+			stageOutcomeProposal(
+				sessionDir,
+				cwd,
+				{
+					sessionId: relaunchSession.getSessionId(),
+					...queuedTurn,
+					outcomeText: "Follow-up recovery verified.",
+					evidenceText: "recovery passed",
+					skill: { targetSkillId: target.skillId, procedure: queuedProcedure },
+					triggerReason: "manual",
+				},
+				() => {},
+			);
+			relaunchUi.select.mockResolvedValueOnce("Save verified outcome locally");
+			await relaunchExt.commands
+				.get("verify-outcome")!
+				.handler("", { cwd, ui: relaunchUi, isIdle: () => true } as never);
+			const readTarget = () =>
+				readProjectSkillStore(sessionDir, cwd).skills.find((skill) => skill.skillId === target.skillId);
+			expect(readTarget()?.pendingProposal?.procedure.title).toBe("Owner edit");
 			expect(
-				readOutcomeProposalStore(sessionDir, cwd).proposals.some((p) => p.status === "saved-awaiting-skill-sync"),
-			).toBe(false);
+				readOutcomeProposalStore(sessionDir, cwd).proposals.find((p) => p.turnId === queuedTurn.turnId)?.status,
+			).toBe("saved-awaiting-skill-sync");
+			declineSkillProposal(sessionDir, cwd, target.skillId, () => {});
+			relaunchUi.select.mockResolvedValueOnce("Close");
+			await relaunchExt.commands.get("skills")!.handler("", { cwd, ui: relaunchUi, isIdle: () => true } as never);
+			expect(readTarget()?.pendingProposal?.procedure).toEqual(queuedProcedure);
+			expect(readTarget()?.activeVersion).toBe(1);
+
+			await forgetOutcome(sessionDir, cwd, relaunchSession.getSessionId(), queuedTurn.turnId, () => {});
+			expect(readTarget()?.pendingProposal).toBeUndefined();
+			expect(readTarget()?.activeVersion).toBe(1);
 		} finally {
 			rmSync(tempRoot, { recursive: true, force: true });
 		}

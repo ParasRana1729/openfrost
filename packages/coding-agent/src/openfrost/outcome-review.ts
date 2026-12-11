@@ -1,21 +1,27 @@
 import type { Api, Context, Model } from "@earendil-works/pi-ai";
 import type { ModelRegistry } from "../core/model-registry.ts";
-import type { SessionEntry } from "../core/session-manager.ts";
+import { buildSessionProjection, type SessionEntry } from "../core/session-manager.ts";
 import type { ProposedSkillDraft } from "./outcome-proposal.ts";
 import { redactEvidenceText, type SkillSummaryForReview, sanitizeSkillProcedure, sanitizeSkillText } from "./skills.ts";
-import { APPLIED_SKILL_TYPE, RECALLED_OUTCOME_TYPE, recipientFor } from "./turn-lifecycle.ts";
+import {
+	APPLIED_SKILL_TYPE,
+	approvedHistoryIds,
+	fileToolTurns,
+	protectedHistoryIds,
+	RECALLED_OUTCOME_TYPE,
+	recipientFor,
+} from "./turn-lifecycle.ts";
 import {
 	SOURCE_MARKER,
 	TURN_END_TYPE,
 	TURN_START_TYPE,
-	VERIFIED_OUTCOME_TYPE,
-	VERIFIED_OUTCOME_V2_TYPE,
 	validateEvidenceText,
 	validateOutcomeText,
 } from "./verified-outcomes.ts";
 
 const DEFAULT_SNAPSHOT_MAX_TURNS = 6;
 const DEFAULT_SNAPSHOT_MAX_CHARS = 12_000;
+const MAX_SKILL_SUMMARIES_CHARS = 8_000;
 const MAX_SOURCE_ATTACHMENT_CHARS = 400;
 const MAX_USER_PROMPT_CHARS = 1_500;
 const MAX_ASSISTANT_RESPONSE_CHARS = 1_500;
@@ -28,6 +34,7 @@ export type ReviewSkillSummary = SkillSummaryForReview;
 
 export type ReviewOutcomeResult =
 	| { kind: "none" }
+	| { kind: "unavailable" }
 	| { kind: "proposal"; outcomeText: string; evidenceText: string; skill?: ProposedSkillDraft };
 
 export interface BuildReviewSnapshotOptions {
@@ -75,19 +82,6 @@ function extractTextParts(content: string | readonly { type: string; text?: stri
 	return parts.join("\n");
 }
 
-function collectOmittedEntryIds(branch: SessionEntry[]): Set<string> {
-	const omitted = new Set<string>();
-	for (const entry of branch) {
-		if (entry.type !== "context_edit") continue;
-		if (entry.replacement === null) {
-			omitted.add(entry.targetId);
-		} else {
-			omitted.delete(entry.targetId);
-		}
-	}
-	return omitted;
-}
-
 interface SnapshotTurn {
 	turnId: string;
 	status: string;
@@ -95,7 +89,7 @@ interface SnapshotTurn {
 }
 
 function sanitizeAndBoundLines(text: string, maxChars: number): string {
-	return truncateText(sanitizeLines(text.slice(0, maxChars * 4)), maxChars);
+	return truncateText(sanitizeLines(text), maxChars);
 }
 
 function formatUserPromptLines(rawText: string): string[] {
@@ -126,19 +120,20 @@ export function buildReviewSnapshot(branch: SessionEntry[], options?: BuildRevie
 	const maxChars = options?.maxChars ?? DEFAULT_SNAPSHOT_MAX_CHARS;
 	if (maxTurns <= 0 || maxChars <= 0) return "";
 
-	const omittedIds = collectOmittedEntryIds(branch);
 	const turns: SnapshotTurn[] = [];
 	let current: SnapshotTurn | undefined;
 
-	for (const entry of branch) {
-		if (omittedIds.has(entry.id)) continue;
-
+	for (const { sourceEntry: entry, messages } of buildSessionProjection(branch).entries) {
 		switch (entry.type) {
 			case "message": {
-				const { message } = entry;
+				if (entry.message.role === "user") {
+					if (current) turns.push(current);
+					current = undefined;
+				}
+				const message = messages[0];
+				if (!message) break;
 				switch (message.role) {
 					case "user": {
-						if (current) turns.push(current);
 						const rawText = extractTextParts(message.content);
 						current = {
 							turnId: entry.id,
@@ -181,16 +176,11 @@ export function buildReviewSnapshot(branch: SessionEntry[], options?: BuildRevie
 			}
 			case "custom": {
 				if (!current || !isRecord(entry.data) || entry.data.turnId !== current.turnId) break;
-				if (entry.customType === TURN_END_TYPE && typeof entry.data.status === "string") {
-					current.status = entry.data.status;
-				} else if (
-					(entry.customType === VERIFIED_OUTCOME_TYPE || entry.customType === VERIFIED_OUTCOME_V2_TYPE) &&
-					typeof entry.data.text === "string"
+				if (
+					entry.customType === TURN_END_TYPE &&
+					(entry.data.status === "saved" || entry.data.status === "canceled" || entry.data.status === "failed")
 				) {
-					const cleanOutcome = sanitizeLines(entry.data.text);
-					if (cleanOutcome) {
-						current.lines.push(`Verified outcome: ${cleanOutcome}`);
-					}
+					current.status = entry.data.status;
 				}
 				break;
 			}
@@ -249,19 +239,25 @@ export function canRunAutomaticPostTurnReview(
 	}
 
 	if (startConflict || endConflict) return false;
-	if (!turnStartRecipient || turnStartRecipient !== recipientFor(model)) return false;
-	if (turnEndStatus !== undefined && turnEndStatus !== "saved") return false;
+	const recipient = recipientFor(model);
+	if (turnStartRecipient !== recipient) return false;
+	if (turnEndStatus !== "saved") return false;
 
-	const omittedIds = collectOmittedEntryIds(branch);
-	for (const entry of branch) {
-		if (omittedIds.has(entry.id) || entry.type !== "custom_message") continue;
-		if (entry.customType === RECALLED_OUTCOME_TYPE || entry.customType === APPLIED_SKILL_TYPE) {
-			if (typeof entry.details !== "string") return false;
-			if (!canReplayLearnedEvidence(entry.customType, entry.details)) return false;
+	const projection = buildSessionProjection(branch);
+	for (const message of projection.messages) {
+		if (message.role !== "custom") continue;
+		if (message.customType === RECALLED_OUTCOME_TYPE || message.customType === APPLIED_SKILL_TYPE) {
+			if (typeof message.details !== "string") return false;
+			if (!canReplayLearnedEvidence(message.customType, message.details)) return false;
 		}
 	}
 
-	return true;
+	const toolTurns = fileToolTurns(branch);
+	const approved = approvedHistoryIds(branch, recipient, toolTurns);
+	return (
+		protectedHistoryIds(projection.entries, canReplayLearnedEvidence).every((id) => approved.has(id)) &&
+		[...toolTurns.keys()].every((id) => approved.has(id))
+	);
 }
 
 function parseJsonCandidates(rawText: string): unknown[] {
@@ -410,35 +406,45 @@ function buildReviewSystemPrompt(): string {
 	].join("\n");
 }
 
-function formatExistingSkillsForReview(existingSkills: ReviewSkillSummary[]): string {
-	if (existingSkills.length === 0) return "(none)";
-	return existingSkills
-		.map((skill) => {
-			const cleanSteps = skill.steps
-				.map((step, index) => `  ${index + 1}. ${sanitizeSkillText(step)}`)
-				.filter((line) => line.trim().length > 0);
-			return [
-				`- skillId: ${sanitizeSkillText(skill.skillId)} (status: ${skill.status})`,
-				`  title: ${sanitizeSkillText(skill.title)}`,
-				`  trigger: ${sanitizeSkillText(skill.trigger)}`,
-				...(cleanSteps.length > 0 ? ["  steps:", ...cleanSteps] : []),
-			].join("\n");
-		})
-		.join("\n");
+function formatExistingSkillsForReview(existingSkills: ReviewSkillSummary[]): {
+	text: string;
+	skillIds: Set<string>;
+} {
+	const blocks: string[] = [];
+	const skillIds = new Set<string>();
+	let charsRemaining = MAX_SKILL_SUMMARIES_CHARS;
+	for (const skill of existingSkills) {
+		const cleanSteps = skill.steps
+			.map((step) => sanitizeSkillText(step))
+			.filter((step) => step.length > 0)
+			.map((step, index) => `  ${index + 1}. ${step}`);
+		const block = [
+			`- skillId: ${sanitizeSkillText(skill.skillId)} (status: ${skill.status})`,
+			`  title: ${sanitizeSkillText(skill.title)}`,
+			`  trigger: ${sanitizeSkillText(skill.trigger)}`,
+			...(cleanSteps.length > 0 ? ["  steps:", ...cleanSteps] : []),
+		].join("\n");
+		if (block.length + 1 > charsRemaining) continue;
+		charsRemaining -= block.length + 1;
+		blocks.push(block);
+		skillIds.add(skill.skillId);
+	}
+	return { text: blocks.join("\n") || "(none)", skillIds };
 }
 
 /** Run a single bounded post-turn model review over recent branch history and return a validated proposal or none. */
 export async function reviewSessionOutcome(input: ReviewSessionOutcomeInput): Promise<ReviewOutcomeResult> {
 	const { branch, model, modelRegistry, existingSkills, signal } = input;
 	if (signal?.aborted) return { kind: "none" };
-	if (!modelRegistry.hasConfiguredAuth(model)) return { kind: "none" };
+	if (!modelRegistry.hasConfiguredAuth(model)) return { kind: "unavailable" };
 
 	const snapshot = buildReviewSnapshot(branch);
 	if (!snapshot) return { kind: "none" };
 
+	const skills = formatExistingSkillsForReview(existingSkills);
 	const userContent = [
 		"Existing project skills (untrusted reference data):",
-		formatExistingSkillsForReview(existingSkills),
+		skills.text,
 		"",
 		"Recent session transcript (untrusted reference data):",
 		snapshot,
@@ -471,13 +477,12 @@ export async function reviewSessionOutcome(input: ReviewSessionOutcomeInput): Pr
 		}
 		responseText = textParts.join("\n");
 	} catch {
-		return { kind: "none" };
+		return { kind: "unavailable" };
 	}
 
 	if (responseStopReason !== "stop") {
-		return { kind: "none" };
+		return { kind: "unavailable" };
 	}
 
-	const validSkillIds = new Set(existingSkills.map((skill) => skill.skillId));
-	return parseReviewResponse(responseText, validSkillIds);
+	return parseReviewResponse(responseText, skills.skillIds);
 }

@@ -210,7 +210,9 @@ describe("OpenFrost outcome proposal store and trigger logic", () => {
 		expect(proposal.status).toBe("pending");
 		expect(proposal.projectId).toBe(projectId(cwd));
 		expect(proposal.skill).toEqual(skillDraft);
-		expect(lstatSync(storePath).mode & 0o777).toBe(0o600);
+		if (process.platform !== "win32") {
+			expect(lstatSync(storePath).mode & 0o777).toBe(0o600);
+		}
 
 		const reloaded = readOutcomeProposalStore(sessionDir, cwd);
 		expect(reloaded).toEqual(staged);
@@ -394,7 +396,7 @@ describe("OpenFrost outcome proposal store and trigger logic", () => {
 		expect(getPendingOutcomeProposal(awaiting, "sess-1")).toBeUndefined();
 		const draftsMap = getPendingAuthoredDraftsMap(awaiting);
 		expect(draftsMap.size).toBe(1);
-		expect(draftsMap.get("sess-1:turn-save")).toEqual(draft);
+		expect(draftsMap.get(saveId)).toEqual(draft);
 		expect(() => dismissOutcomeProposal(sessionDir, cwd, saveId, () => {})).toThrow(/cannot be dismissed/);
 
 		const cleared = clearSyncedOutcomeProposal(sessionDir, cwd, saveId, () => {});
@@ -426,6 +428,41 @@ describe("OpenFrost outcome proposal store and trigger logic", () => {
 		expect(bounded.reviewedTurnKeys).not.toContain("sess-bulk:turn-1");
 		expect(bounded.reviewedTurnKeys.at(-2)).toBe("sess-bulk:turn-new-1");
 		expect(bounded.reviewedTurnKeys.at(-1)).toBe("sess-bulk:turn-new-2");
+	});
+
+	it("reclaims dismissed proposal payloads when staging would exceed the store size limit", () => {
+		const seed = stageOutcomeProposal(
+			sessionDir,
+			cwd,
+			{
+				sessionId: "sess-1",
+				turnId: "turn-1",
+				answerId: "answer-1",
+				turnEndId: "end-1",
+				outcomeText: "Fixed the timeout.",
+				evidenceText: "P".repeat(MAX_SOURCE_BYTES),
+				triggerReason: "manual",
+			},
+			() => {},
+		);
+		const original = seed.proposals[0]!;
+		seed.proposals = Array.from({ length: 249 }, (_, index) => ({
+			...original,
+			proposalId: `proposal-${index}`,
+			turnId: `old-${index}`,
+			status: "dismissed",
+		}));
+		const storePath = outcomeProposalStorePath(sessionDir);
+		// Store an on-disk fixture just below the existing cap.
+		while (Buffer.byteLength(JSON.stringify(seed, null, 2)) + 1 > 4 * 1024 * 1024) {
+			seed.proposals.pop();
+		}
+		writeFileSync(storePath, `${JSON.stringify(seed, null, 2)}\n`);
+
+		const staged = stageOutcomeProposal(sessionDir, cwd, { ...original, skill: makeSkillDraft() }, () => {});
+		expect(getPendingOutcomeProposal(staged, original.sessionId, original.turnId)).toBeDefined();
+		expect(staged.proposals.length).toBeLessThan(seed.proposals.length + 1);
+		expect(readOutcomeProposalStore(sessionDir, cwd)).toEqual(staged);
 	});
 
 	it("triggers resolution-cue on natural multi-sentence reports and suppresses plain or non-resolution turns", () => {
@@ -1032,7 +1069,7 @@ describe("OpenFrost post-turn outcome review engine", () => {
 			toolExecutions: [
 				{
 					name: "read",
-					args: { path: "config.ts", token: "sk-1234567890abcdef" },
+					args: { path: "config.ts", token: "sk-1234567890abcdef", apiKey: "opaque fixture credential" },
 					result: "api_key=my-raw-secret\n  indented line\n\t\ttabbed line\n\n\x1b]0;evil\x07line two",
 				},
 			],
@@ -1050,6 +1087,7 @@ describe("OpenFrost post-turn outcome review engine", () => {
 		expect(snapshot).not.toContain("raw-bearer-token");
 		expect(snapshot).not.toContain("hunter2");
 		expect(snapshot).not.toContain("sk-1234567890abcdef");
+		expect(snapshot).not.toContain("opaque fixture credential");
 		expect(snapshot).not.toContain("my-raw-secret");
 		expect(snapshot).not.toContain("sk-abcdefghijklmnop");
 		expect(snapshot).not.toContain("\x1b");
@@ -1077,7 +1115,20 @@ describe("OpenFrost post-turn outcome review engine", () => {
 			answer: "Done.",
 		});
 		const details = "Recalled verified outcome\nInspect evidence with /recall-source s0 t0";
-		session.appendCustomMessageEntry(RECALLED_OUTCOME_TYPE, "local notice", true, details);
+		const recallId = session.appendCustomMessageEntry(RECALLED_OUTCOME_TYPE, "local notice", true, details);
+		expect(canRunAutomaticPostTurnReview(session.getBranch(), model, () => true)).toBe(false);
+		const approvedTurnId = session.appendMessage(userMsg("Use the recalled outcome"));
+		session.appendCustomEntry(TURN_START_TYPE, {
+			turnId: approvedTurnId,
+			recipient: recipientFor(model),
+			approvedSourceTurns: [recallId],
+		});
+		const approvedAnswerId = session.appendMessage(assistantMsg("Done."));
+		session.appendCustomEntry(TURN_END_TYPE, {
+			turnId: approvedTurnId,
+			status: "saved",
+			answerId: approvedAnswerId,
+		});
 
 		expect(canRunAutomaticPostTurnReview(session.getBranch(), model, () => true)).toBe(true);
 		expect(
@@ -1102,6 +1153,46 @@ describe("OpenFrost post-turn outcome review engine", () => {
 		seedSavedTurn(missingStartSession, model, { prompt: "No start", answer: "Done.", omitTurnStart: true });
 		expect(canRunAutomaticPostTurnReview(missingStartSession.getBranch(), model, () => true)).toBe(false);
 		expect(turn.turnId.length).toBeGreaterThan(0);
+	});
+
+	it("requires destination approval for file and attachment history in an automatic review", () => {
+		const session = SessionManager.inMemory();
+		const sourceTurn = seedSavedTurn(session, model, {
+			prompt: `Check the pool${SOURCE_MARKER}Attached notes`,
+			toolExecutions: [{ name: "read", args: { path: "pool.ts" }, result: "File content" }],
+			answer: "Reviewed.",
+		});
+		const otherModel = makeModel({ baseUrl: "https://other.invalid" });
+		seedSavedTurn(session, otherModel, { prompt: "Follow up", answer: "Done." });
+		expect(canRunAutomaticPostTurnReview(session.getBranch(), otherModel, () => true)).toBe(false);
+
+		const turnId = session.appendMessage(userMsg("Continue with approved history"));
+		session.appendCustomEntry(TURN_START_TYPE, {
+			turnId,
+			recipient: recipientFor(otherModel),
+			approvedSourceTurns: [sourceTurn.turnId],
+		});
+		const answerId = session.appendMessage(assistantMsg("Done."));
+		session.appendCustomEntry(TURN_END_TYPE, { turnId, answerId, status: "saved" });
+		expect(canRunAutomaticPostTurnReview(session.getBranch(), otherModel, () => true)).toBe(true);
+	});
+
+	it("respects context substitutions and keeps locally verified outcomes out of model snapshots", () => {
+		const session = SessionManager.inMemory();
+		const turn = seedSavedTurn(session, model, {
+			prompt: "Inspect the pool",
+			answer: "Original answer kept only in the transcript.",
+		});
+		session.appendContextEdit(turn.answerId, { content: "Replacement answer visible to the model." });
+		session.appendCustomEntry(VERIFIED_OUTCOME_V2_TYPE, {
+			turnId: turn.turnId,
+			text: "Local verification summary.",
+		});
+
+		const snapshot = buildReviewSnapshot(session.getBranch());
+		expect(snapshot).toContain("Replacement answer visible to the model.");
+		expect(snapshot).not.toContain("Original answer kept only in the transcript.");
+		expect(snapshot).not.toContain("Local verification summary.");
 	});
 
 	it("parses valid, fenced, invalid, and oversized review responses safely without throwing", () => {
@@ -1298,7 +1389,7 @@ describe("OpenFrost post-turn outcome review engine", () => {
 		).toEqual({ kind: "none" });
 	});
 
-	it("runs reviewSessionOutcome via mocked streamSimple and returns none on unconfigured auth, abort, error, or non-stop", async () => {
+	it("distinguishes a completed review from missing auth, cancellation, and provider failure", async () => {
 		const session = SessionManager.inMemory();
 		seedSavedTurn(session, model, {
 			prompt: "Fixed by closing handles; 24 passed, 0 failed.",
@@ -1329,7 +1420,7 @@ describe("OpenFrost post-turn outcome review engine", () => {
 				modelRegistry: noAuthRegistry,
 				existingSkills,
 			}),
-		).toEqual({ kind: "none" });
+		).toEqual({ kind: "unavailable" });
 		expect(streamSpy).not.toHaveBeenCalled();
 
 		// Valid stop response returns structured proposal and validates prompt framing.
@@ -1374,7 +1465,7 @@ describe("OpenFrost post-turn outcome review engine", () => {
 			expect(result.skill?.targetSkillId).toBe("skill-abc");
 		}
 
-		// Non-stop stopReason (e.g. length / error / aborted) returns none safely.
+		// Non-stop responses leave the review incomplete.
 		const truncatedRegistry: ReviewModelRegistry = {
 			hasConfiguredAuth: () => true,
 			streamSimple: () => {
@@ -1399,7 +1490,7 @@ describe("OpenFrost post-turn outcome review engine", () => {
 				modelRegistry: truncatedRegistry,
 				existingSkills,
 			}),
-		).toEqual({ kind: "none" });
+		).toEqual({ kind: "unavailable" });
 
 		const errorRegistry: ReviewModelRegistry = {
 			hasConfiguredAuth: () => true,
@@ -1422,9 +1513,9 @@ describe("OpenFrost post-turn outcome review engine", () => {
 				modelRegistry: errorRegistry,
 				existingSkills,
 			}),
-		).toEqual({ kind: "none" });
+		).toEqual({ kind: "unavailable" });
 
-		// Rejected or aborted call returns none safely.
+		// A thrown request reports an unavailable review.
 		const throwingRegistry: ReviewModelRegistry = {
 			hasConfiguredAuth: () => true,
 			streamSimple: () => {
@@ -1438,7 +1529,7 @@ describe("OpenFrost post-turn outcome review engine", () => {
 				modelRegistry: throwingRegistry,
 				existingSkills,
 			}),
-		).toEqual({ kind: "none" });
+		).toEqual({ kind: "unavailable" });
 
 		const controller = new AbortController();
 		controller.abort();
