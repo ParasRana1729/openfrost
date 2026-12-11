@@ -1,19 +1,27 @@
-# OpenFrost 0.1.0 release
+# OpenFrost release
 
 The supported configuration is Linux x86_64 with an interactive PTY or tmux
 and Node 26.13.1. The release installs `openfrost-preview` and uses
 `~/.openfrost-preview` or the directory set in `OPENFROST_PREVIEW_HOME`.
 
-## Install or switch to 0.1.0
+## Install or upgrade
 
-Download `openfrost-preview-0.1.0.tgz` and `SHA256SUMS` from
-[OpenFrost 0.1.0](https://github.com/ParasRana1729/openfrost/releases/tag/openfrost-v0.1.0).
-Quit any running OpenFrost sessions before replacing the installation. If you
-use a custom npm prefix, use it again when switching versions.
+Quit any running OpenFrost sessions before installing. If you use a custom
+npm prefix, use it again when switching versions.
+
+```bash
+npm install -g --ignore-scripts https://github.com/ParasRana1729/openfrost/releases/latest/download/openfrost-preview.tgz
+openfrost-preview --version
+```
+
+For a pinned and checksummed install, download `openfrost-preview-0.2.0.tgz`
+and `SHA256SUMS` from
+[OpenFrost 0.2.0](https://github.com/ParasRana1729/openfrost/releases/tag/openfrost-v0.2.0)
+into the same directory.
 
 ```bash
 sha256sum --ignore-missing --check SHA256SUMS &&
-  npm install -g --ignore-scripts ./openfrost-preview-0.1.0.tgz
+  npm install -g --ignore-scripts ./openfrost-preview-0.2.0.tgz
 openfrost-preview --version
 ```
 
@@ -22,25 +30,26 @@ configured model and `/resume` to reopen a saved session.
 
 ## Roll back
 
-The release includes the verified `openfrost-preview-0.1.0-preview.2.tgz`
-installer. Quit OpenFrost and back up your preview home before switching:
+To return to 0.1.0, quit OpenFrost and back up your preview home before
+switching.
 
 ```bash
 preview_home="${OPENFROST_PREVIEW_HOME:-$HOME/.openfrost-preview}"
 cp -a "$preview_home" "${preview_home}.backup-$(date +%Y%m%d-%H%M%S)"
 ```
 
-Download the rollback tarball alongside `SHA256SUMS`. From that directory,
-verify the checksums and install into the same npm prefix:
+Download `openfrost-preview-0.1.0.tgz` and its `SHA256SUMS` from
+[OpenFrost 0.1.0](https://github.com/ParasRana1729/openfrost/releases/tag/openfrost-v0.1.0).
+From that directory, verify the checksum and install into the same npm prefix.
 
 ```bash
 sha256sum --ignore-missing --check SHA256SUMS &&
-  npm install -g --ignore-scripts ./openfrost-preview-0.1.0-preview.2.tgz
+  npm install -g --ignore-scripts ./openfrost-preview-0.1.0.tgz
 openfrost-preview --version
 ```
 
 Return to the original project and reopen the session with `/resume`.
-Reinstall 0.1.0 using the same prefix to use outcomes recorded on 0.1.0 again.
+Reinstall 0.2.0 using the same prefix to return to the current release.
 
 ## Build and verify
 

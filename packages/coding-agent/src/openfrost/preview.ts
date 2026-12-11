@@ -32,7 +32,7 @@ import { openProjectStorage, recoverProjectSessions } from "./storage.ts";
 import { trailPresentation } from "./trail.ts";
 import { LEASE_LOST_MESSAGE } from "./turn-lifecycle.ts";
 
-const OPENFROST_VERSION = PACKAGE_NAME === "openfrost-preview" ? VERSION : "0.1.0";
+const OPENFROST_VERSION = PACKAGE_NAME === "openfrost-preview" ? VERSION : "0.2.0";
 const THEME_CHOICES = [
 	{ label: "Trail", setting: "openfrost-light/openfrost-dark" },
 	{ label: "Fir", setting: "openfrost-fir" },

@@ -18,7 +18,7 @@ npm run check:model-data
 npm run build:offline
 $frostStage = node scripts/stage-openfrost-preview.mjs
 npm pack $frostStage --pack-destination .artifacts --ignore-scripts
-npm install -g --ignore-scripts ./.artifacts/openfrost-preview-0.1.0.tgz
+npm install -g --ignore-scripts ./.artifacts/openfrost-preview-0.2.0.tgz
 openfrost-preview --version
 ```
 

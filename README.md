@@ -22,15 +22,23 @@ review in the Linux development preview. [Download the MP4](docs/showcase/openfr
 
 ## Install OpenFrost
 
-OpenFrost 0.1.0 supports Linux x86_64 in an interactive PTY or tmux. See the
-[install and rollback guide](docs/openfrost-release.md) for the verified
-installer and checksum. Run `openfrost-preview` from your project directory
-and choose a configured model with `/model`.
+OpenFrost supports Linux x86_64 in an interactive PTY or tmux with Node 26.13.1.
+Quit any running OpenFrost sessions before upgrading.
+
+```bash
+npm install -g --ignore-scripts https://github.com/ParasRana1729/openfrost/releases/latest/download/openfrost-preview.tgz
+openfrost-preview --version
+```
+
+Run `openfrost-preview` from your project and choose a configured model with
+`/model`. See the [install and rollback guide](docs/openfrost-release.md) for
+pinned downloads and checksums.
 
 - Ask a question or follow up in the composer. Press Escape to cancel a response.
 - After checking a saved answer, use `/verify-outcome` to record what worked.
 - When an earlier verified result matches, choose whether to share it with
   the selected model.
+- Use `/jobs` for background report reviews and `/permissions` to set file access for the session.
 - Use `/resume` to reopen a project session or `openfrost-preview --continue`
   to reopen the latest one.
 

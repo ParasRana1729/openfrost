@@ -169,7 +169,7 @@ jobs:
         shell: pwsh
         run: |
           $prior = (Resolve-Path '.artifacts/rollback/openfrost-preview-0.1.0-preview.2.tgz').Path
-          $candidate = (Resolve-Path '.artifacts/candidate/openfrost-preview-0.1.0.tgz').Path
+          $candidate = (Resolve-Path '.artifacts/candidate/openfrost-preview-0.2.0.tgz').Path
           foreach ($archive in @(@{ Path = $prior; Hash = $env:PRIOR_SHA256 }, @{ Path = $candidate; Hash = $env:CANDIDATE_SHA256 })) {
             $hash = (Get-FileHash -LiteralPath $archive.Path -Algorithm SHA256).Hash.ToLowerInvariant()
             Write-Host "Artifact: $($archive.Path) sha256=$hash"

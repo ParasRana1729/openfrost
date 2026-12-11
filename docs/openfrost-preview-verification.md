@@ -12,6 +12,19 @@ production-readiness gates are tracked in [progress.md](../progress.md) against
 checks verified later Linux builds, core production gates, and L1 project
 recall.
 
+## OpenFrost 0.2.0 Linux release
+
+The installer includes [PR #84](https://github.com/ParasRana1729/openfrost/pull/84).
+The versioned tarball and the latest-release alias have the same SHA-256
+`3f746e37036082672c5e9eaf387718a53b029d4dce08d1afa45ced057dee97a6`. The build used the pinned Pi v1.7.0 model catalog on
+Linux x86_64 with Node `26.13.1` and npm `12.2.3`. The workspace checks
+and offline build passed. The package installed into an empty npm prefix and
+reported `OpenFrost 0.2.0`.
+
+The [release notes](https://github.com/ParasRana1729/openfrost/releases/tag/openfrost-v0.2.0)
+record the installed-package, live tmux, and rollback results for this
+archive.
+
 ## Linux project jobs rehearsal
 
 The jobs candidate installed in an empty npm prefix from

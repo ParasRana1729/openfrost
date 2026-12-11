@@ -90,22 +90,20 @@
       </div>
     </section>
     <section id="install" class="shell install" aria-labelledby="install-title">
-      <div><h2 id="install-title">Run it on Linux</h2><p>OpenFrost 0.1.0 includes saved sessions, verified fixes, and project skills. Running <code>/jobs</code> on Linux requires a development checkout. You can <a href="#demo">try the report review in your browser</a>.</p></div>
+      <div><h2 id="install-title">Run it on Linux</h2><p>OpenFrost 0.2.0 includes background report reviews, session file permissions, saved sessions, and project memory. You can <a href="#demo">try the report review in your browser</a>.</p></div>
       <div class="install-links">
-        <p><a href="https://github.com/ParasRana1729/openfrost/releases/tag/openfrost-v0.1.0">Download OpenFrost 0.1.0 for Linux x86_64</a></p>
+        <p><a href="https://github.com/ParasRana1729/openfrost/releases/latest">Download OpenFrost for Linux x86_64</a></p>
         <details><summary>Install the public release</summary>
-          <p>Use Node 26.13.1 in an interactive terminal or tmux. Download <code>openfrost-preview-0.1.0.tgz</code> and <code>SHA256SUMS</code> from the release into the same directory. Quit any running preview, then verify and install the package from that directory.</p>
-          <pre><code>sha256sum --ignore-missing --check SHA256SUMS &amp;&amp;
-  npm install -g --ignore-scripts ./openfrost-preview-0.1.0.tgz</code></pre>
+          <p>Use Node 26.13.1 in an interactive terminal or tmux. Quit any running preview, then install the latest package from GitHub Releases.</p>
+          <pre><code>npm install -g --ignore-scripts https://github.com/ParasRana1729/openfrost/releases/latest/download/openfrost-preview.tgz</code></pre>
           <p>Run <code>openfrost-preview</code> in your project. Choose a configured model with <code>/model</code> or reopen a session with <code>/resume</code>.</p>
         </details>
-        <details><summary>Build the development jobs preview</summary>
-          <p>To run <code>/jobs</code> locally, you need an existing development checkout containing commit <code>2448f6923</code>. The jobs build has no public download.</p>
-          <p>From that checkout, follow <strong>Build and verify</strong> in <code>docs/openfrost-release.md</code> to produce the local tarball.</p>
+        <details><summary>Build from source</summary>
+          <p>From a checkout, follow <strong>Build and verify</strong> in <code>docs/openfrost-release.md</code> to produce the local tarball.</p>
           <p>Quit any running preview, then install the locally built tarball into your npm prefix.</p>
-          <pre><code>npm install -g --ignore-scripts ./.artifacts/openfrost-preview-0.1.0.tgz</code></pre>
+          <pre><code>npm install -g --ignore-scripts ./.artifacts/openfrost-preview-0.2.0.tgz</code></pre>
         </details>
-        <details><summary>Run a review in the development build</summary>
+        <details><summary>Run a background review</summary>
           <ol><li>Place your rubric, reports and a dated schedule in your project. Launch <code>openfrost-preview</code> there and choose a configured model with <code>/model</code>.</li>
             <li>Open <code>/jobs</code> and choose <strong>Review reports</strong>. Enter the rubric path, then each report path. Submit a blank path to finish the list.</li>
             <li>Enter a review instruction, such as “Give each author feedback against the rubric.” Check the files, model, and endpoint, then choose <strong>Submit job</strong>.</li>
