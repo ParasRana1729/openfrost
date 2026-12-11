@@ -1151,7 +1151,7 @@ export function registerExperience(
 					const directory = `${dirname(file)}.archive`;
 					mkdirSync(directory, { recursive: true, mode: 0o700 });
 					renameSync(file, join(directory, basename(file)));
-					if (learningEnabled) pruneSessionProposals(dirname(file), ctx.cwd, archivedSessionId, archivedEntries);
+					if (learningEnabled) pruneSessionProposals(dirname(file), next.cwd, archivedSessionId, archivedEntries);
 					next.ui.notify("Session archived.");
 				},
 			});
