@@ -1,4 +1,4 @@
-import { constants } from "node:fs";
+import { constants, realpathSync } from "node:fs";
 import { lstat, open, realpath } from "node:fs/promises";
 import { join, relative, sep } from "node:path";
 import { isPathWithin } from "../utils/paths.ts";
@@ -9,6 +9,9 @@ function pathDenied(): Error {
 
 export function projectFileAccess(cwd: string, agentDir: string, assertLease: () => void) {
 	const noFollow = constants.O_NOFOLLOW | constants.O_NONBLOCK;
+	// Native realpath expands Windows short names that the caller's paths can retain.
+	const projectRoot = process.platform === "win32" ? realpathSync.native(cwd) : cwd;
+	const privateRoot = process.platform === "win32" ? realpathSync.native(agentDir) : agentDir;
 
 	async function checkPath(path: string, finalType: "file" | "directory", allowMissing = false): Promise<void> {
 		assertLease();
@@ -42,7 +45,7 @@ export function projectFileAccess(cwd: string, agentDir: string, assertLease: ()
 				throw pathDenied();
 			}
 			const actual = await realpath(candidate);
-			if (!isPathWithin(cwd, actual) || isPathWithin(agentDir, actual)) throw pathDenied();
+			if (!isPathWithin(projectRoot, actual) || isPathWithin(privateRoot, actual)) throw pathDenied();
 		}
 	}
 
