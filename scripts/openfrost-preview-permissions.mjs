@@ -301,3 +301,8 @@ await withScenario("permissions", spawn, entry, async ({ root, home, launch, wri
 	);
 	await quit(priv);
 });
+
+console.log("Packaged preview permissions passed.");
+
+// On Windows, native ConPTY handles may outlive an observed exit after SIGKILL.
+if (process.platform === "win32") process.stdout.write("", () => process.exit(0));
