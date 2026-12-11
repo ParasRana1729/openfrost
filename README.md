@@ -6,6 +6,13 @@ projects.
 Open [the interactive showcase](docs/index.html) in a browser from a local
 checkout to try a background report review with sample files.
 
+## Demo
+
+[![Watch the OpenFrost demo in Focus Dark](docs/showcase/openfrost-focus.jpg)](https://cdn.jsdelivr.net/gh/ParasRana1729/openfrost@main/docs/showcase/openfrost-focus.mp4)
+
+The 53-second demo shows outcome approval, recall, and a background report
+review in the Linux development preview. [Download the MP4](docs/showcase/openfrost-focus.mp4).
+
 ## Documentation
 
 - [Product specification](PRD.md) defines core sessions, project learning, and the criteria for release.
