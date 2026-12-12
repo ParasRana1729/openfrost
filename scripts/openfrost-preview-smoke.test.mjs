@@ -1,7 +1,13 @@
 import assert from "node:assert/strict";
 import { request as httpRequest } from "node:http";
 import test from "node:test";
-import { evaluateTrialRequest, parseCli, startProvider } from "./openfrost-preview-smoke.mjs";
+import { evaluateTrialRequest, parseCli, startProvider, stripAnsi } from "./openfrost-preview-smoke.mjs";
+
+test("ConPTY erased gaps separate picker labels from current checkmarks", () => {
+	assert.match(stripAnsi("→ Trail\x1b[18X\x1b[18C✓"), /→ Trail +✓/);
+	assert.match(stripAnsi("→ Chat only\x1b[X\x1b[C✓"), /→ Chat only +✓/);
+	assert.equal(stripAnsi("→ TrailX✓"), "→ TrailX✓");
+});
 
 function sendRawRequest(url, { method = "GET", headers = {}, body } = {}) {
 	return new Promise((resolve, reject) => {

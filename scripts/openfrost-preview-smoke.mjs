@@ -37,7 +37,11 @@ const ENV_ALLOWLIST =
 	/^(SystemRoot|SystemDrive|windir|ComSpec|PATH|PATHEXT|TEMP|TMP|LOCALAPPDATA|APPDATA|USERPROFILE|HOME)$/i;
 const SECRET = "fixture-secret-never-in-transcript";
 
-const stripAnsi = stripVTControlCharacters;
+export function stripAnsi(text) {
+	// ConPTY encodes blank gaps with Erase Character. Node leaves the final X in the text.
+	return stripVTControlCharacters(text.replace(/\x1b\[\d*X/g, " "));
+}
+
 const compactText = (text) => stripAnsi(text).replace(/\r?\n\s*/g, "");
 const spacedText = (text) => stripAnsi(text).replace(/\s+/g, " ");
 const sha256Hex = (text) => createHash("sha256").update(text, "utf8").digest("hex");
