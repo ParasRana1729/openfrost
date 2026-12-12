@@ -1,8 +1,5 @@
 import { join } from "node:path";
-import { SelectList, Text } from "@earendil-works/pi-tui";
 import type { ExtensionAPI, ExtensionCommandContext, ExtensionUIContext } from "../core/extensions/types.ts";
-import { keyHint, rawKeyHint } from "../modes/interactive/components/keybinding-hints.ts";
-import { getSelectListTheme } from "../modes/interactive/theme/theme.ts";
 import { type JobsClient, openJobsClient } from "./jobs-transport.ts";
 import {
 	type JobDetails,
@@ -134,71 +131,10 @@ async function showJobText(
 	actions: string[],
 	permission = false,
 ): Promise<string | undefined> {
-	return ui.custom<string | undefined>(
-		(tui, theme, keybindings, done) => {
-			const heading = new Text(theme.fg("accent", visible(title)), 1, 0);
-			const contents = new Text(visible(text), 1, 0);
-			const actionList = new SelectList(
-				actions.map((label) => ({ label, value: label })),
-				actions.length,
-				getSelectListTheme(),
-			);
-			actionList.onSelect = ({ value }) => done(value);
-			actionList.onCancel = () => done(undefined);
-			const hints = new Text(
-				[
-					actions.length > 1 ? rawKeyHint("↑↓", "navigate") : "",
-					keyHint("tui.select.confirm", "select"),
-					keyHint("tui.select.cancel", "cancel"),
-				]
-					.filter(Boolean)
-					.join("  "),
-				1,
-				0,
-			);
-			const position = new Text("", 1, 0);
-			let offset = 0;
-			let pageSize = 1;
-			return {
-				capturesViewportInput: true,
-				render(width) {
-					const header = heading.render(width);
-					const actionLines = actionList.render(width);
-					const hintLines = hints.render(width);
-					pageSize = Math.max(1, tui.terminal.rows - header.length - actionLines.length - hintLines.length - 8);
-					const lines = contents.render(width);
-					offset = Math.max(0, Math.min(offset, lines.length - pageSize));
-					position.setText(
-						lines.length > pageSize
-							? theme.fg("muted", `Lines ${offset + 1}–${offset + pageSize} of ${lines.length}`) +
-									` · ${keyHint("tui.select.pageUp", "previous page")} · ${keyHint("tui.select.pageDown", "next page")}`
-							: "",
-					);
-					return [
-						...header,
-						"",
-						...lines.slice(offset, offset + pageSize),
-						...position.render(width),
-						"",
-						...actionLines,
-						...hintLines,
-					];
-				},
-				invalidate() {
-					heading.invalidate();
-					contents.invalidate();
-				},
-				handleInput(data) {
-					if (keybindings.matches(data, "tui.select.pageUp")) offset -= pageSize;
-					else if (keybindings.matches(data, "tui.select.pageDown")) offset += pageSize;
-					else if (actions.length === 1 && keybindings.matches(data, "tui.select.up")) offset--;
-					else if (actions.length === 1 && keybindings.matches(data, "tui.select.down")) offset++;
-					else actionList.handleInput(data);
-					tui.requestRender();
-				},
-			};
-		},
-		permission ? { blocked: { kind: "permission", message: title } } : undefined,
+	return ui.select(
+		`${visible(title)}\n${visible(text)}`,
+		actions,
+		permission ? { blockedKind: "permission" } : undefined,
 	);
 }
 

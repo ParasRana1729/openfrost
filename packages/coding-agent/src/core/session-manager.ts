@@ -32,6 +32,8 @@ import { basename, dirname, join, resolve } from "path";
 import { createInterface } from "readline";
 import { StringDecoder } from "string_decoder";
 import { APP_NAME, getAgentDir as getDefaultAgentDir, getSessionsDir } from "../config.ts";
+import type { TurnEndStatus } from "../openfrost/turn-lifecycle.ts";
+import type { TURN_END_TYPE, TURN_START_TYPE } from "../openfrost/verified-outcomes.ts";
 import { normalizePath, pathsEqual, resolvePath } from "../utils/paths.ts";
 import {
 	type BashExecutionMessage,
@@ -248,6 +250,8 @@ export interface SessionInfo {
 	modified: Date;
 	messageCount: number;
 	firstMessage: string;
+	lastPrompt?: string;
+	lastTurnStatus?: TurnEndStatus | "interrupted";
 	allMessagesText: string;
 }
 
@@ -841,6 +845,26 @@ function getMessageActivityTime(entry: SessionMessageEntry): number | undefined 
 	return Number.isNaN(t) ? undefined : t;
 }
 
+// Keep discovery independent of the OpenFrost runtime, which itself imports SessionManager.
+const turnStartType: typeof TURN_START_TYPE = "openfrost.turn-start.v1";
+const turnEndType: typeof TURN_END_TYPE = "openfrost.turn-end.v1";
+
+interface ListedTurn {
+	id: string;
+	prompt: string;
+	status?: SessionInfo["lastTurnStatus"];
+}
+
+function updateListedTurn(turn: ListedTurn, entry: CustomEntry): ListedTurn {
+	const data = entry.data;
+	if (!data || typeof data !== "object" || !("turnId" in data) || data.turnId !== turn.id) return turn;
+	if (entry.customType === turnStartType && !turn.status) return { ...turn, status: "interrupted" };
+	if (entry.customType !== turnEndType || !("status" in data)) return turn;
+	if ("answerId" in data && typeof data.answerId !== "string") return turn;
+	const { status } = data;
+	return status === "saved" || status === "canceled" || status === "failed" ? { ...turn, status } : turn;
+}
+
 async function buildSessionInfo(
 	filePath: string,
 	signal?: AbortSignal,
@@ -854,6 +878,10 @@ async function buildSessionInfo(
 		const allMessages: string[] = [];
 		let name: string | undefined;
 		let lastActivityTime: number | undefined;
+		// Share the latest prompt across descendants. A branch can return to an earlier
+		// turn without retaining assistant messages, tool payloads or custom data.
+		const turns = new Map<string, ListedTurn>();
+		let turn: ListedTurn | undefined;
 
 		// No signal for the stream: leaving the loop early stops readline from listening for the stream's
 		// errors, so a later abort would destroy it with an 'error' no listener handles (#11956). The loop
@@ -877,6 +905,14 @@ async function buildSessionInfo(
 					name = entry.name?.trim() || undefined;
 				}
 
+				if (entry.type === "session") continue;
+				turn = entry.parentId ? turns.get(entry.parentId) : undefined;
+				if (entry.type === "message" && entry.message.role === "user") {
+					turn = { id: entry.id, prompt: "", status: turn?.status ? "interrupted" : undefined };
+				} else if (turn && entry.type === "custom") {
+					turn = updateListedTurn(turn, entry);
+				}
+				if (turn) turns.set(entry.id, turn);
 				if (entry.type !== "message") continue;
 				messageCount++;
 
@@ -893,6 +929,7 @@ async function buildSessionInfo(
 				if (!textContent) continue;
 
 				allMessages.push(textContent);
+				if (turn && message.role === "user") turn.prompt = textContent;
 				if (!firstMessage && message.role === "user") {
 					firstMessage = textContent;
 				}
@@ -925,6 +962,8 @@ async function buildSessionInfo(
 			modified,
 			messageCount,
 			firstMessage: firstMessage || "(no messages)",
+			lastPrompt: turn?.prompt || undefined,
+			lastTurnStatus: turn?.status,
 			allMessagesText: allMessages.join(" "),
 		};
 	} catch {

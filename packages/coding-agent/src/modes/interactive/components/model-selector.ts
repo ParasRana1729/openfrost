@@ -7,8 +7,11 @@ import {
 	getSelectPageIndex,
 	Input,
 	Spacer,
+	sliceByColumn,
 	Text,
 	type TUI,
+	truncateToWidth,
+	visibleWidth,
 } from "@earendil-works/pi-tui";
 import type { ModelRuntime } from "../../../core/model-runtime.ts";
 import { refreshModelCatalogs } from "../model-catalog-refresh.ts";
@@ -16,6 +19,17 @@ import { getDistinctModelName, getModelSelectorSearchText } from "../model-searc
 import { theme } from "../theme/theme.ts";
 import { DynamicBorder } from "./dynamic-border.ts";
 import { keyDisplayText, keyHint } from "./keybinding-hints.ts";
+import {
+	alpineKeyHint,
+	dialogField,
+	dialogHeading,
+	dialogHints,
+	dialogInput,
+	dialogNavigationHint,
+	dialogOption,
+	isOpenFrostTheme,
+	OpenFrostDialog,
+} from "./openfrost-dialog.ts";
 
 interface ModelItem {
 	provider: string;
@@ -36,6 +50,18 @@ interface DefaultModelReference {
 type ModelScope = "all" | "scoped";
 
 const MAX_VISIBLE = 10;
+
+function modelLabel(item: ModelItem, width: number): string {
+	const label = `${item.provider}/${item.id}`;
+	if (visibleWidth(label) <= width) return label;
+	// Keep the model suffix visible when variants share a long prefix.
+	const idWidth = visibleWidth(item.id);
+	const provider = truncateToWidth(item.provider, Math.max(Math.floor(width / 2), width - idWidth - 1), "…");
+	const room = width - visibleWidth(provider) - 1;
+	const tail = Math.max(0, Math.floor(room / 3));
+	const suffix = sliceByColumn(item.id, Math.max(0, idWidth - tail), tail, true);
+	return `${provider}/${truncateToWidth(item.id, room, `…${suffix}`)}`;
+}
 
 /**
  * Component that renders a model selector with search
@@ -76,6 +102,11 @@ export class ModelSelectorComponent extends Container implements Focusable {
 	private readonly refreshAbortController = new AbortController();
 	private refreshTimeout?: ReturnType<typeof setTimeout>;
 	private closed = false;
+	private readonly alpine = isOpenFrostTheme();
+	private pageSize = MAX_VISIBLE;
+	private listWidth = 0;
+	private heading?: Text;
+	private firstVisible = 0;
 
 	constructor(
 		tui: TUI,
@@ -101,26 +132,35 @@ export class ModelSelectorComponent extends Container implements Focusable {
 		this.onSelectAsDefaultCallback = onSelectAsDefault;
 		this.onCancelCallback = onCancel;
 
-		// Add top border
-		this.addChild(new DynamicBorder());
-		this.addChild(new Spacer(1));
+		const dialog = this.alpine ? new OpenFrostDialog() : undefined;
+		const panel = dialog ?? this;
+		if (dialog) {
+			this.addChild(dialog);
+			this.heading = new Text("", 0, 0);
+			dialog.addChild(this.heading);
+		} else {
+			this.addChild(new DynamicBorder());
+			this.addChild(new Spacer(1));
+		}
 
 		// Add hint about model filtering
 		if (scopedModels.length > 0) {
 			this.scopeText = new Text(this.getScopeText(), 0, 0);
-			this.addChild(this.scopeText);
-			this.scopeHintText = new Text(this.getScopeHintText(), 0, 0);
-			this.addChild(this.scopeHintText);
-		} else {
+			panel.addChild(this.scopeText);
+			if (!dialog) {
+				this.scopeHintText = new Text(this.getScopeHintText(), 0, 0);
+				panel.addChild(this.scopeHintText);
+			}
+		} else if (!dialog) {
 			const hintText = canLogin
 				? "Only showing models from configured providers. Use /login to add providers."
 				: "Showing models from configured providers. Set API keys before launching.";
-			this.addChild(new Text(theme.fg("warning", hintText), 0, 0));
+			panel.addChild(new Text(theme.fg("warning", hintText), 0, 0));
 		}
-		this.addChild(new Spacer(1));
+		if (!dialog) panel.addChild(new Spacer(1));
 
 		// Create search input
-		this.searchInput = new Input();
+		this.searchInput = dialog ? dialogInput("Search models or providers") : new Input();
 		if (initialSearchInput) {
 			this.searchInput.setValue(initialSearchInput);
 		}
@@ -130,18 +170,72 @@ export class ModelSelectorComponent extends Container implements Focusable {
 				this.handleSelect(this.filteredModels[this.selectedIndex].model);
 			}
 		};
-		this.addChild(this.searchInput);
+		panel.addChild(dialog ? dialogField(this.searchInput) : this.searchInput);
 
-		this.addChild(new Spacer(1));
-
-		// Create list container
 		this.listContainer = new Container();
-		this.addChild(this.listContainer);
-
-		this.addChild(new Spacer(1));
-
-		// Hint
-		if (this.onSelectAsDefaultCallback) {
+		if (dialog) {
+			const hints = dialogHints(
+				dialogNavigationHint(),
+				this.onSelectAsDefaultCallback ? alpineKeyHint("app.models.save", "set default") : "",
+				alpineKeyHint("tui.select.confirm", "select"),
+				alpineKeyHint("tui.select.cancel", "cancel"),
+			);
+			const notice = new Text("", 0, 0);
+			const setup = canLogin ? "Use /login to add a provider." : "Set API keys before launching.";
+			dialog.addChild({
+				invalidate: () => this.listContainer.invalidate(),
+				render: (width) => {
+					const empty = this.activeModels.length ? "No matching models" : this.refreshStatusMessage || setup;
+					const message = this.errorMessage || (this.filteredModels.length ? "" : empty);
+					notice.setText(
+						message
+							? theme.fg(this.errorMessage ? "error" : "muted", truncateToWidth(message.split("\n")[0], width))
+							: "",
+					);
+					// Reserve a transcript row, dialog padding, heading, search field and gap above the hints.
+					const footer = width >= 76 ? 3 : 5;
+					const fixed =
+						6 +
+						footer +
+						hints.render(width).length +
+						(this.scopeText?.render(width).length ?? 0) +
+						notice.render(width).length;
+					const pageSize = Math.max(1, this.tui.terminal.rows - fixed);
+					if (this.pageSize !== pageSize || this.listWidth !== width) {
+						this.pageSize = pageSize;
+						this.listWidth = width;
+						this.updateList();
+					}
+					return this.listContainer.render(width);
+				},
+				handleMouse: (event) => {
+					let index = this.selectedIndex;
+					if (event.type === "wheel" && event.wheelDelta) {
+						index = Math.max(0, Math.min(this.filteredModels.length - 1, index + Math.sign(event.wheelDelta)));
+					} else if (event.button === "left" && event.type === "press") {
+						// Wait for click so a drag never moves the highlight.
+						return { handled: true, render: false };
+					} else if (event.button === "left" && event.type === "click") {
+						index = this.firstVisible + event.y;
+					} else {
+						return undefined;
+					}
+					const changed = index !== this.selectedIndex && !!this.filteredModels[index];
+					if (changed) {
+						this.selectedIndex = index;
+						this.updateList();
+					}
+					return { handled: true, focus: event.type === "click", render: changed };
+				},
+			});
+			dialog.addChild(notice);
+			dialog.finish(hints);
+		} else {
+			this.addChild(new Spacer(1));
+			this.addChild(this.listContainer);
+			this.addChild(new Spacer(1));
+		}
+		if (!dialog && this.onSelectAsDefaultCallback) {
 			this.addChild(
 				new Text(
 					theme.fg(
@@ -155,7 +249,7 @@ export class ModelSelectorComponent extends Container implements Focusable {
 		}
 
 		// Add bottom border
-		this.addChild(new DynamicBorder());
+		if (!dialog) this.addChild(new DynamicBorder());
 
 		// Render the current snapshot immediately, then refresh in the background.
 		this.loadModelsFromSnapshot();
@@ -195,19 +289,24 @@ export class ModelSelectorComponent extends Container implements Focusable {
 			timedOut = true;
 			this.refreshAbortController.abort();
 		}, timeoutMs);
+		const timeoutMessage = this.alpine
+			? "Model refresh timed out."
+			: "Model refresh timed out; showing cached models.";
 		try {
 			const result = await refreshModelCatalogs(this.modelRuntime, this.refreshAbortController.signal);
 			if (this.closed) return;
 			this.refreshStatusMessage = "";
 			if (result.aborted && timedOut) {
-				this.errorMessage = "Model refresh timed out; showing cached models.";
+				this.errorMessage = timeoutMessage;
+			} else if (this.alpine && result.errors.size) {
+				this.errorMessage = `Refresh failed for ${[...result.errors.keys()].join(", ")}`;
 			} else if (result.errors.size === 1) {
 				this.errorMessage = `Could not refresh ${result.errors.keys().next().value}; showing cached models.`;
 			} else if (result.errors.size > 1) {
 				this.errorMessage = `Could not refresh ${result.errors.size} model catalogs (${[...result.errors.keys()].join(", ")}); showing cached models.`;
 			} else {
 				this.errorMessage = this.modelRuntime.getError();
-				if (!this.errorMessage) {
+				if (!this.alpine && !this.errorMessage) {
 					this.refreshStatusMessage = "Model catalogs refreshed.";
 					this.refreshStatusSuccess = true;
 				}
@@ -221,8 +320,10 @@ export class ModelSelectorComponent extends Container implements Focusable {
 			if (this.closed) return;
 			this.refreshStatusMessage = "";
 			this.errorMessage = timedOut
-				? "Model refresh timed out; showing cached models."
-				: `Could not refresh model catalogs: ${error instanceof Error ? error.message : String(error)}`;
+				? timeoutMessage
+				: this.alpine
+					? "Model refresh failed."
+					: `Could not refresh model catalogs: ${error instanceof Error ? error.message : String(error)}`;
 			this.updateList();
 			this.tui.requestRender();
 		} finally {
@@ -255,6 +356,13 @@ export class ModelSelectorComponent extends Container implements Focusable {
 	}
 
 	private getScopeText(): string {
+		if (this.alpine) {
+			return (
+				theme.fg("muted", this.scope === "all" ? "All models" : "Scoped models") +
+				"   " +
+				alpineKeyHint("tui.input.tab", "switch scope")
+			);
+		}
 		const allText = this.scope === "all" ? theme.fg("accent", "all") : theme.fg("muted", "all");
 		const scopedText = this.scope === "scoped" ? theme.fg("accent", "scoped") : theme.fg("muted", "scoped");
 		return `${theme.fg("muted", "Scope: ")}${allText}${theme.fg("muted", " | ")}${scopedText}`;
@@ -317,12 +425,18 @@ export class ModelSelectorComponent extends Container implements Focusable {
 
 	private updateList(): void {
 		this.listContainer.clear();
+		const count = this.filteredModels.length;
+		this.heading?.setText(
+			dialogHeading("Choose a model") + theme.fg("muted", `   ${count ? this.selectedIndex + 1 : 0} of ${count}`),
+		);
+		if (this.alpine && !this.listWidth) return;
 
 		const startIndex = Math.max(
 			0,
-			Math.min(this.selectedIndex - Math.floor(MAX_VISIBLE / 2), this.filteredModels.length - MAX_VISIBLE),
+			Math.min(this.selectedIndex - Math.floor(this.pageSize / 2), this.filteredModels.length - this.pageSize),
 		);
-		const endIndex = Math.min(startIndex + MAX_VISIBLE, this.filteredModels.length);
+		const endIndex = Math.min(startIndex + this.pageSize, this.filteredModels.length);
+		this.firstVisible = startIndex;
 
 		// Show visible slice of filtered models
 		for (let i = startIndex; i < endIndex; i++) {
@@ -333,6 +447,13 @@ export class ModelSelectorComponent extends Container implements Focusable {
 			const isCurrent = modelsAreEqual(this.currentModel, item.model);
 			const isDefault = this.isDefaultModel(item.model);
 			const defaultBadge = isDefault ? theme.fg("muted", " · default") : "";
+			if (this.alpine) {
+				const available = Math.max(1, this.listWidth - 4 - visibleWidth(defaultBadge));
+				this.listContainer.addChild(
+					dialogOption(modelLabel(item, available) + defaultBadge, isSelected, isCurrent),
+				);
+				continue;
+			}
 
 			const cursor = isSelected ? theme.fg("accent", "→ ") : "  ";
 			const currentMarker = isCurrent ? theme.fg("accent", "✓ ") : "  ";
@@ -341,9 +462,9 @@ export class ModelSelectorComponent extends Container implements Focusable {
 			const nameText = name ? theme.fg("muted", ` (${name})`) : "";
 			const providerBadge = theme.fg("muted", `[${item.provider}]`);
 			const line = `${cursor}${currentMarker}${modelText}${nameText} ${providerBadge}${defaultBadge}`;
-
 			this.listContainer.addChild(new Text(line, 0, 0));
 		}
+		if (this.alpine) return;
 
 		// Add scroll indicator if needed
 		if (startIndex > 0 || endIndex < this.filteredModels.length) {
@@ -363,7 +484,8 @@ export class ModelSelectorComponent extends Container implements Focusable {
 		} else {
 			const selected = this.filteredModels[this.selectedIndex];
 			this.listContainer.addChild(new Spacer(1));
-			this.listContainer.addChild(new Text(theme.fg("muted", `  Model Name: ${selected.model.name}`), 0, 0));
+			const detail = `  Model Name: ${selected.model.name}`;
+			this.listContainer.addChild(new Text(theme.fg("muted", detail), 0, 0));
 		}
 		if (this.refreshStatusMessage) {
 			this.listContainer.addChild(new Spacer(1));
@@ -375,7 +497,7 @@ export class ModelSelectorComponent extends Container implements Focusable {
 
 	handleInput(keyData: string): void {
 		const kb = getKeybindings();
-		const pageIndex = getSelectPageIndex(kb, keyData, this.selectedIndex, this.filteredModels.length, MAX_VISIBLE);
+		const pageIndex = getSelectPageIndex(kb, keyData, this.selectedIndex, this.filteredModels.length, this.pageSize);
 		if (kb.matches(keyData, "tui.input.tab")) {
 			if (this.scopedModelItems.length > 0) {
 				const nextScope: ModelScope = this.scope === "all" ? "scoped" : "all";

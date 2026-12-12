@@ -8,19 +8,44 @@ import {
 	getKeybindings,
 	Input,
 	Spacer,
+	sliceByColumn,
 	Text,
+	type TuiMouseEvent,
+	type TuiMouseEventResult,
 	truncateToWidth,
 	visibleWidth,
 } from "@earendil-works/pi-tui";
 import { KeybindingsManager } from "../../../core/keybindings.ts";
 import type { SessionInfo, SessionListProgress } from "../../../core/session-manager.ts";
+import { SOURCE_MARKER } from "../../../openfrost/verified-outcomes.ts";
 import { canonicalizePath, getPathComparisonKey, shortenHomePath } from "../../../utils/paths.ts";
 import { theme } from "../theme/theme.ts";
 import { DynamicBorder } from "./dynamic-border.ts";
 import { keyHint, keyText } from "./keybinding-hints.ts";
+import {
+	alpineKeyHint,
+	dialogField,
+	dialogHeading,
+	dialogHints,
+	dialogInput,
+	dialogNavigationHint,
+	isOpenFrostTheme,
+	OpenFrostDialog,
+} from "./openfrost-dialog.ts";
 import { filterAndSortSessions, hasSessionName, type NameFilter, type SortMode } from "./session-selector-search.ts";
 
 type SessionScope = "current" | "all";
+
+function cleanPrompt(text: string): string {
+	const marker = text.indexOf(SOURCE_MARKER);
+	return (marker < 0 ? text : text.slice(0, marker)).replace(/[\p{Cc}\s]+/gu, " ").trim();
+}
+
+function detailTail(text: string, width: number): string {
+	const length = visibleWidth(text);
+	if (length <= width) return text;
+	return `…${sliceByColumn(text, length - width + 1, Math.max(0, width - 1), true)}`;
+}
 
 function formatSessionDate(date: Date): string {
 	const now = new Date();
@@ -55,6 +80,7 @@ class SessionSelectorHeader implements Component {
 	private statusMessage: { type: "info" | "error"; message: string } | null = null;
 	private statusTimeout: ReturnType<typeof setTimeout> | null = null;
 	private showRenameHint = false;
+	showMore = false;
 
 	constructor(scope: SessionScope, sortMode: SortMode, nameFilter: NameFilter, requestRender: () => void) {
 		this.scope = scope;
@@ -119,9 +145,21 @@ class SessionSelectorHeader implements Component {
 
 	render(width: number): string[] {
 		const title = this.scope === "current" ? "Resume Session (Current Folder)" : "Resume Session (All)";
-		const leftText = theme.bold(title);
-
 		const sortLabel = this.sortMode === "threaded" ? "Threaded" : this.sortMode === "recent" ? "Recent" : "Fuzzy";
+		if (isOpenFrostTheme()) {
+			const heading = dialogHeading("Resume session");
+			const scope = this.scope === "current" ? "Current folder" : "All folders";
+			const progress = this.loadProgress ? ` ${this.loadProgress.loaded}/${this.loadProgress.total}` : "";
+			const labels = [this.loading ? `Loading${progress}` : scope];
+			if (this.nameFilter === "named") labels.push("Named");
+			if (this.sortMode !== "threaded") labels.push(sortLabel);
+			const detail = labels.join(" · ");
+			const gap = width - visibleWidth(heading) - visibleWidth(detail);
+			return gap > 0
+				? [heading + " ".repeat(gap) + theme.fg("muted", detail)]
+				: [truncateToWidth(heading, width), theme.fg("muted", truncateToWidth(detail, width))];
+		}
+		const leftText = theme.bold(title);
 		const sortText = theme.fg("muted", "Sort: ") + theme.fg("accent", sortLabel);
 
 		const nameLabel = this.nameFilter === "all" ? "All" : "Named";
@@ -142,11 +180,58 @@ class SessionSelectorHeader implements Component {
 		const left = truncateToWidth(leftText, availableLeft, "");
 		const spacing = Math.max(0, width - visibleWidth(left) - visibleWidth(rightText));
 
-		// Build hint lines - changes based on state (all branches truncate to width)
+		const heading = `${left}${" ".repeat(spacing)}${rightText}`;
+		return [heading, ...this.renderHints(width)];
+	}
+
+	renderHints(width: number): string[] {
+		if (isOpenFrostTheme()) {
+			const cancel = alpineKeyHint("tui.select.cancel", "cancel");
+			const lines: string[] = [];
+			const gap = width < 36 ? " " : "  ";
+			const append = (...hints: string[]) => {
+				let line = "";
+				for (const hint of hints.filter(Boolean)) {
+					if (line && visibleWidth(line) + gap.length + visibleWidth(hint) > width) {
+						lines.push(line);
+						line = "";
+					}
+					line += (line ? gap : "") + truncateToWidth(hint, width);
+				}
+				if (line) lines.push(line);
+			};
+			if (this.confirmingDeletePath) {
+				append(theme.fg("error", "Delete session?"), alpineKeyHint("tui.select.confirm", "delete"), cancel);
+				return lines;
+			}
+			if (this.statusMessage) {
+				const color = this.statusMessage.type === "error" ? "error" : "accent";
+				lines.push(theme.fg(color, truncateToWidth(this.statusMessage.message, width)));
+			}
+			append(
+				dialogNavigationHint(),
+				alpineKeyHint("tui.select.confirm", "resume"),
+				cancel,
+				alpineKeyHint("tui.input.tab", "scope"),
+				alpineKeyHint("app.tools.expand", this.showMore ? "less" : "more"),
+			);
+			if (this.showMore) {
+				append(
+					alpineKeyHint("app.session.toggleSort", "sort"),
+					alpineKeyHint("app.session.toggleNamedFilter", "named"),
+					alpineKeyHint("app.session.togglePath", this.showPath ? "hide path" : "path"),
+					this.showRenameHint ? alpineKeyHint("app.session.rename", "rename") : "",
+					alpineKeyHint("app.session.delete", "delete"),
+					theme.fg("muted", 're:regex · "exact phrase"'),
+				);
+			}
+			return lines;
+		}
+		const hint = keyHint;
 		let hintLine1: string;
 		let hintLine2: string;
 		if (this.confirmingDeletePath !== null) {
-			const confirmHint = `Delete session? ${keyHint("tui.select.confirm", "confirm")} · ${keyHint("tui.select.cancel", "cancel")}`;
+			const confirmHint = `Delete session? ${hint("tui.select.confirm", "confirm")} · ${hint("tui.select.cancel", "cancel")}`;
 			hintLine1 = theme.fg("error", truncateToWidth(confirmHint, width, "…"));
 			hintLine2 = "";
 		} else if (this.statusMessage) {
@@ -156,23 +241,22 @@ class SessionSelectorHeader implements Component {
 		} else {
 			const pathState = this.showPath ? "(on)" : "(off)";
 			const sep = theme.fg("muted", " · ");
-			const hint1 =
-				keyHint("tui.input.tab", "scope") + sep + theme.fg("muted", 're:<pattern> regex · "phrase" exact');
+			const hint1 = hint("tui.input.tab", "scope") + sep + theme.fg("muted", 're:<pattern> regex · "phrase" exact');
 			const hint2Parts = [
-				keyHint("app.session.toggleSort", "sort"),
-				keyHint("app.session.toggleNamedFilter", "named"),
-				keyHint("app.session.delete", "delete"),
-				keyHint("app.session.togglePath", `path ${pathState}`),
+				hint("app.session.toggleSort", "sort"),
+				hint("app.session.toggleNamedFilter", "named"),
+				hint("app.session.delete", "delete"),
+				hint("app.session.togglePath", `path ${pathState}`),
 			];
 			if (this.showRenameHint) {
-				hint2Parts.push(keyHint("app.session.rename", "rename"));
+				hint2Parts.push(hint("app.session.rename", "rename"));
 			}
 			const hint2 = hint2Parts.join(sep);
 			hintLine1 = truncateToWidth(hint1, width, "…");
 			hintLine2 = truncateToWidth(hint2, width, "…");
 		}
 
-		return [`${left}${" ".repeat(spacing)}${rightText}`, hintLine1, hintLine2];
+		return [hintLine1, hintLine2];
 	}
 }
 
@@ -300,7 +384,9 @@ class SessionList implements Component, Focusable {
 	public onDeleteSession?: (sessionPath: string) => Promise<void>;
 	public onRenameSession?: (sessionPath: string) => void;
 	public onError?: (message: string) => void;
-	private maxVisible: number = 10; // Max sessions visible (one line each)
+	private maxVisible = 10;
+	private readonly rowTargets = new Map<number, SessionInfo>();
+	private readonly header: SessionSelectorHeader;
 
 	// Focusable implementation - propagate to searchInput for IME cursor positioning
 	private _focused = false;
@@ -318,11 +404,13 @@ class SessionList implements Component, Focusable {
 		sortMode: SortMode,
 		nameFilter: NameFilter,
 		keybindings: KeybindingsManager,
+		header: SessionSelectorHeader,
 		currentSessionFilePath?: string,
 	) {
+		this.header = header;
 		this.allSessions = sessions;
 		this.filteredSessions = [];
-		this.searchInput = new Input();
+		this.searchInput = isOpenFrostTheme() ? dialogInput("Search sessions") : new Input();
 		this.showCwd = showCwd;
 		this.sortMode = sortMode;
 		this.nameFilter = nameFilter;
@@ -415,6 +503,8 @@ class SessionList implements Component, Focusable {
 			return;
 		}
 
+		this.selectionTouched = true;
+		this.pendingSelectedPath = undefined;
 		this.setConfirmingDeletePath(selected.session.path);
 	}
 
@@ -429,10 +519,18 @@ class SessionList implements Component, Focusable {
 		const lines: string[] = [];
 
 		// Render search input
-		lines.push(...this.searchInput.render(width));
-		lines.push(""); // Blank line after search
+		const alpine = isOpenFrostTheme();
+		const search = this.searchInput.render(width);
+		this.rowTargets.clear();
+		lines.push(...(alpine ? search.map((line) => theme.bg("customMessageBg", line)) : search));
+		if (!alpine || !this.header.showMore) lines.push("");
 
 		if (this.filteredSessions.length === 0) {
+			if (alpine) {
+				const message = this.nameFilter === "named" ? "No named sessions found" : "No sessions found";
+				lines.push(theme.fg("muted", truncateToWidth(message, width)));
+				return lines;
+			}
 			let emptyMessage: string;
 			if (this.nameFilter === "named") {
 				const toggleKey = keyText("app.session.toggleNamedFilter");
@@ -452,7 +550,15 @@ class SessionList implements Component, Focusable {
 			return lines;
 		}
 
-		// Calculate visible range with scrolling
+		if (alpine) {
+			// Leave room for the footer and transcript, dialog padding, separators,
+			// search, the focused prompt and the position indicator.
+			const rows = process.stdout.rows || 24;
+			const details = this.showPath || this.showCwd ? 1 : 0;
+			const fixed =
+				10 + details + lines.length + this.header.render(width).length + this.header.renderHints(width).length;
+			this.maxVisible = Math.max(1, Math.min(10, rows - fixed));
+		}
 		const startIndex = Math.max(
 			0,
 			Math.min(this.selectedIndex - Math.floor(this.maxVisible / 2), this.filteredSessions.length - this.maxVisible),
@@ -473,12 +579,42 @@ class SessionList implements Component, Focusable {
 			// Session display text (name or first message)
 			const hasName = !!session.name;
 			const displayText = session.name ?? session.firstMessage;
+			if (alpine) {
+				this.rowTargets.set(lines.length, session);
+				const title = cleanPrompt(displayText);
+				const status = session.lastTurnStatus;
+				const state = status ? status[0].toUpperCase() + status.slice(1) : "";
+				const age = formatSessionDate(session.modified);
+				const mark = isCurrent ? theme.fg("success", " ✓") : "  ";
+				const metadata = theme.fg("muted", state ? `${state}  ${age}` : age) + mark;
+				const available = Math.max(0, width - visibleWidth(metadata) - 3);
+				const tree = visibleWidth(prefix) + 6 <= available ? prefix : "";
+				const label = truncateToWidth(title, available - visibleWidth(tree), "…");
+				const cursor = isSelected ? theme.fg("accent", "→ ") : "  ";
+				const text = theme.fg(isConfirmingDelete ? "error" : "text", label);
+				const left = cursor + theme.fg("dim", tree) + (isSelected ? theme.bold(text) : text);
+				const gap = Math.max(1, width - visibleWidth(left) - visibleWidth(metadata));
+				const row = truncateToWidth(left + " ".repeat(gap) + metadata, width);
+				lines.push(isSelected ? theme.bg("selectedBg", row) : row);
+				if (isSelected) {
+					const prompt = cleanPrompt(session.lastPrompt ?? "");
+					if (prompt && (prompt !== title || label !== title) && !this.header.showMore) {
+						const preview =
+							prompt === title ? detailTail(prompt, width - 2) : truncateToWidth(prompt, width - 2, "…");
+						lines.push(theme.fg("muted", truncateToWidth(`  ${preview}`, width)));
+					}
+					const path = this.showPath ? session.path : this.showCwd ? session.cwd : "";
+					if (path) {
+						const short = shortenHomePath(path).replace(/\p{Cc}/gu, " ");
+						const tail = detailTail(short, width - 2);
+						lines.push(theme.fg("muted", truncateToWidth(`  ${tail}`, width)));
+					}
+				}
+				continue;
+			}
 			const normalizedMessage = displayText.replace(/[\x00-\x1f\x7f]/g, " ").trim();
-
-			// Right side: message count and age
 			const age = formatSessionDate(session.modified);
-			const msgCount = String(session.messageCount);
-			let rightPart = `${msgCount} ${age}`;
+			let rightPart = `${session.messageCount} ${age}`;
 			if (this.showCwd && session.cwd) {
 				rightPart = `${shortenHomePath(session.cwd)} ${rightPart}`;
 			}
@@ -533,6 +669,27 @@ class SessionList implements Component, Focusable {
 		return lines;
 	}
 
+	handleMouse(event: TuiMouseEvent): TuiMouseEventResult | undefined {
+		if (!isOpenFrostTheme()) return undefined;
+		if (this.confirmingDeletePath) return { handled: true };
+		if (!this.filteredSessions.length) return undefined;
+		if (event.type === "wheel" && event.wheelDelta) {
+			const next = this.selectedIndex + Math.sign(event.wheelDelta);
+			this.selectedIndex = Math.max(0, Math.min(this.filteredSessions.length - 1, next));
+		} else if (event.type === "click" && event.button === "left") {
+			const target = this.rowTargets.get(event.y);
+			if (!target) return undefined;
+			const index = this.filteredSessions.findIndex(({ session }) => session.path === target.path);
+			if (index < 0) return undefined;
+			this.selectedIndex = index;
+		} else {
+			return undefined;
+		}
+		this.selectionTouched = true;
+		this.pendingSelectedPath = undefined;
+		return { handled: true, focus: event.type === "click" };
+	}
+
 	private buildTreePrefix(node: FlatSessionNode): string {
 		if (node.depth === 0) {
 			return "";
@@ -559,6 +716,11 @@ class SessionList implements Component, Focusable {
 				return;
 			}
 			// Ignore all other keys while confirming
+			return;
+		}
+
+		if (isOpenFrostTheme() && kb.matches(keyData, "app.tools.expand")) {
+			this.header.showMore = !this.header.showMore;
 			return;
 		}
 
@@ -747,7 +909,7 @@ export class SessionSelectorComponent extends Container implements Focusable {
 	private allLoad: AbortController | null = null;
 
 	private mode: "list" | "rename" = "list";
-	private renameInput = new Input();
+	private renameInput = isOpenFrostTheme() ? dialogInput("Session name") : new Input();
 	private renameTargetPath: string | null = null;
 
 	// Focusable implementation - propagate to sessionList for IME cursor positioning
@@ -766,6 +928,18 @@ export class SessionSelectorComponent extends Container implements Focusable {
 
 	private buildBaseLayout(content: Component, options?: { showHeader?: boolean }): void {
 		this.clear();
+		if (isOpenFrostTheme()) {
+			const dialog = new OpenFrostDialog();
+			dialog.addChild(this.header);
+			dialog.addChild(new Spacer(1));
+			dialog.addChild(content);
+			dialog.finish({
+				invalidate: () => this.header.invalidate(),
+				render: (width) => this.header.renderHints(width),
+			});
+			this.addChild(dialog);
+			return;
+		}
 		this.addChild(new Spacer(1));
 		this.addChild(new DynamicBorder((s) => theme.fg("accent", s)));
 		this.addChild(new Spacer(1));
@@ -810,6 +984,7 @@ export class SessionSelectorComponent extends Container implements Focusable {
 			this.sortMode,
 			this.nameFilter,
 			this.keybindings,
+			this.header,
 			currentSessionFilePath,
 		);
 
@@ -911,6 +1086,19 @@ export class SessionSelectorComponent extends Container implements Focusable {
 		this.renameTargetPath = sessionPath;
 		this.renameInput.setValue(currentName ?? "");
 		this.renameInput.focused = true;
+
+		if (isOpenFrostTheme()) {
+			const dialog = new OpenFrostDialog();
+			dialog.title("Rename session");
+			dialog.addChild(dialogField(this.renameInput));
+			dialog.finish(
+				dialogHints(alpineKeyHint("tui.input.submit", "save"), alpineKeyHint("tui.select.cancel", "cancel")),
+			);
+			this.clear();
+			this.addChild(dialog);
+			this.requestRender();
+			return;
+		}
 
 		const panel = new Container();
 		panel.addChild(new Text(theme.bold("Rename Session"), 1, 0));

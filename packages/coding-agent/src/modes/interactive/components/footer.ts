@@ -46,7 +46,13 @@ export function formatCwdForFooter(cwd: string, home: string | undefined): strin
 
 export type FooterLayout = (
 	width: number,
-	fields: { directory: string; stats: string; model: string; statuses: ReadonlyMap<string, string> },
+	fields: {
+		directory: string;
+		stats: string;
+		model: string;
+		statuses: ReadonlyMap<string, string>;
+		contextPercent?: number | null;
+	},
 ) => string[];
 
 interface SessionStats {
@@ -205,10 +211,10 @@ export class FooterComponent implements Component {
 		// Colorize context percentage based on usage
 		let contextPercentStr: string;
 		const autoIndicator = this.autoCompactEnabled ? " (auto)" : "";
-		const contextPercentDisplay =
-			contextPercent === "?"
-				? `?/${formatTokens(contextWindow)}${autoIndicator}`
-				: `${contextPercent}%/${formatTokens(contextWindow)}${autoIndicator}`;
+		const percent = contextPercent === "?" ? "?" : `${contextPercent}%`;
+		const contextPercentDisplay = this.layout
+			? `Context ${percent} of ${formatTokens(contextWindow)}`
+			: `${percent}/${formatTokens(contextWindow)}${autoIndicator}`;
 		if (contextPercentValue > 90) {
 			contextPercentStr = theme.fg("error", contextPercentDisplay);
 		} else if (contextPercentValue > 70) {
@@ -263,7 +269,14 @@ export class FooterComponent implements Component {
 
 		const extensionStatuses = this.footerData.getExtensionStatuses();
 		if (this.layout) {
-			return this.layout(width, { directory: pwd, stats: statsLeft, model: rightSide, statuses: extensionStatuses });
+			const hasModel = state.model && state.model.api !== "unknown";
+			return this.layout(width, {
+				directory: pwd,
+				stats: hasModel ? (statsLeftWidth + 14 <= width ? statsLeft : contextPercentStr) : "",
+				model: hasModel ? `${state.model.provider}/${rightSideWithoutProvider}` : "",
+				contextPercent: hasModel ? contextUsage?.percent : undefined,
+				statuses: extensionStatuses,
+			});
 		}
 
 		const rightSideWidth = visibleWidth(rightSide);

@@ -1,7 +1,8 @@
 import { setKeybindings } from "@earendil-works/pi-tui";
-import { beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { KeybindingsManager } from "../src/core/keybindings.ts";
 import { ExtensionSelectorComponent } from "../src/modes/interactive/components/extension-selector.ts";
+import { alpineKeyHint, dialogNavigationHint } from "../src/modes/interactive/components/openfrost-dialog.ts";
 import { initTheme } from "../src/modes/interactive/theme/theme.ts";
 import { stripAnsi } from "../src/utils/ansi.ts";
 
@@ -78,5 +79,88 @@ describe("extension selector", () => {
 		expect(emptyOutput).toContain("Choose");
 		expect(emptyOutput).toContain("↑↓ navigate");
 		expect(emptyOutput).not.toContain("→");
+	});
+});
+
+describe("OpenFrost dialogs", () => {
+	beforeEach(() => {
+		initTheme("openfrost-dark");
+		setKeybindings(new KeybindingsManager());
+	});
+
+	it("opens on the active permission and keeps the marker separate from keyboard focus", () => {
+		const select = vi.fn();
+		const change = vi.fn();
+		const selector = new ExtensionSelectorComponent(
+			"Choose permissions",
+			["Chat only", "Read only (current)", "Workspace write"],
+			select,
+			vi.fn(),
+			{ onSelectionChange: change },
+		);
+		const output = render(selector);
+		expect(output).toMatch(/→ Read only +✓ {2}$/m);
+		expect(output).not.toContain("✦");
+		expect(output).toContain("↑↓ Move   Enter Select   Esc Cancel");
+		expect(change).not.toHaveBeenCalled();
+		selector.handleInput("\x1b[B");
+		selector.handleInput("\x1b[B");
+		expect(change.mock.calls).toEqual([[2]]);
+		expect(render(selector)).toMatch(/ {2}Read only +✓ {2}$/m);
+		expect(render(selector)).toContain("→ Workspace write");
+		selector.handleInput("\x1b[A");
+		selector.handleInput("\r");
+		expect(select).toHaveBeenCalledWith("Read only (current)");
+	});
+
+	it("previews a clicked or scrolled option but requires confirmation", () => {
+		const select = vi.fn();
+		const change = vi.fn();
+		const selector = new ExtensionSelectorComponent(
+			"Choose a theme",
+			["Trail (current)", "Fir", "Hearth"],
+			select,
+			vi.fn(),
+			{
+				onSelectionChange: change,
+			},
+		);
+		const lines = render(selector).split("\n");
+		const y = lines.findIndex((line) => line.includes("Hearth"));
+		const bounds = {
+			x: 5,
+			y,
+			screenX: 5,
+			screenY: y,
+			width: 80,
+			height: lines.length,
+			shift: false,
+			alt: false,
+			ctrl: false,
+		};
+		expect(selector.handleMouse({ ...bounds, type: "click", button: "left" })?.focusTarget).toBe(selector);
+		expect(render(selector)).toContain("→ Hearth");
+		expect(selector.handleMouse({ ...bounds, type: "wheel", button: "none", wheelDelta: -3 })?.handled).toBe(true);
+		expect(render(selector)).toContain("→ Fir");
+		expect(change.mock.calls).toEqual([[2], [1]]);
+		expect(select).not.toHaveBeenCalled();
+		selector.handleInput("\r");
+		expect(select).toHaveBeenCalledWith("Fir");
+	});
+
+	it("formats configured shortcuts and omits unbound actions", () => {
+		expect(stripAnsi(alpineKeyHint("tui.input.tab", "switch scope"))).toBe("Tab Switch scope");
+		expect(stripAnsi(alpineKeyHint("app.models.save", "set default"))).toBe("Ctrl+S Set default");
+		setKeybindings(
+			new KeybindingsManager({
+				"tui.select.up": "ctrl+p",
+				"tui.select.down": "ctrl+n",
+				"tui.select.confirm": "ctrl+g",
+				"app.models.save": [],
+			}),
+		);
+		expect(stripAnsi(dialogNavigationHint())).toBe("Ctrl+P/Ctrl+N Move");
+		expect(stripAnsi(alpineKeyHint("tui.select.confirm", "select"))).toBe("Ctrl+G Select");
+		expect(alpineKeyHint("app.models.save", "set default")).toBe("");
 	});
 });

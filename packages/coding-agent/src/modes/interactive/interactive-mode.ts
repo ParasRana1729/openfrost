@@ -21,7 +21,6 @@ import type {
 	AutocompleteItem,
 	AutocompleteProvider,
 	EditorComponent,
-	EditorTheme,
 	Keybinding,
 	KeyId,
 	MarkdownTheme,
@@ -151,7 +150,7 @@ import { AssistantMessageComponent } from "./components/assistant-message.ts";
 import { BashExecutionComponent } from "./components/bash-execution.ts";
 import { BranchSummaryMessageComponent } from "./components/branch-summary-message.ts";
 import { CompactionSummaryMessageComponent } from "./components/compaction-summary-message.ts";
-import { CustomEditor } from "./components/custom-editor.ts";
+import { CustomEditor, type CustomEditorTheme } from "./components/custom-editor.ts";
 import { CustomEntryComponent } from "./components/custom-entry.ts";
 import { CustomMessageComponent } from "./components/custom-message.ts";
 import { DynamicBorder } from "./components/dynamic-border.ts";
@@ -159,7 +158,7 @@ import { EarendilAnnouncementComponent } from "./components/earendil-announcemen
 import { playArmin3d, playPiLogo3d } from "./components/easter-egg-3d.lazy.ts";
 import { ExtensionEditorComponent } from "./components/extension-editor.ts";
 import { ExtensionInputComponent } from "./components/extension-input.ts";
-import { ExtensionSelectorComponent } from "./components/extension-selector.ts";
+import { ExtensionSelectorComponent, type ExtensionSelectorOptions } from "./components/extension-selector.ts";
 import { FooterComponent, type FooterLayout, formatTokens } from "./components/footer.ts";
 import { formatKeyText, keyDisplayText, keyHint, keyText, rawKeyHint } from "./components/keybinding-hints.ts";
 import { LoginDialogComponent } from "./components/login-dialog.ts";
@@ -494,11 +493,16 @@ export interface InteractiveModeOptions {
 	};
 	/** Visual treatment for a packaged host. Shared input, transcript and session behavior stays native. */
 	presentation?: {
-		header: (cwd: string, requestRender?: () => void) => Component & { dispose?(): void };
+		header: (
+			cwd: string,
+			requestRender?: () => void,
+			getWelcomeRows?: () => number,
+			runCommand?: (command: string) => void,
+		) => Component & { dispose?(): void };
 		canvasLine: (line: string, width: number) => string;
 		userMessage: (body: Component) => Component;
 		assistantMessage: (body: Component) => Component;
-		editor: Pick<EditorTheme, "contentLine" | "placeholder">;
+		editor: Pick<CustomEditorTheme, "contentLine" | "placeholder" | "idleBorder">;
 		codeBlock: MarkdownTheme["frameCodeBlock"];
 		footer: FooterLayout;
 	};
@@ -1178,9 +1182,27 @@ export class InteractiveMode {
 
 		// Add header with keybindings from config (unless silenced)
 		if (this.options.presentation) {
-			this.builtInHeader = this.options.presentation.header(this.sessionManager.getCwd(), () => {
-				this.ui.requestRender();
-			});
+			this.builtInHeader = this.options.presentation.header(
+				this.sessionManager.getCwd(),
+				() => {
+					this.ui.requestRender();
+				},
+				() => {
+					if (
+						this.chatContainer.children.length ||
+						!this.defaultEditor.focused ||
+						this.defaultEditor.getLines().length > 1
+					) {
+						return 0;
+					}
+					// A scrollable completion list adds one row for its position indicator.
+					const completions = this.defaultEditor.isShowingAutocomplete()
+						? this.defaultEditor.getAutocompleteMaxVisible() + 1
+						: 0;
+					return Math.max(0, this.ui.terminal.rows - completions);
+				},
+				(command) => this.runHeaderCommand(command),
+			);
 			this.headerContainer.addChild(this.builtInHeader);
 			this.headerContainer.addChild(new Spacer(1));
 		} else if (this.shouldShowStartupHeader()) {
@@ -2605,10 +2627,11 @@ export class InteractiveMode {
 	}
 
 	private showWorkingStatusIndicator(): void {
-		const colorFn = isEmbeddedStatus(this.editor)
-			? (text: string) =>
-					(this.editor.borderColor ?? theme.getThinkingBorderColor(this.session.thinkingLevel || "off"))(text)
-			: undefined;
+		const colorFn =
+			!this.options.presentation && isEmbeddedStatus(this.editor)
+				? (text: string) =>
+						(this.editor.borderColor ?? theme.getThinkingBorderColor(this.session.thinkingLevel || "off"))(text)
+				: undefined;
 		this.showStatusIndicator(
 			new WorkingStatusIndicator(
 				this.ui,
@@ -2987,7 +3010,7 @@ export class InteractiveMode {
 	private showExtensionSelector(
 		title: string,
 		options: string[],
-		opts?: ExtensionUIDialogOptions,
+		opts?: ExtensionUIDialogOptions & Pick<ExtensionSelectorOptions, "onSelectionChange">,
 	): Promise<string | undefined> {
 		return new Promise((resolve) => {
 			if (opts?.signal?.aborted) {
@@ -3009,7 +3032,12 @@ export class InteractiveMode {
 				options,
 				(option) => finish(option),
 				() => finish(undefined),
-				{ tui: this.ui, timeout: opts?.timeout, onToggleToolsExpanded: () => this.toggleToolOutputExpansion() },
+				{
+					tui: this.ui,
+					timeout: opts?.timeout,
+					onSelectionChange: opts?.onSelectionChange,
+					onToggleToolsExpanded: () => this.toggleToolOutputExpansion(),
+				},
 			);
 			this.pushExtensionDialog(selector, dialogBlockedStatus(opts?.blockedKind ?? "question", title));
 		});
@@ -3455,6 +3483,31 @@ export class InteractiveMode {
 		this.showStatus("Startup is still in progress");
 	}
 
+	private runHeaderCommand(command: string): void {
+		if (
+			!this.onInputCallback ||
+			!this.session.isIdle ||
+			this.session.isBashRunning ||
+			this.renderer.hasOverlayEntries ||
+			this.renderer.getFocusedComponent() !== this.editor ||
+			(this.options.allowedSlashCommands && !this.options.allowedSlashCommands.has(command.slice(1)))
+		) {
+			return;
+		}
+
+		switch (command) {
+			case "/resume":
+				this.showSessionSelector();
+				break;
+			case "/model":
+				this.showModelSelector();
+				break;
+			case "/jobs":
+				if (this.isExtensionCommand(command)) this.onInputCallback(command);
+				break;
+		}
+	}
+
 	private setupEditorSubmitHandler(): void {
 		this.defaultEditor.onSubmit = async (text: string) => {
 			text = text.trim();
@@ -3475,16 +3528,20 @@ export class InteractiveMode {
 				const labels = themePicker.choices.map(({ label, setting }) =>
 					setting === current ? `${label} (current)` : label,
 				);
-				const selected = await this.showExtensionSelector("Choose a theme", labels);
+				const selected = await this.showExtensionSelector("Choose a theme", labels, {
+					onSelectionChange: (index) => this.themeController.preview(themePicker.choices[index].setting),
+				});
 				const choice = selected === undefined ? undefined : themePicker.choices[labels.indexOf(selected)];
-				if (choice && choice.setting !== current) {
-					try {
-						themePicker.save(choice.setting);
-						this.themeController.setThemeSetting(choice.setting);
-						this.ui.requestRender();
-					} catch (error) {
-						this.showError(`Could not save theme: ${error instanceof Error ? error.message : String(error)}`);
-					}
+				if (!choice || choice.setting === current) {
+					this.themeController.preview(current ?? SYSTEM_THEME_NAME);
+					return;
+				}
+				try {
+					themePicker.save(choice.setting);
+					this.themeController.setThemeSetting(choice.setting);
+				} catch (error) {
+					this.themeController.preview(current ?? SYSTEM_THEME_NAME);
+					this.showError(`Could not save theme: ${error instanceof Error ? error.message : String(error)}`);
 				}
 				return;
 			}

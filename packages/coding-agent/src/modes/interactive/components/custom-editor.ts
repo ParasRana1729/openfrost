@@ -2,6 +2,17 @@ import { Editor, type EditorOptions, type EditorTheme, type TUI, visibleWidth } 
 import type { AppKeybinding, KeybindingsManager } from "../../../core/keybindings.ts";
 import type { StatusIndicator } from "./status-indicator.ts";
 
+export interface CustomEditorTheme extends EditorTheme {
+	/** Custom borders receive the number of draft lines outside the viewport. The top can include a working indicator. */
+	idleBorder?: (
+		edge: "top" | "bottom" | "hints",
+		width: number,
+		working: boolean,
+		status?: string,
+		hiddenLineCount?: number,
+	) => string | undefined;
+}
+
 export type CustomEditorOptions = EditorOptions & {
 	/** Render working, compaction, summarization, and retry status in the editor's top border. */
 	embedWorkingStatus?: boolean;
@@ -13,6 +24,7 @@ export type CustomEditorOptions = EditorOptions & {
 export class CustomEditor extends Editor {
 	private keybindings: KeybindingsManager;
 	private workingStatusIndicator: StatusIndicator | undefined;
+	private readonly idleBorder?: CustomEditorTheme["idleBorder"];
 	public readonly embedWorkingStatus: boolean;
 	public actionHandlers: Map<AppKeybinding, () => void> = new Map();
 
@@ -23,8 +35,9 @@ export class CustomEditor extends Editor {
 	/** Handler for extension-registered shortcuts. Returns true if handled. */
 	public onExtensionShortcut?: (data: string) => boolean;
 
-	constructor(tui: TUI, theme: EditorTheme, keybindings: KeybindingsManager, options?: CustomEditorOptions) {
+	constructor(tui: TUI, theme: CustomEditorTheme, keybindings: KeybindingsManager, options?: CustomEditorOptions) {
 		super(tui, theme, options);
+		this.idleBorder = theme.idleBorder;
 		this.keybindings = keybindings;
 		this.embedWorkingStatus = options?.embedWorkingStatus ?? false;
 	}
@@ -33,14 +46,30 @@ export class CustomEditor extends Editor {
 		this.workingStatusIndicator = indicator;
 	}
 
+	override render(width: number): string[] {
+		const lines = super.render(width);
+		if (!this.isShowingAutocomplete()) {
+			const hints = this.idleBorder?.("hints", width, !!this.workingStatusIndicator);
+			if (hints) lines.push(hints);
+		}
+		return lines;
+	}
+
 	protected override renderTopBorder(width: number, hiddenLineCount: number): string {
 		if (!this.embedWorkingStatus || !this.workingStatusIndicator || width <= 0) {
+			const border = this.idleBorder?.("top", width, false, "", hiddenLineCount);
+			if (border !== undefined) return border;
 			return super.renderTopBorder(width, hiddenLineCount);
 		}
 
 		let status = this.workingStatusIndicator.renderInBorder(Math.max(1, width - 5));
 		let statusWidth = visibleWidth(status);
 		if (statusWidth === 0) return super.renderTopBorder(width, hiddenLineCount);
+
+		if (this.idleBorder) {
+			const frame = this.idleBorder("top", width, true, status, hiddenLineCount);
+			if (frame !== undefined) return frame;
+		}
 
 		const overflowLabel = hiddenLineCount > 0 ? ` ↑ ${hiddenLineCount} more ` : undefined;
 		const overflowLabelWidth = overflowLabel ? visibleWidth(overflowLabel) : 0;
@@ -76,6 +105,11 @@ export class CustomEditor extends Editor {
 			status +
 			this.borderColor("─".repeat(Math.max(0, width - prefixWidth - statusWidth)))
 		);
+	}
+
+	protected override renderBottomBorder(width: number, hiddenLineCount: number): string {
+		const border = this.idleBorder?.("bottom", width, !!this.workingStatusIndicator, "", hiddenLineCount);
+		return border ?? super.renderBottomBorder(width, hiddenLineCount);
 	}
 
 	/**

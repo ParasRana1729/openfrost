@@ -8,6 +8,16 @@ import { CountdownTimer } from "./countdown-timer.ts";
 import { DynamicBorder } from "./dynamic-border.ts";
 import { keyHint } from "./keybinding-hints.ts";
 
+import {
+	alpineKeyHint,
+	dialogField,
+	dialogHeading,
+	dialogHints,
+	dialogInput,
+	isOpenFrostTheme,
+	OpenFrostDialog,
+} from "./openfrost-dialog.ts";
+
 export interface ExtensionInputOptions {
 	tui?: TUI;
 	timeout?: number;
@@ -35,7 +45,7 @@ export class ExtensionInputComponent extends Container implements Focusable {
 
 	constructor(
 		title: string,
-		_placeholder: string | undefined,
+		placeholder: string | undefined,
 		onSubmit: (value: string) => void,
 		onCancel: () => void,
 		opts?: ExtensionInputOptions,
@@ -46,35 +56,49 @@ export class ExtensionInputComponent extends Container implements Focusable {
 		this.onCancelCallback = onCancel;
 		this.baseTitle = title;
 
-		this.addChild(new DynamicBorder());
-		this.addChild(new Spacer(1));
-
-		this.titleText = new Text(theme.fg("accent", title), 1, 0);
-		this.addChild(this.titleText);
-		if (opts?.description) {
+		const alpine = isOpenFrostTheme();
+		this.input = alpine ? dialogInput(placeholder) : new Input();
+		if (opts?.initialValue) this.input.setValue(opts.initialValue);
+		if (alpine) {
+			const dialog = new OpenFrostDialog();
+			this.titleText = dialog.title(title, opts?.description);
+			dialog.addChild(dialogField(this.input));
+			dialog.finish(
+				dialogHints(alpineKeyHint("tui.select.confirm", "submit"), alpineKeyHint("tui.select.cancel", "cancel")),
+			);
+			this.addChild(dialog);
+		} else {
+			this.addChild(new DynamicBorder());
 			this.addChild(new Spacer(1));
-			this.addChild(new Text(theme.fg("text", opts.description), 1, 0));
+
+			this.titleText = new Text(theme.fg("accent", title), 1, 0);
+			this.addChild(this.titleText);
+			if (opts?.description) {
+				this.addChild(new Spacer(1));
+				this.addChild(new Text(theme.fg("text", opts.description), 1, 0));
+			}
+			this.addChild(new Spacer(1));
+
+			this.addChild(this.input);
+			this.addChild(new Spacer(1));
+			this.addChild(
+				new Text(`${keyHint("tui.select.confirm", "submit")}  ${keyHint("tui.select.cancel", "cancel")}`, 1, 0),
+			);
+			this.addChild(new Spacer(1));
+			this.addChild(new DynamicBorder());
 		}
-		this.addChild(new Spacer(1));
 
 		if (opts?.timeout && opts.timeout > 0 && opts.tui) {
 			this.countdown = new CountdownTimer(
 				opts.timeout,
 				opts.tui,
-				(s) => this.titleText.setText(theme.fg("accent", `${this.baseTitle} (${s}s)`)),
+				(s) => {
+					const label = `${alpine ? title.split("\n")[0] : this.baseTitle} (${s}s)`;
+					this.titleText.setText(alpine ? dialogHeading(label) : theme.fg("accent", label));
+				},
 				() => this.onCancelCallback(),
 			);
 		}
-
-		this.input = new Input();
-		if (opts?.initialValue) this.input.setValue(opts.initialValue);
-		this.addChild(this.input);
-		this.addChild(new Spacer(1));
-		this.addChild(
-			new Text(`${keyHint("tui.select.confirm", "submit")}  ${keyHint("tui.select.cancel", "cancel")}`, 1, 0),
-		);
-		this.addChild(new Spacer(1));
-		this.addChild(new DynamicBorder());
 	}
 
 	handleInput(keyData: string): void {

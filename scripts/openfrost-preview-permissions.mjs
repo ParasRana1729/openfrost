@@ -3,7 +3,6 @@ import { existsSync, linkSync, mkdirSync, readFileSync, symlinkSync, writeFileSy
 import { createRequire } from "node:module";
 import { join, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
-import { stripVTControlCharacters } from "node:util";
 import {
 	projectSessions,
 	quit,
@@ -12,6 +11,7 @@ import {
 	sendHeartbeatStream,
 	sendStreamResponse,
 	startProvider,
+	stripAnsi,
 	until,
 	watch,
 	withScenario,
@@ -116,7 +116,7 @@ await withScenario("permissions", spawn, entry, async ({ root, home, launch, wri
 		const offset = terminal.raw.length;
 		terminal.pty.write("\x1b");
 		await until(
-			() => /Ask Frost|Message Frost/.test(stripVTControlCharacters(terminal.raw.slice(offset))),
+			() => /Ask Frost|Message Frost/.test(stripAnsi(terminal.raw.slice(offset))),
 			label,
 			terminal,
 		);
@@ -127,7 +127,7 @@ await withScenario("permissions", spawn, entry, async ({ root, home, launch, wri
 		const requestNumber = provider.requests.length + (answer === "CHAT_ONLY" || answer === "WRITE_UNAVAILABLE" ? 1 : 2);
 		await send(terminal, prompt);
 		await until(() => {
-			const text = stripVTControlCharacters(terminal.raw.slice(offset));
+			const text = stripAnsi(terminal.raw.slice(offset));
 			const stream = text.indexOf(`STREAM_${requestNumber} `);
 			const reply = stream < 0 ? -1 : text.indexOf(answer, stream);
 			return reply >= 0 && text.indexOf("Last turn: saved", reply) >= 0;
@@ -139,14 +139,14 @@ await withScenario("permissions", spawn, entry, async ({ root, home, launch, wri
 		const offset = terminal.raw.length;
 		await send(terminal, "/permissions");
 		await until(
-			() => stripVTControlCharacters(terminal.raw.slice(offset)).includes(`${current} (current)`),
+			() => new RegExp(`→ ${current} +✓`).test(stripAnsi(terminal.raw.slice(offset))),
 			"Current permission shown",
 			terminal,
 		);
 		const selectOffset = terminal.raw.length;
 		terminal.pty.write(`${keys}\r`);
 		await until(() => {
-			const text = stripVTControlCharacters(terminal.raw.slice(selectOffset));
+			const text = stripAnsi(terminal.raw.slice(selectOffset));
 			return text.includes(`Permissions: ${selected}`) && /Ask Frost|Message Frost/.test(text);
 		}, "Permission changed", terminal);
 	}
@@ -154,7 +154,7 @@ await withScenario("permissions", spawn, entry, async ({ root, home, launch, wri
 	await send(state, "/permissions");
 	await until(() => /Choose permissions|This command is unavailable/.test(state.raw), "Permission command handled", state);
 	assert(state.raw.includes("Choose permissions"), "Preview has no permission picker");
-	assert(state.raw.includes("Chat only (current)"));
+	assert.match(stripAnsi(state.raw), /→ Chat only +✓/);
 	assert(state.raw.includes("Read only"));
 	assert(state.raw.includes("Workspace write"));
 	await cancelPicker(state);
@@ -163,7 +163,7 @@ await withScenario("permissions", spawn, entry, async ({ root, home, launch, wri
 	const rejectedOffset = state.raw.length;
 	await send(state, "/permission");
 	await until(
-		() => stripVTControlCharacters(state.raw.slice(rejectedOffset)).includes("This command is unavailable"),
+		() => stripAnsi(state.raw.slice(rejectedOffset)).includes("This command is unavailable"),
 		"Singular /permission rejected",
 		state,
 	);
@@ -176,7 +176,7 @@ await withScenario("permissions", spawn, entry, async ({ root, home, launch, wri
 	await ask("write notes", "WRITE_UNAVAILABLE");
 	assert.equal(readFileSync(target, "utf8"), "before\n");
 
-	await choose("Read only", "\x1b[B\x1b[B", "Workspace write");
+	await choose("Read only", "\x1b[B", "Workspace write");
 	await ask("write notes", "TOOL_FINISHED");
 	assert.equal(readFileSync(target, "utf8"), "after\n");
 	await ask("edit notes", "TOOL_FINISHED");
@@ -190,7 +190,7 @@ await withScenario("permissions", spawn, entry, async ({ root, home, launch, wri
 	assert.equal(readFileSync(outside, "utf8"), "outside\n");
 	assert(!existsSync(missingTarget), "A denied link write must leave the target missing");
 
-	await choose("Workspace write", "", "Chat only");
+	await choose("Workspace write", "\x1b[A\x1b[A", "Chat only");
 	await ask("chat only", "CHAT_ONLY");
 	const [session] = projectSessions(home, project);
 	const { id } = JSON.parse(readFileSync(session, "utf8").split("\n", 1)[0]);
@@ -199,7 +199,7 @@ await withScenario("permissions", spawn, entry, async ({ root, home, launch, wri
 	const resumed = launch("resumed permissions", project, ["--session", id]);
 	await watch(resumed, "Last turn: saved");
 	await send(resumed, "/permissions");
-	await watch(resumed, "Chat only (current)");
+	await until(() => /→ Chat only +✓/.test(stripAnsi(resumed.raw)), "Restored permission", resumed);
 	await cancelPicker(resumed, "Resumed composer regains focus");
 	await ask("chat only", "CHAT_ONLY", resumed);
 	await quit(resumed);
@@ -209,11 +209,11 @@ await withScenario("permissions", spawn, entry, async ({ root, home, launch, wri
 	const beforeDecline = provider.requests.length;
 	await send(switched, "chat only");
 	await watch(switched, "Share session history?");
-	assert(stripVTControlCharacters(switched.raw).includes("file tool history"));
+	assert(stripAnsi(switched.raw).includes("file tool history"));
 	const declineOffset = switched.raw.length;
 	switched.pty.write("\x1b");
 	await until(
-		() => stripVTControlCharacters(switched.raw.slice(declineOffset)).includes("chat only"),
+		() => stripAnsi(switched.raw.slice(declineOffset)).includes("chat only"),
 		"Declined consent restores draft",
 		switched,
 	);
@@ -223,14 +223,14 @@ await withScenario("permissions", spawn, entry, async ({ root, home, launch, wri
 	const retryOffset = switched.raw.length;
 	switched.pty.write("\r");
 	await until(
-		() => stripVTControlCharacters(switched.raw.slice(retryOffset)).includes("Share session history?"),
+		() => stripAnsi(switched.raw.slice(retryOffset)).includes("Share session history?"),
 		"Resubmitted draft prompts for consent",
 		switched,
 	);
 	const approveOffset = switched.raw.length;
 	switched.pty.write("\r");
 	await until(() => {
-		const text = stripVTControlCharacters(switched.raw.slice(approveOffset));
+		const text = stripAnsi(switched.raw.slice(approveOffset));
 		return text.includes("CHAT_ONLY") && text.indexOf("Last turn: saved", text.indexOf("CHAT_ONLY")) >= 0;
 	}, "Approved fresh-provider reply saved", switched);
 	provider.assertNoErrors();
@@ -261,7 +261,7 @@ await withScenario("permissions", spawn, entry, async ({ root, home, launch, wri
 		crashSessionFile = projectSessions(home, project).find((file) => !priorSessions.has(file));
 		return (
 			crashSecondTurn !== undefined &&
-			stripVTControlCharacters(crash.raw).includes(`STREAM_${crashSecondTurn}`) &&
+			stripAnsi(crash.raw).includes(`STREAM_${crashSecondTurn}`) &&
 			existsSync(crashTarget) &&
 			readFileSync(crashTarget, "utf8") === crashContent &&
 			hasWriteToolResult(crashSessionFile, "crash-boundary.txt")
@@ -271,7 +271,7 @@ await withScenario("permissions", spawn, entry, async ({ root, home, launch, wri
 	const busyOffset = crash.raw.length;
 	await send(crash, "/permissions");
 	await until(
-		() => stripVTControlCharacters(crash.raw.slice(busyOffset)).includes("Wait for the current turn to settle"),
+		() => stripAnsi(crash.raw.slice(busyOffset)).includes("Wait for the current turn to settle"),
 		"Permission change blocked during active turn",
 		crash,
 	);

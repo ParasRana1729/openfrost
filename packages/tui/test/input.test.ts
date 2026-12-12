@@ -35,6 +35,31 @@ describe("Input component", () => {
 	});
 
 	describe("render", () => {
+		it("maps mouse presses from the visible end of the prompt, including styled and wide prompts", () => {
+			for (const prompt of ["", "> ", "\x1b[36m › \x1b[39m", "雪 › "]) {
+				const field = new Input({ prompt });
+				field.setValue("ab雪山");
+				field.render(30);
+				const x = visibleWidth(prompt);
+				field.handleMouse({
+					type: "press",
+					button: "left",
+					x,
+					y: 0,
+					screenX: x,
+					screenY: 0,
+					width: 30,
+					height: 1,
+					ctrl: false,
+					alt: false,
+					shift: false,
+					clickCount: 1,
+				});
+				field.handleInput("X");
+				assert.strictEqual(field.getValue(), "Xab雪山");
+			}
+		});
+
 		it("supports a custom prompt and styled placeholder", () => {
 			const input = new Input({
 				prompt: "",
