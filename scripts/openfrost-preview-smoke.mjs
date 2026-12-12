@@ -397,6 +397,29 @@ export async function withScenario(name, spawnPty, entry, run) {
 	}
 }
 
+async function openThemePicker(state, current) {
+	const offset = state.raw.length;
+	await send(state, "/theme");
+	await until(
+		() => stripAnsi(state.raw.slice(offset)).includes("Esc Cancel"),
+		"Theme picker rendered",
+		state,
+	);
+	const picker = stripAnsi(state.raw.slice(offset));
+	assertContainsAll(picker, ["Choose a theme", "Trail", "Fir", "Hearth", "↑↓ Move", "Enter Select"], "Theme picker");
+	assert(!picker.includes("(current)"));
+	assert.match(picker, new RegExp(`→ ${current} +✓`));
+}
+
+async function previewNextTheme(state, current, label, marker) {
+	const offset = state.raw.length;
+	state.pty.write("\x1b[B");
+	await until(() => {
+		const output = stripAnsi(state.raw.slice(offset));
+		return output.includes(`→ ${label}`) && output.includes(marker) && new RegExp(`${current} +✓`).test(output);
+	}, `Preview ${label}`, state);
+}
+
 async function runCoreScenario(spawnPty, entry, scenario) {
 	await withScenario(scenario, spawnPty, entry, async ({ root, home, launch, writeModels, cleanups }) => {
 		const project = join(root, "project");
@@ -439,12 +462,18 @@ async function runCoreScenario(spawnPty, entry, scenario) {
 		await watch(first, "OpenFrost ready");
 		if (scenario.endsWith("-no-learning")) await watch(first, "Learning disabled");
 		console.log(`Ready status rendered ${Math.round(performance.now() - first.launched)} ms after launch`);
-		await send(first, "/theme");
-		await watch(first, "Hearth");
-		assertContainsAll(first.raw, ["Choose a theme", "Trail (current)", "Fir"], "Theme picker choices");
-		first.pty.write("\x1b[B\r");
-		await watch(first, "●");
-		assert.equal(readFileSync(join(home, "theme"), "utf8").trim(), "openfrost-fir");
+		const themePath = join(home, "theme");
+		await openThemePicker(first, "Trail");
+		await previewNextTheme(first, "Trail", "Fir", "●·●·●·●");
+		assert(!existsSync(themePath), "Preview must not save Fir");
+		const cancelOffset = first.raw.length;
+		first.pty.write("\x1b");
+		await until(() => first.raw.includes("Message Frost…", cancelOffset), "Escape restored Trail", first);
+		assert(!existsSync(themePath), "Cancel must leave the default theme unset");
+		await openThemePicker(first, "Trail");
+		await previewNextTheme(first, "Trail", "Fir", "●·●·●·●");
+		first.pty.write("\r");
+		await until(() => existsSync(themePath) && readFileSync(themePath, "utf8").trim() === "openfrost-fir", "Fir saved", first);
 		await send(first, "! preview-shell-probe");
 		await watch(first, "This command is unavailable");
 		clear(first);
@@ -504,21 +533,20 @@ async function runCoreScenario(spawnPty, entry, scenario) {
 		const crash = launch("crash", project);
 		await watch(crash, "OpenFrost ready");
 		await watch(crash, "●");
-		await send(crash, "/theme");
-		await watch(crash, "Fir (current)");
-		crash.pty.write("\x1b[B\x1b[B\r");
-		await watch(crash, "⌂");
-		assert.equal(readFileSync(join(home, "theme"), "utf8").trim(), "openfrost-hearth");
+		await openThemePicker(crash, "Fir");
+		await previewNextTheme(crash, "Fir", "Hearth", "⌂");
+		assert.equal(readFileSync(themePath, "utf8").trim(), "openfrost-fir");
+		crash.pty.write("\r");
+		await until(() => readFileSync(themePath, "utf8").trim() === "openfrost-hearth", "Hearth saved", crash);
 		await send(crash, "/resume");
 		await watch(crash, "Explain the build failure");
 		crash.pty.write("\r");
 		await watch(crash, "Resumed session");
 		await watch(crash, "ANSWER_COMPLETE");
 		await watch(crash, "Last turn: canceled");
-		await send(crash, "/theme");
-		await watch(crash, "Hearth (current)");
-		crash.pty.write("\r");
-		await until(() => readFileSync(join(home, "theme"), "utf8").trim() === "openfrost-light/openfrost-dark", "Trail restored", crash);
+		await openThemePicker(crash, "Hearth");
+		crash.pty.write("\x1b[A\x1b[A\r");
+		await until(() => readFileSync(themePath, "utf8").trim() === "openfrost-light/openfrost-dark", "Trail restored", crash);
 		assert.equal(requests.length, 2, "Resume must not replay a canceled turn");
 		await send(crash, "Interrupt this turn");
 		await watch(crash, "STREAM_3");

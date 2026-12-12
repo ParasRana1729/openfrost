@@ -1,5 +1,5 @@
 import type { ModelsRefreshResult } from "@earendil-works/pi-ai";
-import { setKeybindings, type TUI } from "@earendil-works/pi-tui";
+import { setKeybindings, type TUI, visibleWidth } from "@earendil-works/pi-tui";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { KeybindingsManager } from "../src/core/keybindings.ts";
 import { ModelSelectorComponent } from "../src/modes/interactive/components/model-selector.ts";
@@ -7,8 +7,8 @@ import { initTheme } from "../src/modes/interactive/theme/theme.ts";
 import { stripAnsi } from "../src/utils/ansi.ts";
 import { createHarness, type Harness } from "./suite/harness.ts";
 
-function createFakeTui(): TUI {
-	return { requestRender: () => {} } as unknown as TUI;
+function createFakeTui(rows = 24): TUI {
+	return { terminal: { rows }, requestRender: () => {} } as unknown as TUI;
 }
 
 function selectedModelId(selector: ModelSelectorComponent): string | undefined {
@@ -62,6 +62,153 @@ describe("model selector", () => {
 		expect(getModelRow("current-model")).toBe(`  ✓ current-model [${currentModel.provider}]`);
 		expect(getModelRow("browsed-model")).toBe(`→   browsed-model [${currentModel.provider}]`);
 		selector.dispose();
+	});
+
+	describe("OpenFrost", () => {
+		beforeEach(() => initTheme("openfrost-dark"));
+		afterEach(() => initTheme("dark"));
+
+		it.each([
+			[36, 18, 5, 4],
+			[47, 20, 5, 6],
+			[80, 24, 3, 13],
+		])("fits results and hints at %ix%i", async (width, rows, footer, minimum) => {
+			harness = await createHarness({
+				models: Array.from({ length: 18 }, (_, index) => ({ id: `model-${index}-with-a-very-long-identifier` })),
+			});
+			const current = harness.getModel("model-0-with-a-very-long-identifier")!;
+			const tui = createFakeTui(rows);
+			const renderRequest = vi.spyOn(tui, "requestRender");
+			const selector = new ModelSelectorComponent(
+				tui,
+				current,
+				harness.session.modelRuntime,
+				[],
+				vi.fn(),
+				vi.fn(),
+				undefined,
+				vi.fn(),
+			);
+			const render = () => selector.render(width).map((line) => stripAnsi(line).trimEnd());
+			await vi.waitFor(() => expect(renderRequest).toHaveBeenCalledTimes(2));
+			const lines = render();
+			const results = lines.filter((line) => line.includes(`${current.provider}/model-`));
+			expect(results.length).toBeGreaterThanOrEqual(minimum);
+			expect(lines.length).toBeLessThanOrEqual(rows - footer - 1);
+			expect(lines.every((line) => visibleWidth(line) <= width)).toBe(true);
+			expect(lines.join("\n")).toMatch(/Choose a model +1 of 18/);
+			expect(lines.join("\n")).toContain("Esc Cancel");
+			expect(lines.join("\n")).not.toMatch(/refreshed|configured providers|\/login/);
+			expect(results[0].trim()).toMatch(/^→ .* ✓$/);
+			selector.handleInput("\x1b[B");
+			expect(render()).toContain(results[0].replace("→", " "));
+			expect(render().join("\n")).toContain(`→ ${current.provider}/model-1-`);
+			selector.handleInput("\x1b[6~");
+			expect(render().join("\n")).toContain(`${results.length + 2} of 18`);
+			selector.dispose();
+		});
+
+		it("shows setup only for an empty catalog and respects login availability", async () => {
+			harness = await createHarness();
+			const runtime = harness.session.modelRuntime;
+			vi.spyOn(runtime, "getAvailableSnapshot").mockReturnValue([]);
+			vi.spyOn(runtime, "refresh").mockResolvedValue({ aborted: false, errors: new Map() });
+			const selector = new ModelSelectorComponent(
+				createFakeTui(18),
+				undefined,
+				runtime,
+				[],
+				vi.fn(),
+				vi.fn(),
+				undefined,
+				undefined,
+				undefined,
+				false,
+			);
+			await vi.waitFor(() => {
+				const lines = stripAnsi(selector.render(36).join("\n"));
+				expect(lines).toContain("Set API keys before launching.");
+				expect(lines).not.toContain("/login");
+			});
+			selector.dispose();
+		});
+
+		it("keeps scope and remapped keys visible with a refresh error", async () => {
+			setKeybindings(new KeybindingsManager({ "app.models.save": "ctrl+r" }));
+			harness = await createHarness({ models: [{ id: "alpha" }, { id: "beta" }] });
+			const runtime = harness.session.modelRuntime;
+			vi.spyOn(runtime, "refresh").mockResolvedValue({
+				aborted: false,
+				errors: new Map([["faux", new Error("offline")]]),
+			});
+			const current = harness.getModel("alpha")!;
+			const save = vi.fn();
+			const selector = new ModelSelectorComponent(
+				createFakeTui(18),
+				current,
+				runtime,
+				[{ model: current }],
+				vi.fn(),
+				vi.fn(),
+				undefined,
+				save,
+				current,
+			);
+			const render = () => stripAnsi(selector.render(36).join("\n"));
+			await vi.waitFor(() => expect(render()).toContain("Refresh failed for faux"));
+			expect(render()).toContain("Scoped models");
+			expect(render()).toContain("1 of 1");
+			expect(render()).toContain("Ctrl+R Set default");
+			expect(render()).toMatch(/→ faux\/alpha · default +✓/);
+			selector.handleInput("\t");
+			expect(render()).toContain("All models");
+			expect(render()).toContain("1 of 2");
+			expect(selector.render(36).length).toBeLessThanOrEqual(12);
+			selector.handleInput("b");
+			selector.handleInput("\x12");
+			expect(save).toHaveBeenCalledWith(harness.getModel("beta"));
+		});
+
+		it("focuses a visible row on click and wheel without applying it", async () => {
+			harness = await createHarness({
+				models: Array.from({ length: 18 }, (_, index) => ({ id: `model-${index}` })),
+			});
+			const onSelect = vi.fn();
+			const save = vi.fn();
+			const selector = new ModelSelectorComponent(
+				createFakeTui(18),
+				undefined,
+				harness.session.modelRuntime,
+				[],
+				onSelect,
+				vi.fn(),
+				undefined,
+				save,
+			);
+			selector.handleInput("\x1b[A");
+			const lines = selector.render(36).map(stripAnsi);
+			const y = lines.findIndex((line) => line.includes("/model-"));
+			const event = {
+				x: 5,
+				y,
+				screenX: 5,
+				screenY: y,
+				width: 36,
+				height: lines.length,
+				shift: false,
+				ctrl: false,
+				alt: false,
+			};
+			selector.handleMouse({ ...event, type: "press", button: "left" });
+			selector.handleMouse({ ...event, type: "click", button: "left" });
+			expect(stripAnsi(selector.render(36).join("\n"))).toContain(`→ ${lines[y].trim()}`);
+			selector.handleMouse({ ...event, type: "wheel", button: "none", wheelDelta: 1 });
+			expect(stripAnsi(selector.render(36).join("\n"))).toContain(`→ ${lines[y + 1].trim()}`);
+			expect(onSelect).not.toHaveBeenCalled();
+			expect(save).not.toHaveBeenCalled();
+			selector.handleInput("\r");
+			expect(onSelect).toHaveBeenCalledWith(expect.objectContaining({ id: lines[y + 1].trim().split("/").at(-1) }));
+		});
 	});
 
 	// #5916

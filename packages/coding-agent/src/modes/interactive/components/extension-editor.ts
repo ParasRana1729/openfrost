@@ -19,6 +19,8 @@ import { getEditorTheme, theme } from "../theme/theme.ts";
 import { DynamicBorder } from "./dynamic-border.ts";
 import { keyHint } from "./keybinding-hints.ts";
 
+import { alpineKeyHint, dialogField, dialogHints, isOpenFrostTheme, OpenFrostDialog } from "./openfrost-dialog.ts";
+
 export interface ExtensionEditorOptions extends EditorOptions {
 	description?: string;
 }
@@ -67,6 +69,32 @@ export class ExtensionEditorComponent extends Container implements Focusable {
 		this.onCancelCallback = onCancel;
 		const { description, ...editorOptions } = options ?? {};
 
+		// Create editor
+		this.editor = new Editor(tui, getEditorTheme(), editorOptions);
+		if (prefill) {
+			this.editor.setText(prefill);
+		}
+		// Wire up Enter to submit (Shift+Enter for newlines, like the main editor)
+		this.editor.onSubmit = (text: string) => {
+			this.onSubmitCallback(text);
+		};
+		if (isOpenFrostTheme()) {
+			const dialog = new OpenFrostDialog();
+			dialog.title(title, description);
+			dialog.addChild(dialogField(this.editor));
+			dialog.addChild(this.externalEditorStatus);
+			dialog.finish(
+				dialogHints(
+					alpineKeyHint("tui.input.submit", "submit"),
+					alpineKeyHint("tui.input.newLine", "new line"),
+					alpineKeyHint("tui.select.cancel", "cancel"),
+					this.externalEditorCommand ? alpineKeyHint("app.editor.external", "external editor") : "",
+				),
+			);
+			this.addChild(dialog);
+			return;
+		}
+
 		// Add top border
 		this.addChild(new DynamicBorder());
 		this.addChild(new Spacer(1));
@@ -79,15 +107,6 @@ export class ExtensionEditorComponent extends Container implements Focusable {
 		}
 		this.addChild(new Spacer(1));
 
-		// Create editor
-		this.editor = new Editor(tui, getEditorTheme(), editorOptions);
-		if (prefill) {
-			this.editor.setText(prefill);
-		}
-		// Wire up Enter to submit (Shift+Enter for newlines, like the main editor)
-		this.editor.onSubmit = (text: string) => {
-			this.onSubmitCallback(text);
-		};
 		this.addChild(this.editor);
 		this.addChild(this.externalEditorStatus);
 

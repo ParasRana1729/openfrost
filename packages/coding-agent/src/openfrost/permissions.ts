@@ -111,7 +111,14 @@ export function registerPermissions(pi: ExtensionAPI, cwd: string, agentDir: str
 			}
 			const labels = MODES.map((mode) => (mode === current ? `${mode.label} (current)` : mode.label));
 			const selection = await ctx.ui.select(
-				"Choose permissions\nFile tools access this project. Their results are sent to the model and saved in the session.",
+				[
+					"Choose permissions",
+					"Chat only blocks file access.",
+					"Read only allows reading project files.",
+					"Workspace write also allows editing, creating and overwriting project files.",
+					"",
+					"File tool results are sent to the model and saved in this session.",
+				].join("\n"),
 				labels,
 				{ blockedKind: "permission" },
 			);

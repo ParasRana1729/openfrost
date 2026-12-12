@@ -29,7 +29,7 @@ import { runJobsWorker } from "./jobs-worker.ts";
 import { excludedPreviewTools, registerPermissions } from "./permissions.ts";
 import { AMD_TOKEN_FACTORY_ID, createPreviewModelRuntime } from "./preview-models.ts";
 import { openProjectStorage, recoverProjectSessions } from "./storage.ts";
-import { trailPresentation } from "./trail.ts";
+import { createTrailPresentation } from "./trail.ts";
 import { LEASE_LOST_MESSAGE } from "./turn-lifecycle.ts";
 
 const OPENFROST_VERSION = PACKAGE_NAME === "openfrost-preview" ? VERSION : "0.2.0";
@@ -145,7 +145,7 @@ export async function startOpenFrost(args: string[]): Promise<void> {
 				cacheWarming: "off",
 				doubleEscapeAction: "none",
 				quietStartup: true,
-				editorPaddingX: 3,
+				editorPaddingX: 5,
 				markdown: { codeBlockIndent: "" },
 				httpIdleTimeoutMs: 30_000,
 			},
@@ -239,12 +239,15 @@ export async function startOpenFrost(args: string[]): Promise<void> {
 					}
 				},
 			},
-			presentation: trailPresentation,
+			presentation: createTrailPresentation(() => {
+				const { session } = runtime;
+				if (session.isStreaming) return "busy";
+				if (session.model && session.model.api !== "unknown") return "ready";
+				return modelRuntime.getAvailableSnapshot().length ? "model" : "provider";
+			}),
 			startupDiagnostics: diagnostics,
-			modelFallbackMessage:
-				runtime.modelFallbackMessage && modelRuntime.getAvailableSnapshot().length === 0
-					? "Open /model to choose a model. For AMD Radeon Token Factory, set RADEON_API_KEY before launching."
-					: runtime.modelFallbackMessage,
+			// The footer keeps setup instructions visible until a model is available.
+			modelFallbackMessage: modelRuntime.getAvailableSnapshot().length ? runtime.modelFallbackMessage : undefined,
 			resumeCommand: (manager) => {
 				const file = manager.getSessionFile();
 				const id = manager.getSessionId();

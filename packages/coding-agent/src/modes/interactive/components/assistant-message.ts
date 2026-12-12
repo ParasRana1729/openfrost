@@ -257,7 +257,14 @@ export class AssistantMessageComponent extends Container {
 						? message.errorMessage
 						: "Operation aborted";
 				this.contentContainer.addChild(new Spacer(1));
-				this.contentContainer.addChild(new Text(theme.fg("error", abortMessage), this.outputPad, 0));
+				const canceled = this.hasBodyLayout && abortMessage === "Operation aborted";
+				this.contentContainer.addChild(
+					new Text(
+						canceled ? theme.fg("warning", "Canceled") : theme.fg("error", abortMessage),
+						this.outputPad,
+						0,
+					),
+				);
 			} else if (message.stopReason === "error") {
 				const errorMsg = message.errorMessage || "Unknown error";
 				this.contentContainer.addChild(new Spacer(1));

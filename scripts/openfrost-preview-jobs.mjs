@@ -450,13 +450,17 @@ function setupCourseworkProject(projectDir, { timeZone, todayStr, tomorrowStr })
 	return files;
 }
 
+function hasSelectorHints(clean) {
+	return clean.includes("↑↓ Move") && clean.includes("Enter Select") && clean.includes("Esc Cancel");
+}
+
 async function openJobsMenu(state, label = "/jobs menu") {
 	const offset = state.raw.length;
 	await send(state, "/jobs");
 	await until(
 		() => {
 			const clean = cleanTerminalLines(state.raw.slice(offset));
-			return clean.includes("Project jobs") && clean.includes("Close") && clean.includes("navigate");
+			return clean.includes("Project jobs") && clean.includes("Close") && hasSelectorHints(clean);
 		},
 		`${label}: /jobs menu opened`,
 		state,
@@ -468,7 +472,7 @@ async function selectOption(state, dialogOffset, matcher, label, { timeout = 120
 	await until(
 		() => {
 			const clean = cleanTerminalLines(state.raw.slice(dialogOffset));
-			return clean.includes("navigate") && /^[ \t]*→[ \t]*[^\r\n]+$/m.test(clean);
+			return hasSelectorHints(clean) && /^[ \t]*→[ \t]*[^\r\n]+$/m.test(clean);
 		},
 		`${label}: selector ready`,
 		state,
@@ -506,7 +510,7 @@ async function confirmDialog(state, offset, expectedTitle, label) {
 	await until(
 		() => {
 			const clean = cleanTerminalLines(state.raw.slice(offset));
-			return clean.includes(expectedTitle) && clean.includes("Yes") && clean.includes("navigate");
+			return clean.includes(expectedTitle) && clean.includes("Yes") && hasSelectorHints(clean);
 		},
 		`${label}: confirmation "${expectedTitle}"`,
 		state,
@@ -518,7 +522,7 @@ async function fillInput(state, offset, expectedTitle, value, label) {
 	await until(
 		() => {
 			const clean = cleanTerminalLines(state.raw.slice(offset));
-			return clean.includes(expectedTitle) && clean.includes("submit") && clean.includes("cancel");
+			return clean.includes(expectedTitle) && clean.includes("Enter Submit") && clean.includes("Esc Cancel");
 		},
 		`${label}: input "${expectedTitle}"`,
 		state,
@@ -538,7 +542,7 @@ async function waitForJobDetail(state, offset, label) {
 		() => {
 			const clean = cleanTerminalLines(state.raw.slice(offset));
 			const match = /Job ([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/i.exec(clean);
-			if (match && clean.includes("Back") && clean.includes("navigate")) {
+			if (match && clean.includes("Back") && hasSelectorHints(clean)) {
 				jobId = match[1];
 				return true;
 			}
@@ -555,7 +559,7 @@ async function openJobDetail(state, menuOffset, jobId, label = "Open job detail"
 	await until(
 		() => {
 			const clean = cleanTerminalLines(state.raw.slice(detailOffset));
-			return clean.includes(`Job ${jobId}`) && clean.includes("Back") && clean.includes("navigate");
+			return clean.includes(`Job ${jobId}`) && clean.includes("Back") && hasSelectorHints(clean);
 		},
 		`${label}: detail rendered for ${jobId}`,
 		state,
@@ -568,7 +572,7 @@ async function backToJobsMenu(state, detailOffset, label) {
 	await until(
 		() => {
 			const clean = cleanTerminalLines(state.raw.slice(back.offset));
-			return clean.includes("Project jobs") && clean.includes("Close") && clean.includes("navigate");
+			return clean.includes("Project jobs") && clean.includes("Close") && hasSelectorHints(clean);
 		},
 		`${label}: /jobs menu`,
 		state,
@@ -633,7 +637,7 @@ async function submitReviewJob(state, menuOffset, { rubricPath, reportPaths, ins
 	await until(
 		() => {
 			const clean = cleanTerminalLines(state.raw.slice(consentOffset));
-			return clean.includes("Approve job inputs") && clean.includes("Submit job") && clean.includes("navigate");
+			return clean.includes("Approve job inputs") && clean.includes("Submit job") && hasSelectorHints(clean);
 		},
 		"Review consent screen",
 		state,
@@ -670,7 +674,7 @@ async function submitQuestionJob(
 	await until(
 		() => {
 			const clean = cleanTerminalLines(state.raw.slice(consentOffset));
-			return clean.includes("Approve job inputs") && clean.includes("Submit job") && clean.includes("navigate");
+			return clean.includes("Approve job inputs") && clean.includes("Submit job") && hasSelectorHints(clean);
 		},
 		`${choiceLabel} consent screen`,
 		state,
@@ -1232,6 +1236,7 @@ async function runControlsScenario(spawnPty, entry, { timeZone, todayStr, tomorr
 
 		const resumed = await selectOption(term1, refreshPaused.offset, "Resume", "Resume job1");
 		await report2Arrived[0].promise;
+		assert.equal(await waitForJobDetail(term1, resumed.offset, "Resumed job detail"), job1.jobId);
 		assert.equal(provider.requests.length, 2, "Resume dispatches report 2");
 
 		// 2. Kill worker mid-report 2, reopen, and verify Retry step skips committed report 1.
@@ -1240,13 +1245,14 @@ async function runControlsScenario(spawnPty, entry, { timeZone, todayStr, tomorr
 		const [workerPid] = workerPids;
 		process.kill(workerPid, "SIGKILL");
 		await until(() => !isPidAlive(workerPid) && provider.trace[1]?.aborted, "Worker killed mid-report 2", term1);
+		const dismissOffset = term1.raw.length;
 		term1.pty.write("\x1b");
 		await until(
-			() => /Ask Frost|Message Frost/.test(cleanTerminalLines(term1.raw.slice(resumed.offset))),
+			() => cleanTerminalLines(term1.raw.slice(dismissOffset)).includes("Message Frost…"),
 			"term1 returned to composer after worker kill",
 			term1,
-		).catch(() => {});
-		await quit(term1).catch(() => term1.pty.kill());
+		);
+		await quit(term1);
 
 		const term2 = launch("controls term2 recovery", project, ["--continue"], entry, { env: preloadEnv });
 		await watch(term2, "OpenFrost ready");

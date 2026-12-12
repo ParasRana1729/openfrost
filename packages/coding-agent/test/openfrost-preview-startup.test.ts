@@ -156,10 +156,14 @@ describe("OpenFrost preview startup", () => {
 				await this.init();
 				expect(theme.name).toBe(expectedTheme);
 				const output = write.mock.calls.map(([data]) => stripVTControlCharacters(data)).join("");
-				expect(output).toContain("△ OpenFrost ▁▂▄▅▄▂▁  / project");
-				expect(output).not.toMatch(/\/(?:model|resume)\b/);
+				expect(output).toContain("Setup required");
+				expect(output).not.toContain("OpenFrost ready");
+				expect(output).toMatch(/\/resume\s+Resume session/);
+				expect(output).toMatch(/\/model\s+Choose model/);
+				expect(output).toMatch(/\/jobs\s+Review reports/);
+				expect(output).toContain("project");
 				expect(output).toContain("❯");
-				expect(output).toContain("Ask Frost");
+				expect(output).toContain("Draft a message…");
 			} finally {
 				this.stop();
 			}

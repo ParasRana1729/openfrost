@@ -139,7 +139,7 @@ await withScenario("permissions", spawn, entry, async ({ root, home, launch, wri
 		const offset = terminal.raw.length;
 		await send(terminal, "/permissions");
 		await until(
-			() => stripVTControlCharacters(terminal.raw.slice(offset)).includes(`${current} (current)`),
+			() => new RegExp(`→ ${current} +✓`).test(stripVTControlCharacters(terminal.raw.slice(offset))),
 			"Current permission shown",
 			terminal,
 		);
@@ -154,7 +154,7 @@ await withScenario("permissions", spawn, entry, async ({ root, home, launch, wri
 	await send(state, "/permissions");
 	await until(() => /Choose permissions|This command is unavailable/.test(state.raw), "Permission command handled", state);
 	assert(state.raw.includes("Choose permissions"), "Preview has no permission picker");
-	assert(state.raw.includes("Chat only (current)"));
+	assert.match(stripVTControlCharacters(state.raw), /→ Chat only +✓/);
 	assert(state.raw.includes("Read only"));
 	assert(state.raw.includes("Workspace write"));
 	await cancelPicker(state);
@@ -176,7 +176,7 @@ await withScenario("permissions", spawn, entry, async ({ root, home, launch, wri
 	await ask("write notes", "WRITE_UNAVAILABLE");
 	assert.equal(readFileSync(target, "utf8"), "before\n");
 
-	await choose("Read only", "\x1b[B\x1b[B", "Workspace write");
+	await choose("Read only", "\x1b[B", "Workspace write");
 	await ask("write notes", "TOOL_FINISHED");
 	assert.equal(readFileSync(target, "utf8"), "after\n");
 	await ask("edit notes", "TOOL_FINISHED");
@@ -190,7 +190,7 @@ await withScenario("permissions", spawn, entry, async ({ root, home, launch, wri
 	assert.equal(readFileSync(outside, "utf8"), "outside\n");
 	assert(!existsSync(missingTarget), "A denied link write must leave the target missing");
 
-	await choose("Workspace write", "", "Chat only");
+	await choose("Workspace write", "\x1b[A\x1b[A", "Chat only");
 	await ask("chat only", "CHAT_ONLY");
 	const [session] = projectSessions(home, project);
 	const { id } = JSON.parse(readFileSync(session, "utf8").split("\n", 1)[0]);
@@ -199,7 +199,7 @@ await withScenario("permissions", spawn, entry, async ({ root, home, launch, wri
 	const resumed = launch("resumed permissions", project, ["--session", id]);
 	await watch(resumed, "Last turn: saved");
 	await send(resumed, "/permissions");
-	await watch(resumed, "Chat only (current)");
+	await until(() => /→ Chat only +✓/.test(stripVTControlCharacters(resumed.raw)), "Restored permission", resumed);
 	await cancelPicker(resumed, "Resumed composer regains focus");
 	await ask("chat only", "CHAT_ONLY", resumed);
 	await quit(resumed);
