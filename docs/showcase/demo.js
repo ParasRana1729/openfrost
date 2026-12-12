@@ -2,6 +2,7 @@ const content = document.getElementById("demo-content");
 const steps = document.getElementById("steps");
 const controls = document.getElementById("demo-controls");
 const advance = document.getElementById("advance");
+const advanceLabel = advance.querySelector("span");
 const alternative = document.getElementById("alternative");
 const installLink = document.getElementById("demo-install");
 const inputScreen = content.innerHTML;
@@ -109,7 +110,7 @@ function queueMarkup(completed, questionAfter, questionStatus) {
     return `<li><span>${reports[id].title}</span><small class="state-${state.toLowerCase()}">${state}</small></li>`;
   });
   rows.splice(questionAfter, 0,
-    `<li class="question"><i class="queue-marker" aria-hidden="true"></i><span>Deadline question</span><small>${questionStatus}</small></li>`,
+    `<li class="question"><span>Deadline question</span><small>${questionStatus}</small></li>`,
   );
   return `<ol class="queue" aria-label="Job queue in dispatch order">${rows.join("")}</ol>`;
 }
@@ -125,14 +126,19 @@ for (const type of ["pointerdown", "pointerup", "pointercancel"]) {
 content.addEventListener("change", (event) => {
   if (event.target.name === "placement") {
     placement = event.target.value;
-    const previousTop = content.querySelector(".queue-marker").getBoundingClientRect().top;
-    content.querySelector(".queue").outerHTML = queueMarkup(0, questionPosition(), "Proposed");
-    advance.textContent = placement === "priority" ? "Ask with priority" : "Ask in queue";
+    const queue = content.querySelector(".queue");
+    const question = queue.querySelector(".question");
+    const rows = Array.from(queue.children);
+    const tops = rows.map(row => row.offsetTop);
+    if (placement === "priority") queue.firstElementChild.after(question);
+    else queue.append(question);
+    advanceLabel.textContent = placement === "priority" ? "Ask with priority" : "Ask in queue";
     if (!matchMedia("(prefers-reduced-motion: reduce)").matches) {
-      const marker = content.querySelector(".queue-marker");
-      const offset = previousTop - marker.getBoundingClientRect().top;
-      marker.animate([{ transform: `translateY(${offset}px)` }, { transform: "none" }],
-        { duration: 230, easing: "cubic-bezier(.2,.85,.24,1)" });
+      rows.forEach((row, index) => {
+        const offset = tops[index] - row.offsetTop;
+        if (offset) row.animate([{ transform: `translateY(${offset}px)` }, { transform: "none" }],
+          { duration: 260, easing: "cubic-bezier(.2,.85,.24,1)" });
+      });
     }
     return;
   }
@@ -169,14 +175,14 @@ function show(view, focus = true) {
     case "placement": {
       const choices = single
         ? '<p class="hint">One report is running. The question will follow it.</p>'
-        : `<fieldset class="placement"><legend>Place the question</legend>
+        : `<fieldset class="placement"><legend>When should Frost answer?</legend>
             <div class="placement-track">
               <label><input type="radio" name="placement" value="priority" ${placement === "priority" ? "checked" : ""}>After this report</label>
               <label><input type="radio" name="placement" value="queued" ${placement === "queued" ? "checked" : ""}>After all reports</label>
             </div>
           </fieldset>`;
       content.innerHTML = `<h3 tabindex="-1">What’s due tomorrow?</h3>
-        <p class="source"><code>schedule.md · 7 Dec 2026</code></p>
+        <p class="source"><code>schedule.md</code> · 7 Dec 2026</p>
         ${choices}${queueMarkup(0, position, "Proposed")}`;
       primary = [single ? "Ask after the report" : earlyAnswer ? "Ask with priority" : "Ask in queue", "confirm"];
       break;
@@ -247,7 +253,7 @@ function show(view, focus = true) {
     if (Number(button.dataset.step) === step) button.setAttribute("aria-current", "step");
     else button.removeAttribute("aria-current");
   }
-  [advance.textContent, advance.dataset.next] = primary;
+  [advanceLabel.textContent, advance.dataset.next] = primary;
   updateAvailability();
   if (secondary) [alternative.textContent, alternative.dataset.next] = secondary;
   alternative.hidden = !secondary;

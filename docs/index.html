@@ -8,8 +8,8 @@
   <title>OpenFrost | Personal terminal agent</title>
   <link rel="icon" href="showcase/mark.svg">
   <link rel="preload" href="showcase/fonts/jersey-10/jersey.woff2" as="font" type="font/woff2" crossorigin>
-  <link rel="stylesheet" href="showcase/site.css">
-  <script src="showcase/demo.js" defer></script>
+  <link rel="stylesheet" href="showcase/site.css?v=2">
+  <script src="showcase/demo.js?v=2" defer></script>
 </head>
 <body>
   <a class="skip" href="#main">Skip to content</a>
@@ -86,35 +86,40 @@
         <h2 id="demo-title">Try a report review</h2>
         <p id="demo-scenario">Join a review of three lab reports. Queue a student’s deadline question, then close and reopen the terminal.</p>
         <nav class="steps" aria-label="Explore the review steps" id="steps" hidden>
-          <button data-step="0"><span>01</span> Inputs</button>
-          <button data-step="1"><span>02</span> Job queue</button>
-          <button data-step="2"><span>03</span> Feedback</button>
+          <button data-step="0"><span>1</span> Inputs</button>
+          <button data-step="1"><span>2</span> Job queue</button>
+          <button data-step="2"><span>3</span> Feedback</button>
         </nav>
         <a class="guide-link" href="#evidence-title">Read the test notes</a>
       </div>
-      <div class="console">
-        <div class="bar"><span class="terminal-path"><b aria-hidden="true">❯</b> cs310-lab / review-01</span><span class="local">Browser demo</span></div>
-        <div class="workbench">
-          <div class="screen">
-            <div id="demo-content">
-              <h3 tabindex="-1">Choose your reports</h3>
-              <p>Each report is paired with <code>rubric.md</code> for its review.</p>
-              <fieldset id="reports" disabled><legend>Reports to review</legend>
-                <label><input type="checkbox" value="0" checked>Cache eviction latency</label>
-                <label><input type="checkbox" value="1" checked>Lock contention</label>
-                <label><input type="checkbox" value="2" checked>Page fault recovery</label>
-              </fieldset>
-              <p class="selection-note" role="status"></p>
-              <div class="query"><code>Review instruction</code><p>Give each author feedback on clarity, evidence, and next steps.</p></div>
-              <p class="hint">This browser demo uses sample answers and feedback.</p>
-            </div>
-            <div class="demo-controls" id="demo-controls" hidden><button class="button small" id="advance">Submit job <span aria-hidden="true">→</span></button><button class="secondary" id="alternative" hidden></button></div>
-            <a id="demo-install" class="text-link" href="#install" hidden>Linux release and setup <span aria-hidden="true">↓</span></a>
-            <noscript><p>In the terminal, submit the review, ask a priority question, and inspect the draft before saving it. Enable JavaScript to try those choices here.</p></noscript>
+      <div class="console player">
+        <div class="window-bar">
+          <span class="lights" aria-hidden="true"><i></i><i></i><i></i></span>
+          <span>cs310-lab / review-01</span>
+          <code>/jobs</code>
+        </div>
+        <div class="screen">
+          <div id="demo-content">
+            <h3 tabindex="-1">Choose your reports</h3>
+            <p>Each report is paired with <code>rubric.md</code> for its review.</p>
+            <fieldset id="reports" disabled><legend>Reports to review</legend>
+              <label><input type="checkbox" value="0" checked>Cache eviction latency</label>
+              <label><input type="checkbox" value="1" checked>Lock contention</label>
+              <label><input type="checkbox" value="2" checked>Page fault recovery</label>
+            </fieldset>
+            <p class="selection-note" role="status"></p>
+            <div class="query"><code>Review instruction</code><p>Give each author feedback on clarity, evidence, and next steps.</p></div>
+            <p class="hint">This browser demo uses sample answers and feedback.</p>
           </div>
+          <div class="demo-controls" id="demo-controls" hidden>
+            <button class="button" id="advance"><span>Submit job</span><svg aria-hidden="true" viewBox="0 0 16 16" fill="currentColor"><path d="M8 2h2v2H8zm2 2h2v2h-2zm2 2h2v1h2v2h-2v1h-2V9H1V7h11zm-2 4h2v2h-2zm-2 2h2v2H8z"/></svg></button>
+            <button class="secondary" id="alternative" hidden></button>
+          </div>
+          <a id="demo-install" class="text-link" href="#install" hidden>Linux release and setup</a>
+          <noscript><p>In the terminal, submit the review, ask a priority question, and inspect the draft before saving it. Enable JavaScript to try those choices here.</p></noscript>
         </div>
       </div>
-      <p class="caption">The Linux <code>/jobs</code> workflow, simulated with sample files in your browser.</p>
+      <p class="caption">This browser demo uses sample files and answers. It runs entirely on your device.</p>
     </section>
     <section class="shell evidence" aria-labelledby="evidence-title">
       <div><h2 id="evidence-title">Close the terminal mid-review</h2>
