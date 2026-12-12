@@ -5,7 +5,7 @@ import type { StatusIndicator } from "./status-indicator.ts";
 export interface CustomEditorTheme extends EditorTheme {
 	/** Custom borders receive the number of draft lines outside the viewport. The top can include a working indicator. */
 	idleBorder?: (
-		edge: "top" | "bottom",
+		edge: "top" | "bottom" | "hints",
 		width: number,
 		working: boolean,
 		status?: string,
@@ -44,6 +44,15 @@ export class CustomEditor extends Editor {
 
 	setWorkingStatusIndicator(indicator: StatusIndicator | undefined): void {
 		this.workingStatusIndicator = indicator;
+	}
+
+	override render(width: number): string[] {
+		const lines = super.render(width);
+		if (!this.isShowingAutocomplete()) {
+			const hints = this.idleBorder?.("hints", width, !!this.workingStatusIndicator);
+			if (hints) lines.push(hints);
+		}
+		return lines;
 	}
 
 	protected override renderTopBorder(width: number, hiddenLineCount: number): string {

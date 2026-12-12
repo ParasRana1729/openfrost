@@ -113,6 +113,12 @@ describe("trailPresentation variants", () => {
 			embedWorkingStatus: true,
 		});
 		editor.focused = true;
+		editor.setText("Draining the");
+		const [top, input, bottom, hints] = editor.render(94).map(stripVTControlCharacters);
+		expect(top.trim()).toBe("▎");
+		expect(input).toContain("▎❯ Draining the");
+		expect(bottom).toBe(top);
+		expect(hints).toMatch(/^ {2}\/ Commands +Shift\+Enter New line +Enter Send$/);
 		const draft = "雪山".repeat(12);
 		editor.setText(draft);
 		for (const width of [80, 32, 12, 45]) {
@@ -266,7 +272,7 @@ describe("trailPresentation variants", () => {
 			const header = trailPresentation.header(project, undefined, () => rows).render(width);
 			const footer = trailPresentation.footer(width, { directory: project, stats: "", model: "", statuses });
 			expect([...header, ...footer].every((line) => visibleWidth(line) <= width)).toBe(true);
-			expect(header.length + footer.length + 5).toBeLessThanOrEqual(rows);
+			expect(header.length + footer.length + 6).toBeLessThanOrEqual(rows);
 			expect(stripVTControlCharacters(header.join(""))).toContain("/resume");
 		}
 	});

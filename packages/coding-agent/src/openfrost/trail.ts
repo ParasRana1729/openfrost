@@ -464,15 +464,16 @@ export function createTrailPresentation(getMode: () => "busy" | "ready" | "provi
 					const label = getMode() === "busy" ? status.replace(theme.fg("muted", "Working"), "") : status;
 					return panelRow("accent", `  ${truncateToWidth(label, inner - 2, "", true)}`);
 				}
-				const commands = theme.fg("accent", "/") + theme.fg("muted", " Commands");
+				if (edge === "bottom") return panelRow("accent", " ".repeat(inner));
+				const commands = theme.fg("muted", "/") + theme.fg("dim", " Commands");
 				const action = working
 					? alpineKeyHint("app.interrupt", "Cancel")
 					: getMode() === "ready"
 						? alpineKeyHint("tui.input.submit", "Send")
 						: "";
 				const keys = [alpineKeyHint("tui.input.newLine", "New line"), action].filter(Boolean).join("   ");
-				const hint = visibleWidth(keys) + visibleWidth(commands) + 5 <= inner ? keys : action;
-				return panelRow("accent", `  ${alignEnds(commands, hint, inner - 3)} `);
+				const hint = visibleWidth(keys) + visibleWidth(commands) + 2 <= width - 4 ? keys : action;
+				return `  ${alignEnds(commands, hint, width - 4)}`;
 			},
 			contentLine(line, padding, first) {
 				const { id, inset, editor } = selectTrailVariant();
