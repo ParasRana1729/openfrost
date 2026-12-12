@@ -5,12 +5,58 @@ const advance = document.getElementById("advance");
 const alternative = document.getElementById("alternative");
 const installLink = document.getElementById("demo-install");
 const inputScreen = content.innerHTML;
-const plot = document.querySelector(".plot");
-plot
-  .querySelector("img")
-  .decode()
-  .then(() => plot.classList.add("scanned"))
-  .catch(() => {});
+const video = document.querySelector(".film video");
+const cover = document.querySelector(".cover");
+const chapters = document.querySelector(".chapters");
+const playbackError = document.querySelector(".playback-error");
+const chapterButtons = Array.from(chapters.querySelectorAll("button"));
+let pendingChapter;
+
+video.addEventListener("loadedmetadata", () => {
+  if (pendingChapter !== undefined) {
+    video.currentTime = pendingChapter;
+    pendingChapter = undefined;
+  }
+});
+
+function playRecording(start) {
+  cover.hidden = true;
+  video.controls = true;
+  playbackError.hidden = true;
+  if (start !== undefined) {
+    if (video.readyState === HTMLMediaElement.HAVE_NOTHING) pendingChapter = start;
+    else video.currentTime = start;
+  }
+  video.play().catch(error => {
+    if (error.name !== "AbortError") playbackError.hidden = false;
+  });
+}
+
+document.querySelector(".watch").addEventListener("click", event => {
+  if (event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
+  event.preventDefault();
+  playRecording();
+  video.focus({ preventScroll: true });
+  document.getElementById("watch-demo").scrollIntoView({ block: "center" });
+});
+cover.addEventListener("click", () => {
+  playRecording();
+  video.focus({ preventScroll: true });
+});
+for (const button of chapterButtons) {
+  button.addEventListener("click", () => playRecording(Number(button.dataset.time)));
+}
+video.addEventListener("timeupdate", () => {
+  const current = chapterButtons.findLast(button => video.currentTime >= Number(button.dataset.time));
+  for (const button of chapterButtons) {
+    if (button === current) button.setAttribute("aria-current", "true");
+    else button.removeAttribute("aria-current");
+  }
+});
+video.addEventListener("playing", () => { playbackError.hidden = true; });
+video.controls = false;
+cover.hidden = false;
+chapters.hidden = false;
 
 const reports = [
   {
@@ -49,7 +95,7 @@ function updateAvailability() {
   if (note) note.textContent = count ? "" : "Select at least one report to start the review.";
   const reportCount = ["", "one lab report", "two lab reports", "three lab reports"][count];
   document.getElementById("demo-scenario").textContent = count
-    ? `Join a running review of ${reportCount}. Queue a student’s deadline question, then close and reopen the terminal.`
+    ? `Join a review of ${reportCount}. Queue a student’s deadline question, then close and reopen the terminal.`
     : "Choose the reports for your sample review.";
   steps.querySelector('[data-step="1"]').disabled = !count || !queueView;
   steps.querySelector('[data-step="2"]').disabled = !feedbackView;
@@ -253,3 +299,25 @@ for (const button of steps.querySelectorAll("button")) {
 steps.hidden = false;
 controls.hidden = false;
 show("placement", false);
+
+const copyInstall = document.getElementById("copy-install");
+const installCommand = document.querySelector(".install-command code");
+const copyStatus = copyInstall.querySelector("span");
+let copyResetTimer;
+copyInstall.hidden = false;
+copyInstall.addEventListener("click", async () => {
+  clearTimeout(copyResetTimer);
+  try {
+    await navigator.clipboard.writeText(installCommand.textContent);
+    copyStatus.textContent = "Copied";
+  } catch {
+    const selection = getSelection();
+    if (selection) {
+      selection.selectAllChildren(installCommand);
+      copyStatus.textContent = "Selected. Copy manually";
+    } else {
+      copyStatus.textContent = "Select and copy manually";
+    }
+  }
+  copyResetTimer = setTimeout(() => { copyStatus.textContent = "Copy"; }, 3000);
+});
