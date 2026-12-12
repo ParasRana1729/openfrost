@@ -114,19 +114,9 @@ h1 { font-size: clamp(6rem, 10.2vw, 10rem); line-height: .78; color: #f2fbff; }
 .lights i:nth-child(3) { background: #56cf96; }
 .film { position: relative; container-type: inline-size; }
 video { display: block; width: 100%; height: auto; aspect-ratio: 16/9; }
-.cover { position: absolute; inset: 0; width: 100%; background: #060e1c; text-align: left; }
-.transcript { position: absolute; inset: 4cqw; font: 1.85cqw/1.55 var(--mono); color: #e0eafa; }
-.path { color: #d7afff; }
-.path b, .line b, .prompt { color: #84e4ff; }
-.path span { color: #a7b7d3; }
-.line { display: block; margin-top: .5cqw; }
-.request, .reply { margin-top: 3cqw; }
-.request b, .reply b { margin-right: 1cqw; }
-.request b { color: #98efc1; }
-.prompt { position: absolute; inset: auto 0 0; padding: 1.3cqw; background: #101d33; }
-.prompt i { display: inline-block; width: .65em; height: 1.1em; vertical-align: middle; background: #cee9fa; }
+.cover { position: absolute; inset: 0; width: 100%; background: transparent; }
 .play {
-  position: absolute; top: 58%; left: 50%; translate: -50% -50%;
+  position: absolute; top: 68%; left: 50%; translate: -50% -50%;
   display: grid; place-items: center; width: clamp(48px, 8cqw, 76px); aspect-ratio: 1;
   border-radius: 50%; background: var(--blue); color: #071634;
 }
@@ -359,9 +349,6 @@ footer { min-height: 78px; border-top: 1px solid var(--rule); font-size: 0.88rem
   .lights { gap: 5px; }
   .lights i { width: 8px; height: 8px; }
   .player { border-radius: 10px; }
-  .transcript { font-size: 2.25cqw; }
-  .play { top: 63%; }
-  .request, .reply { margin-top: 1.7cqw; }
   .command-bar { padding-inline: 12px; }
   .commands summary { flex-wrap: nowrap; }
   .commands summary code { flex-basis: auto; }
@@ -400,10 +387,7 @@ footer { min-height: 78px; border-top: 1px solid var(--rule); font-size: 0.88rem
   .hero-actions a { padding-inline: 12px; }
   .chapters button { font-size: .85rem; }
   .chapters span { font-size: .72rem; }
-  .transcript { font-size: 3.25cqw; line-height: 1.35; }
-  .transcript .path, .path + .line { display: none; }
-  .request { margin-top: 0; }
-  .play { width: 12cqw; top: 64%; }
+  .play { width: 12cqw; }
 }
 @container review (max-width: 25rem) {
   .screen h3 { min-height: 86px; padding-right: 32%; }
