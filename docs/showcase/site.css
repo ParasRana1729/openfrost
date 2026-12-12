@@ -116,8 +116,8 @@ h1 { font-size: clamp(6rem, 10.2vw, 10rem); line-height: .78; color: #f2fbff; }
 video { display: block; width: 100%; height: auto; aspect-ratio: 16/9; }
 .cover { position: absolute; inset: 0; width: 100%; background: transparent; }
 .play {
-  position: absolute; top: 68%; left: 50%; translate: -50% -50%;
-  display: grid; place-items: center; width: clamp(48px, 8cqw, 76px); aspect-ratio: 1;
+  position: absolute; top: 64.5%; left: 50%; translate: -50% -50%;
+  display: grid; place-items: center; width: min(10cqw, 76px); aspect-ratio: 1;
   border-radius: 50%; background: var(--blue); color: #071634;
 }
 .play svg { width: 43%; height: 43%; }
@@ -387,7 +387,6 @@ footer { min-height: 78px; border-top: 1px solid var(--rule); font-size: 0.88rem
   .hero-actions a { padding-inline: 12px; }
   .chapters button { font-size: .85rem; }
   .chapters span { font-size: .72rem; }
-  .play { width: 12cqw; }
 }
 @container review (max-width: 25rem) {
   .screen h3 { min-height: 86px; padding-right: 32%; }
